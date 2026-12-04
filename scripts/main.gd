@@ -1,18 +1,18 @@
 class_name StealMain
 extends Node3D
-## STEALBOUND prototype: the steal loop.
-## One mid-boss (Ignis). Fulfill the disclosed condition (just-dodge the
-## fire pillar inside its area x3) and finish him to steal Flame Dash.
-## Kill him without the condition and the skill is lost for this run.
+## STEALBOUND prototype: the steal loop, now driven by the enemy
+## factory (EnemyData). A run is two battles back to back; each boss
+## is assembled from parts (frame x core x pattern x rank) and its
+## steal condition is a list of layers that must ALL be filled before
+## the kill, or the skill is lost for this run (arcade rule).
 ##
 ## Presentation follows the approved art direction: a dark navy night
-## ruin lit by a single strong attribute color (Ignis orange), a closer
+## ruin lit by a single strong attribute color per boss, a close
 ## combat camera, hitstop / shake / sparks, synthesized SFX, and the
 ## steal moment played as light streaming from the core to the player.
 
-enum Phase { INTRO, BATTLE, WON, MISSED, DEAD }
+enum Phase { INTRO, ROAD, BATTLE, WON, MISSED, DEAD }
 
-const CONDITION_NEEDED := 3
 ## Dodge counts as a "just dodge" if i-frames are active at the firing
 ## instant, or the dodge started within this window before it.
 const JUST_WINDOW_MSEC := 320
@@ -20,8 +20,19 @@ const AREA_MARGIN := 0.4
 const CAMERA_OFFSET := Vector3(0, 11.0, 8.0)
 
 var phase: int = Phase.INTRO
-var counter_count := 0
+var counter_count := 0  ## total progress across all layers
 var steal_ready := false
+
+var route := "normal"
+var battle_index := 0
+var road_enabled := true  ## tests may disable to jump straight to the boss
+var _road_waves: Array = []
+var _wave_index := 0
+var _mobs: Array = []
+var _counter_taught := false
+var battles: Array = []
+var spec: Dictionary = {}
+var layers: Array = []  ## [{source, needed, text, count}]
 
 var player: Player
 var boss: Boss
@@ -32,10 +43,14 @@ var _dummy: PracticeDummy
 
 var _trauma := 0.0
 var _ts_until := 0  ## msec until Engine.time_scale restores
-var _fire_light: OmniLight3D
+var _skill_light: OmniLight3D
 var _burst_sparks: GPUParticles3D
 var _burst_dust: GPUParticles3D
 var _burst_cyan: GPUParticles3D
+var _sparks_mat: StandardMaterial3D
+var _embers_mat: StandardMaterial3D
+var _ring_mat: StandardMaterial3D
+var _accent := Color(1.0, 0.45, 0.1)  ## current boss's attribute color
 var _orbs: Array = []  ## steal light-stream orbs {node, t, from, ctrl}
 
 func _ready() -> void:
@@ -47,10 +62,6 @@ func _ready() -> void:
 	player = Player.new()
 	player.position = Vector3(0, 0.1, 8)
 	add_child(player)
-	boss = Boss.new()
-	boss.position = Vector3(0, 0.1, -6)
-	add_child(boss)
-	boss.look_at(Vector3(0, 0.1, 8), Vector3.UP)
 	hud = HUD.new()
 	add_child(hud)
 	hud.player_ref = player
@@ -62,38 +73,72 @@ func _ready() -> void:
 	_camera.look_at(player.global_position + Vector3(0, 1, 0), Vector3.UP)
 
 	player.hp_changed.connect(func(c: float, m: float) -> void: hud.set_player_hp(c, m))
-	boss.hp_changed.connect(func(c: float, m: float) -> void: hud.set_boss_hp(c, m))
 	player.died.connect(_on_player_died)
-	boss.died.connect(_on_boss_died)
-	boss.skill_fired.connect(_on_boss_skill_fired)
-	boss.ground_slam.connect(_on_ground_slam)
-	boss.stepped.connect(_on_boss_stepped)
-	boss.phase_changed.connect(_on_boss_phase_changed)
 	player.swung.connect(func(stage: int) -> void: sfx.play(["swing", "swing2", "swing3"][stage - 1], -5.0))
 	player.hit_connected.connect(_on_player_hit_connected)
 	player.hurt.connect(func() -> void:
 		_add_shake(0.32)
 		sfx.play("hurt", -3.0))
-	player.skill_used.connect(func() -> void: sfx.play("dodge", -2.0, 1.35))
+	player.skill_used.connect(func() -> void: sfx.play("zap" if player.current_skill == "lightning_dash" else "dodge", -2.0, 1.35))
 	hud.start_pressed.connect(start_battle)
+	hud.route_chosen.connect(choose_route)
+	hud.next_pressed.connect(next_battle)
 	hud.restart_pressed.connect(func() -> void: get_tree().reload_current_scene())
 	hud.set_player_hp(player.hp, player.max_hp)
-	hud.set_boss_hp(boss.hp, Boss.MAX_HP)
-	hud.set_condition(0, CONDITION_NEEDED, false)
+
+	battles = EnemyData.ROUTES["normal"].duplicate()
+	_setup_battle(0)
+	hud.show_route()
+	_apply_debug_params()
 
 func _exit_tree() -> void:
 	Engine.time_scale = 1.0
+
+## Verification shortcut for web builds: ?route=elite / ?battle=2
+## jumps straight to a battle's disclosure (battle=2 also grants the
+## first battle's skill, as if it had been stolen).
+func _apply_debug_params() -> void:
+	if not OS.has_feature("web"):
+		return
+	if not Engine.has_singleton("JavaScriptBridge"):
+		return
+	var qs = JavaScriptBridge.eval("window.location.search")
+	if typeof(qs) != TYPE_STRING:
+		return
+	if qs.contains("route=elite"):
+		choose_route("elite")
+	if qs.contains("battle=2"):
+		debug_goto_battle(1)
+	if qs.contains("road=0"):
+		road_enabled = false
+	if qs.contains("start=1"):
+		start_battle()
+
+func choose_route(r: String) -> void:
+	if phase != Phase.INTRO or battle_index != 0:
+		return
+	route = r
+	battles = EnemyData.ROUTES[r].duplicate()
+	_setup_battle(0)
+
+## Test/verification helper: jump to a battle, granting earlier skills.
+func debug_goto_battle(idx: int) -> void:
+	for i in idx:
+		var prev := EnemyData.enemy_spec(battles[i])
+		player.unlock_skill(prev["skill_id"])
+	battle_index = idx
+	_setup_battle(idx)
 
 func _process(delta: float) -> void:
 	if _ts_until > 0 and Time.get_ticks_msec() >= _ts_until:
 		_ts_until = 0
 		Engine.time_scale = 1.0
-	if _fire_light:
-		_fire_light.light_energy = maxf(0.0, _fire_light.light_energy - delta * 9.0)
+	if _skill_light:
+		_skill_light.light_energy = maxf(0.0, _skill_light.light_energy - delta * 9.0)
 	_update_orbs(delta)
 	if _camera and player:
 		var focus := player.global_position
-		if boss and boss.hp > 0.0 and phase != Phase.INTRO:
+		if boss and boss.hp > 0.0 and phase == Phase.BATTLE:
 			focus = player.global_position * 0.6 + boss.global_position * 0.4
 		focus.y = 0.0
 		var desired := focus + CAMERA_OFFSET
@@ -118,13 +163,14 @@ func _time_warp(scale: float, dur_ms: int) -> void:
 
 func _build_fx() -> void:
 	_burst_sparks = _make_burst(Color(1.0, 0.62, 0.18), 26, 7.0, 0.09, -12.0)
+	_sparks_mat = _burst_sparks.draw_pass_1.surface_get_material(0) as StandardMaterial3D
 	_burst_dust = _make_burst(Color(0.45, 0.42, 0.5), 20, 4.0, 0.14, -3.0)
 	_burst_cyan = _make_burst(Color(0.3, 0.9, 1.0), 22, 5.5, 0.08, -6.0)
-	_fire_light = OmniLight3D.new()
-	_fire_light.light_color = Color(1.0, 0.45, 0.1)
-	_fire_light.light_energy = 0.0
-	_fire_light.omni_range = 11.0
-	add_child(_fire_light)
+	_skill_light = OmniLight3D.new()
+	_skill_light.light_color = Color(1.0, 0.45, 0.1)
+	_skill_light.light_energy = 0.0
+	_skill_light.omni_range = 11.0
+	add_child(_skill_light)
 
 func _make_burst(color: Color, count: int, speed: float, size: float, gravity: float) -> GPUParticles3D:
 	var p := GPUParticles3D.new()
@@ -160,9 +206,9 @@ func _burst(p: GPUParticles3D, at: Vector3) -> void:
 	p.global_position = at
 	p.restart()
 
-func _flash_fire_light(at: Vector3, energy: float) -> void:
-	_fire_light.global_position = at
-	_fire_light.light_energy = energy
+func _flash_skill_light(at: Vector3, energy: float) -> void:
+	_skill_light.global_position = at
+	_skill_light.light_energy = energy
 
 func _on_player_hit_connected(at: Vector3, heavy: bool) -> void:
 	_burst(_burst_sparks, at)
@@ -187,7 +233,7 @@ func _on_boss_stepped() -> void:
 			sfx.play("step", -16.0)
 
 func _on_boss_phase_changed() -> void:
-	hud.banner("イグニスが怒りに燃える！", Color(1.0, 0.42, 0.25))
+	hud.banner(spec.get("enrage_banner", "敵が激化した！"), Color(1.0, 0.42, 0.25))
 	_add_shake(0.3)
 	sfx.play("enrage", -2.0)
 
@@ -275,12 +321,12 @@ func _build_arena() -> void:
 	tm.ring_segments = 8
 	ring.mesh = tm
 	ring.scale.y = 0.1
-	var ring_mat := StandardMaterial3D.new()
-	ring_mat.albedo_color = Color(1.0, 0.42, 0.06)
-	ring_mat.emission_enabled = true
-	ring_mat.emission = Color(1.0, 0.38, 0.04)
-	ring_mat.emission_energy_multiplier = 0.9
-	ring.material_override = ring_mat
+	_ring_mat = StandardMaterial3D.new()
+	_ring_mat.albedo_color = Color(1.0, 0.42, 0.06)
+	_ring_mat.emission_enabled = true
+	_ring_mat.emission = Color(1.0, 0.38, 0.04)
+	_ring_mat.emission_energy_multiplier = 0.9
+	ring.material_override = _ring_mat
 	ring.position.y = 0.05
 	add_child(ring)
 
@@ -312,14 +358,14 @@ func _build_arena() -> void:
 			cap_block.rotation.y = rng.randf_range(0.0, TAU)
 			add_child(cap_block)
 	# Two fallen pillars lying across the outer floor.
-	for spec in [[8.5, 11.5, 0.7], [-10.5, -8.0, -0.4]]:
+	for spec2 in [[8.5, 11.5, 0.7], [-10.5, -8.0, -0.4]]:
 		var fp := MeshInstance3D.new()
 		var fpm := BoxMesh.new()
 		fpm.size = Vector3(1.4, 5.6, 1.4)
 		fp.mesh = fpm
 		fp.material_override = pillar_mat
-		fp.position = Vector3(spec[0], 0.72, spec[1])
-		fp.rotation = Vector3(0, spec[2], deg_to_rad(84.0))
+		fp.position = Vector3(spec2[0], 0.72, spec2[1])
+		fp.rotation = Vector3(0, spec2[2], deg_to_rad(84.0))
 		add_child(fp)
 
 	# Rubble and cracked slabs scattered toward the edges.
@@ -342,7 +388,7 @@ func _build_arena() -> void:
 			r.rotation.z = rng.randf_range(-0.25, 0.25)
 		add_child(r)
 
-	# Drifting embers over the whole arena.
+	# Drifting embers over the whole arena (tinted per boss core).
 	var embers := GPUParticles3D.new()
 	embers.amount = 90
 	embers.lifetime = 7.0
@@ -361,93 +407,346 @@ func _build_arena() -> void:
 	embers.process_material = epm
 	var em := BoxMesh.new()
 	em.size = Vector3(0.05, 0.05, 0.05)
-	var emat := StandardMaterial3D.new()
-	emat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	emat.albedo_color = Color(1.0, 0.5, 0.12)
-	emat.emission_enabled = true
-	emat.emission = Color(1.0, 0.45, 0.08)
-	emat.emission_energy_multiplier = 2.4
-	em.material = emat
+	_embers_mat = StandardMaterial3D.new()
+	_embers_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_embers_mat.albedo_color = Color(1.0, 0.5, 0.12)
+	_embers_mat.emission_enabled = true
+	_embers_mat.emission = Color(1.0, 0.45, 0.08)
+	_embers_mat.emission_energy_multiplier = 2.4
+	em.material = _embers_mat
 	embers.draw_pass_1 = em
 	embers.position = Vector3(0, 0.6, 0)
 	add_child(embers)
 
-# ---------------------------------------------------------------- flow
+# ---------------------------------------------------------------- battle setup
+
+func _setup_battle(idx: int) -> void:
+	battle_index = idx
+	for mob in _mobs:
+		if is_instance_valid(mob):
+			mob.queue_free()
+	_mobs.clear()
+	_wave_index = 0
+	_counter_taught = false
+	if boss:
+		boss.cleanup_visuals()
+		remove_child(boss)
+		boss.queue_free()
+	spec = EnemyData.enemy_spec(battles[idx])
+	layers = EnemyData.condition_layers(spec)
+	counter_count = 0
+	steal_ready = false
+	phase = Phase.INTRO
+
+	boss = Boss.new()
+	boss.spec = spec
+	boss.position = Vector3(0, 0.1, -6)
+	add_child(boss)
+	boss.look_at(Vector3(0, 0.1, 8), Vector3.UP)
+	boss.hp_changed.connect(func(c: float, m: float) -> void: hud.set_boss_hp(c, m))
+	boss.died.connect(_on_boss_died)
+	boss.skill_fired.connect(_on_boss_skill_fired)
+	boss.ground_slam.connect(_on_ground_slam)
+	boss.stepped.connect(_on_boss_stepped)
+	boss.phase_changed.connect(_on_boss_phase_changed)
+	boss.melee_struck.connect(_on_boss_melee_struck)
+	boss.charge_started.connect(_on_charge_started)
+	boss.charge_stopped.connect(_on_charge_stopped)
+
+	player.global_position = Vector3(0, 0.1, 8)
+	player.reset_hp()
+	player.input_enabled = false
+	if _dummy:
+		_dummy.visible = false
+		_dummy.remove_from_group("hostile")
+
+	# The arena takes on the boss's attribute color.
+	_accent = spec["light_color"]
+	_skill_light.light_color = _accent
+	if _sparks_mat:
+		_sparks_mat.albedo_color = _accent
+		_sparks_mat.emission = _accent
+	if _embers_mat:
+		_embers_mat.albedo_color = _accent
+		_embers_mat.emission = _accent
+	if _ring_mat:
+		_ring_mat.albedo_color = _accent
+		_ring_mat.emission = _accent
+
+	hud.set_boss_name(spec["name"], Color(1.0, 0.9, 0.75))
+	hud.set_boss_fill(spec["bar_color"])
+	hud.set_boss_hp(boss.hp, boss.max_hp)
+	_refresh_condition_hud(false)
+	hud.show_disclosure("第%d戦" % (idx + 1), _disclosure_text())
+
+func _disclosure_text() -> String:
+	var lines := PackedStringArray()
+	lines.append("中ボス：%s" % spec["name"])
+	lines.append("")
+	lines.append("奪えるスキル：%s（ランク%s）" % [spec["skill_name"], EnemyData.rank_label(spec["skill_rank"])])
+	lines.append("奪取条件【ランク%s】" % spec["rank_label"])
+	for l in layers:
+		lines.append("・%s ×%d回" % [l["text"], int(l["needed"])])
+	lines.append("")
+	lines.append("全ての条件を満たしてから倒せばスキルを奪える。")
+	lines.append("満たさずに倒すと、その周回では二度と奪えない。")
+	lines.append("")
+	lines.append("まずは道中：雑魚を倒して進む。雑魚の技はこのボスの小型版——予習になる。")
+	lines.append("ボス戦の開始時にHPは回復する。")
+	if spec.get("note", "") != "":
+		lines.append("")
+		lines.append(spec["note"])
+	lines.append("")
+	lines.append("操作：WASD 移動 ／ J・クリック 攻撃（3段コンボ）／ Space・右クリック 回避")
+	lines.append("スキル：Q = 奪った技1つ目 ／ E = 2つ目（タッチは最新）")
+	return "\n".join(lines)
+
+func _refresh_condition_hud(pop: bool) -> void:
+	var header := "奪取条件【ランク%s】\n%s" % [spec["rank_label"], spec["skill_name"]]
+	var lines := PackedStringArray()
+	for l in layers:
+		var mark := "✓" if int(l["count"]) >= int(l["needed"]) else "・"
+		lines.append("%s %s %d / %d" % [mark, l["text"], int(l["count"]), int(l["needed"])])
+	hud.set_conditions(header, lines, steal_ready)
+	if pop:
+		hud.pop_condition()
 
 func start_battle() -> void:
 	if phase != Phase.INTRO:
 		return
-	phase = Phase.BATTLE
 	hud.hide_intro()
 	player.input_enabled = true
+	# Each stage is road first, boss second: the road mobs rehearse
+	# the boss's tricks at small scale.
+	if road_enabled and not EnemyData.road_waves(battles[battle_index]).is_empty():
+		_start_road()
+	else:
+		_begin_boss_fight()
+
+func _begin_boss_fight() -> void:
+	phase = Phase.BATTLE
+	player.reset_hp()
+	hud.set_player_hp(player.hp, player.max_hp)
+	_refresh_condition_hud(false)
+	hud.banner("%s が現れた！" % spec["name"], Color(1.0, 0.6, 0.3))
+	sfx.play("enrage", -3.0)
 	boss.activate(player)
 
-func _on_boss_skill_fired(center: Vector3, radius: float) -> void:
+# ---------------------------------------------------------------- road section
+
+func _start_road() -> void:
+	phase = Phase.ROAD
+	_road_waves = EnemyData.road_waves(battles[battle_index])
+	_wave_index = 0
+	hud.set_conditions("道中【ボスの予習】", EnemyData.road_hint(battles[battle_index]), false)
+	_spawn_wave(0)
+
+func _spawn_wave(i: int) -> void:
+	_wave_index = i
+	var wave: Array = _road_waves[i]
+	var n := wave.size()
+	for k in n:
+		var parts: Dictionary = wave[k]
+		var mob := Mob.new()
+		mob.spec = EnemyData.mob_spec(parts["frame"], parts["core"], parts["pattern"])
+		var ang := TAU * float(k) / maxf(1.0, float(n)) + 0.7
+		mob.position = Vector3(cos(ang) * 8.5, 0.1, sin(ang) * 8.5 - 2.0)
+		add_child(mob)
+		mob.died.connect(_on_mob_died)
+		mob.cast_fired.connect(_on_mob_cast_fired)
+		mob.melee_struck.connect(_on_mob_melee_struck)
+		mob.charge_stopped.connect(_on_mob_charge_stopped)
+		mob.activate(player)
+		_mobs.append(mob)
+	hud.banner("道中 遭遇 %d / %d" % [i + 1, _road_waves.size()])
+
+func _on_mob_died(mob: Mob) -> void:
+	_mobs.erase(mob)
+	sfx.play("die", -6.0, 1.4)
+	if phase != Phase.ROAD or not _mobs.is_empty():
+		return
+	if _wave_index + 1 < _road_waves.size():
+		_spawn_wave(_wave_index + 1)
+	else:
+		hud.banner("道中突破！")
+		_begin_boss_fight()
+
+func _on_mob_cast_fired(center: Vector3, radius: float, tag: String, damage: float) -> void:
+	if phase != Phase.ROAD:
+		return
+	sfx.play("thunder" if tag == "strike" else "pillar", -6.0)
+	var to: Vector3 = player.global_position - center
+	to.y = 0.0
+	if to.length() > radius + AREA_MARGIN:
+		return
+	if player.is_invincible() or player.msec_since_dodge_start() <= JUST_WINDOW_MSEC:
+		sfx.play("just", -2.0)
+		_time_warp(0.35, 180)
+		hud.banner("JUST! その調子だ")
+	else:
+		player.take_damage(damage)
+
+func _on_mob_melee_struck(mob: Mob, _at: Vector3) -> void:
+	if phase != Phase.ROAD:
+		return
+	# Feedback only: the mob itself applies damage on a clean hit.
+	if player.global_position.distance_to(mob.global_position) > float(mob.spec["melee_range"]) + 1.2:
+		return
+	if player.is_invincible() or player.msec_since_dodge_start() <= JUST_WINDOW_MSEC:
+		sfx.play("just", -3.0)
+		hud.banner("JUST! かわした")
+
+func _on_mob_charge_stopped(_mob: Mob) -> void:
+	if phase != Phase.ROAD:
+		return
+	sfx.play("counter", -2.0)
+	_add_shake(0.2)
+	if not _counter_taught:
+		_counter_taught = true
+		hud.banner("突進を止めた！ ボスにも通用する")
+
+func next_battle() -> void:
+	if battle_index + 1 >= battles.size():
+		return
+	hud.hide_result()
+	_setup_battle(battle_index + 1)
+
+# ---------------------------------------------------------------- condition events
+
+## Fill every layer matching `source`; returns true if any advanced.
+func _advance_layers(source: String) -> bool:
+	var advanced := false
+	for l in layers:
+		if l["source"] == source and int(l["count"]) < int(l["needed"]):
+			l["count"] = int(l["count"]) + 1
+			counter_count += 1
+			advanced = true
+	if advanced:
+		_refresh_condition_hud(true)
+		_check_steal_ready()
+	return advanced
+
+func _check_steal_ready() -> void:
+	if steal_ready:
+		return
+	for l in layers:
+		if int(l["count"]) < int(l["needed"]):
+			return
+	steal_ready = true
+	boss.set_core_exposed(true)
+	_refresh_condition_hud(false)
+	hud.banner("奪取可能！ コアが露出している！")
+	_flash_skill_light(boss.core_world_position(), 5.0)
+	sfx.play("just", -1.0, 0.8)
+
+func _on_boss_skill_fired(center: Vector3, radius: float, tag: String) -> void:
 	if phase != Phase.BATTLE:
 		return
-	_flash_fire_light(center + Vector3(0, 1.6, 0), 3.4)
+	_flash_skill_light(center + Vector3(0, 1.6, 0), 3.4)
 	_add_shake(0.1)
-	sfx.play("pillar", -3.0)
+	sfx.play("thunder" if tag == "strike" else "pillar", -3.0)
 	var to: Vector3 = player.global_position - center
 	to.y = 0.0
 	var inside := to.length() <= radius + AREA_MARGIN
 	if not inside:
 		return
 	if player.is_invincible() or player.msec_since_dodge_start() <= JUST_WINDOW_MSEC:
-		# Just dodge through the pillar: progress the steal condition.
+		# Just dodge through the area skill: progress the steal condition.
 		sfx.play("just", -1.0)
 		_time_warp(0.3, 260)  # a breath of slow motion sells the JUST
 		_burst(_burst_cyan, player.global_position + Vector3(0, 1.0, 0))
-		if not steal_ready:
-			counter_count = mini(counter_count + 1, CONDITION_NEEDED)
-			hud.set_condition(counter_count, CONDITION_NEEDED, steal_ready)
-			hud.pop_condition()
-			if counter_count >= CONDITION_NEEDED:
-				steal_ready = true
-				boss.set_core_exposed(true)
-				hud.set_condition(counter_count, CONDITION_NEEDED, true)
-				hud.banner("奪取可能！ コアが露出している！")
-				_flash_fire_light(boss.core_world_position(), 5.0)
-			else:
-				hud.banner("JUST! カウンター %d / %d" % [counter_count, CONDITION_NEEDED])
+		if _advance_layers(tag) and not steal_ready:
+			for l in layers:
+				if l["source"] == tag:
+					hud.banner("JUST! %s %d / %d" % [l["text"], int(l["count"]), int(l["needed"])])
+					break
 	else:
-		player.take_damage(Boss.SKILL_DAMAGE)
+		player.take_damage(boss.get_area_damage())
+
+func _on_boss_melee_struck(at: Vector3) -> void:
+	if phase != Phase.BATTLE:
+		return
+	# A melee swing dodged at the last moment also reads as a just dodge.
+	var dist := player.global_position.distance_to(boss.global_position)
+	if dist > boss.get_melee_range() + 1.4:
+		return
+	if player.is_invincible() or player.msec_since_dodge_start() <= JUST_WINDOW_MSEC:
+		if _advance_layers("melee"):
+			sfx.play("just", -1.0)
+			_time_warp(0.3, 220)
+			_burst(_burst_cyan, player.global_position + Vector3(0, 1.0, 0))
+			if not steal_ready:
+				hud.banner("JUST! 振り下ろしをかわした！")
+
+func _on_charge_started() -> void:
+	sfx.play("zap", -3.0)
+	_add_shake(0.12)
+
+func _on_charge_stopped() -> void:
+	if phase != Phase.BATTLE:
+		return
+	sfx.play("counter", -1.0)
+	_add_shake(0.35)
+	_time_warp(0.25, 200)
+	_burst(_burst_sparks, boss.global_position + Vector3(0, 1.4, 0))
+	if _advance_layers("charge") and not steal_ready:
+		hud.banner("突進を止めた！")
+
+# ---------------------------------------------------------------- outcomes
+
+func _progress_summary() -> String:
+	var parts := PackedStringArray()
+	for l in layers:
+		parts.append("%s %d/%d" % [l["text"], int(l["count"]), int(l["needed"])])
+	return "、".join(parts)
 
 func _on_boss_died() -> void:
 	sfx.play("die", -1.0)
 	_add_shake(0.45)
+	var last := battle_index + 1 >= battles.size()
 	if steal_ready:
 		phase = Phase.WON
-		player.unlock_skill()
+		player.unlock_skill(spec["skill_id"])
 		_start_steal_fx(boss.core_world_position())
 		sfx.play("steal", -1.0)
 		hud.banner("スキル奪取！", Color(0.5, 1.0, 0.6))
 		_spawn_dummy()
-		hud.show_result("スキル奪取成功！\n\nフレイムダッシュ（ランクI）を奪った。\nQ キー／スキルボタンで発動できる。\n練習用ゴーレムを用意したので、試し斬りしてみよう。", true)
+		var text := "スキル奪取成功！\n\n%s（ランク%s）を奪った。\n" % [spec["skill_name"], EnemyData.rank_label(spec["skill_rank"])]
+		if last:
+			text += "\n全ての戦いを終えた！ 奪った技で試し斬りしてみよう。"
+		else:
+			text += "練習用ゴーレムで試すか、次の戦いへ進もう。"
+		hud.show_result(text, true, not last)
 	else:
 		phase = Phase.MISSED
 		player.input_enabled = false
-		hud.show_result("取り逃がし…\n\n条件未達（%d / %d）のまま倒したため、\nフレイムダッシュは失われた。\nアーケード式：この周回では二度と奪えない。\n（プロトタイプではリスタート＝新しい周回）" % [counter_count, CONDITION_NEEDED], false)
+		var text := "取り逃がし…\n\n条件未達（%s）のまま倒したため、\n%sは失われた。\nアーケード式：この周回では二度と奪えない。\n" % [_progress_summary(), spec["skill_name"]]
+		if last:
+			text += "\n全ての戦いを終えた。（リスタート＝新しい周回）"
+		else:
+			text += "次の戦いへ進むことはできる。"
+		hud.show_result(text, false, not last)
 
 func _on_player_died() -> void:
 	if phase == Phase.WON:
 		return
 	phase = Phase.DEAD
 	player.input_enabled = false
-	hud.show_result("倒れてしまった…\n\n条件の進捗は %d / %d だった。\nイグニスの動きを思い出して、もう一度挑もう。" % [counter_count, CONDITION_NEEDED], false)
+	hud.show_result("倒れてしまった…\n\n条件の進捗は %s だった。\n%sの動きを思い出して、もう一度挑もう。" % [_progress_summary(), spec["name"]], false)
 
 func _spawn_dummy() -> void:
-	if _dummy:
-		return
-	_dummy = PracticeDummy.new()
-	_dummy.position = Vector3(5, 0, 2)
-	add_child(_dummy)
+	if not _dummy:
+		_dummy = PracticeDummy.new()
+		_dummy.position = Vector3(5, 0, 2)
+		add_child(_dummy)
+	_dummy.visible = true
+	_dummy.add_to_group("hostile")
 
 # ---------------------------------------------------------------- steal FX
 
 ## The key visual: light streams from the boss's core into the player.
 func _start_steal_fx(from: Vector3) -> void:
-	_flash_fire_light(from, 6.0)
+	_flash_skill_light(from, 6.0)
 	for i in 16:
 		var orb := MeshInstance3D.new()
 		var sm := SphereMesh.new()
@@ -456,9 +755,9 @@ func _start_steal_fx(from: Vector3) -> void:
 		orb.mesh = sm
 		var m := StandardMaterial3D.new()
 		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		m.albedo_color = Color(1.0, 0.55, 0.12)
+		m.albedo_color = _accent
 		m.emission_enabled = true
-		m.emission = Color(1.0, 0.45, 0.06)
+		m.emission = _accent
 		m.emission_energy_multiplier = 3.5
 		orb.material_override = m
 		add_child(orb)

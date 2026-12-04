@@ -1,0 +1,303 @@
+class_name EnemyData
+extends RefCounted
+## Enemy factory data: every enemy is a combination of parts, never
+## hand-built one by one (proposal ch.04 "Enemy Factory").
+##   frame (素体)     : body plan, movement, base stats
+##   core (スキル核)   : element, signature area skill, stealable skill
+##   pattern (行動)   : how the parts are used in the fight
+##   rank (ランク補正) : multiplies stats and deepens steal conditions
+## compose() merges the four into one flat spec the Boss consumes.
+## Steal conditions are data too: a list of layers, each layer being
+## {source, needed, text}. All layers must be filled to steal.
+
+# ------------------------------------------------------------------ parts
+
+const FRAMES := {
+	"colossus": {
+		"label": "巨像型",
+		"scale": 1.0, "bulk": 1.0,
+		"body_color": Color(0.33, 0.31, 0.39),
+		"trim_color": Color(0.21, 0.20, 0.26),
+		"hp": 300.0, "speed": 2.3, "speed_enraged": 3.0,
+		"melee_range": 3.1, "melee_damage": 10.0,
+		"melee_windup": 0.5, "melee_windup_chain": 0.34, "melee_cooldown": 1.1,
+	},
+	"knight": {
+		"label": "騎士型",
+		"scale": 0.8, "bulk": 0.6,
+		"body_color": Color(0.30, 0.33, 0.42),
+		"trim_color": Color(0.18, 0.19, 0.24),
+		"hp": 230.0, "speed": 3.3, "speed_enraged": 3.9,
+		"melee_range": 2.6, "melee_damage": 8.0,
+		"melee_windup": 0.38, "melee_windup_chain": 0.26, "melee_cooldown": 0.8,
+	},
+	"imp": {
+		"label": "小鬼",
+		"scale": 0.5, "bulk": 0.45,
+		"body_color": Color(0.36, 0.33, 0.42),
+		"trim_color": Color(0.22, 0.21, 0.27),
+		"hp": 36.0, "speed": 3.6, "speed_enraged": 3.6,
+		"melee_range": 1.8, "melee_damage": 7.0,
+		"melee_windup": 0.38, "melee_windup_chain": 0.3, "melee_cooldown": 0.9,
+	},
+}
+
+const CORES := {
+	"flame": {
+		"label": "炎",
+		"area_tag": "pillar",
+		"area_damage": 25.0, "area_radius": 2.4,
+		"telegraph": 1.15, "telegraph_enraged": 0.95, "telegraph_chain": 0.8,
+		"core_color": Color(1.0, 0.35, 0.03),
+		"light_color": Color(1.0, 0.45, 0.1),
+		"eye_color": Color(1.0, 0.25, 0.02),
+		"tele_color": Color(1.0, 0.2, 0.05),
+		"bar_color": Color(0.95, 0.35, 0.15),
+		"charge_damage": 0.0, "charge_speed": 0.0,
+	},
+	"lightning": {
+		"label": "雷",
+		"area_tag": "strike",
+		"area_damage": 22.0, "area_radius": 2.2,
+		"telegraph": 1.0, "telegraph_enraged": 0.85, "telegraph_chain": 0.7,
+		"core_color": Color(0.45, 0.9, 1.0),
+		"light_color": Color(0.4, 0.8, 1.0),
+		"eye_color": Color(0.6, 0.95, 1.0),
+		"tele_color": Color(0.35, 0.85, 1.0),
+		"bar_color": Color(0.35, 0.75, 1.0),
+		"charge_damage": 18.0, "charge_speed": 15.0,
+	},
+	"none": {
+		"label": "灰",
+		"area_tag": "",
+		"area_damage": 0.0, "area_radius": 0.0,
+		"telegraph": 1.0, "telegraph_enraged": 1.0, "telegraph_chain": 1.0,
+		"core_color": Color(0.45, 0.45, 0.5),
+		"light_color": Color(0.6, 0.6, 0.65),
+		"eye_color": Color(0.8, 0.8, 0.85),
+		"tele_color": Color(0.5, 0.5, 0.55),
+		"bar_color": Color(0.55, 0.55, 0.6),
+		"charge_damage": 0.0, "charge_speed": 0.0,
+	},
+}
+
+const PATTERNS := {
+	"siege": {
+		"label": "攻城",
+		"speed_mult": 1.0,
+		"melee_chain": 2, "melee_chain_enraged": 3,
+		"skill_interval": 3.6, "skill_interval_enraged": 2.6,
+		"seq": 2, "seq_enraged": 3,
+		"has_charge": false,
+	},
+	"storm": {
+		"label": "嵐",
+		"speed_mult": 1.15,
+		"melee_chain": 1, "melee_chain_enraged": 2,
+		"skill_interval": 3.0, "skill_interval_enraged": 2.4,
+		"seq": 1, "seq_enraged": 2,
+		"has_charge": true,
+	},
+}
+
+## Rank = "complexity added by fixed steps": stats scale up, and the
+## steal condition gains layers (defined per enemy, following this).
+const RANKS := {
+	1: {"hp": 1.0, "speed": 1.0, "dmg": 1.0, "telegraph": 1.0},
+	2: {"hp": 1.15, "speed": 1.06, "dmg": 1.08, "telegraph": 0.93},
+	3: {"hp": 1.3, "speed": 1.12, "dmg": 1.16, "telegraph": 0.86},
+	4: {"hp": 1.5, "speed": 1.18, "dmg": 1.25, "telegraph": 0.8},
+}
+
+const RANK_LABELS := ["I", "II", "III", "IV"]
+
+const SKILLS := {
+	"flame_dash": {"name": "フレイムダッシュ", "rank": 1},
+	"flame_dash_2": {"name": "残り火ダッシュ", "rank": 2},
+	"lightning_dash": {"name": "ライトニングダッシュ", "rank": 2},
+}
+
+const ROUTES := {
+	"normal": ["ignis", "volt"],
+	"elite": ["ignis_ii", "volt"],
+}
+
+# ------------------------------------------------------------------ compose
+
+static func rank_label(rank: int) -> String:
+	return RANK_LABELS[clampi(rank - 1, 0, 3)]
+
+static func compose(frame_id: String, core_id: String, pattern_id: String, rank: int,
+		enemy_id := "", display_name := "", skill_id := "",
+		conditions: Array = [], enrage_banner := "", note := "") -> Dictionary:
+	var f: Dictionary = FRAMES[frame_id]
+	var c: Dictionary = CORES[core_id]
+	var p: Dictionary = PATTERNS[pattern_id]
+	var r: Dictionary = RANKS[clampi(rank, 1, 4)]
+	if display_name == "":
+		display_name = "%sの%s" % [c["label"], f["label"]]
+	var spec := {
+		"id": enemy_id,
+		"name": display_name,
+		"frame_id": frame_id, "core_id": core_id, "pattern_id": pattern_id,
+		"rank": rank, "rank_label": rank_label(rank),
+		"scale": f["scale"], "bulk": f["bulk"],
+		"body_color": f["body_color"], "trim_color": f["trim_color"],
+		"max_hp": roundf(float(f["hp"]) * float(r["hp"])),
+		"speed": float(f["speed"]) * float(p["speed_mult"]) * float(r["speed"]),
+		"speed_enraged": float(f["speed_enraged"]) * float(p["speed_mult"]) * float(r["speed"]),
+		"melee_range": f["melee_range"],
+		"melee_damage": float(f["melee_damage"]) * float(r["dmg"]),
+		"melee_windup": f["melee_windup"], "melee_windup_chain": f["melee_windup_chain"],
+		"melee_cooldown": f["melee_cooldown"],
+		"melee_chain": p["melee_chain"], "melee_chain_enraged": p["melee_chain_enraged"],
+		"area_tag": c["area_tag"],
+		"area_damage": float(c["area_damage"]) * float(r["dmg"]),
+		"area_radius": c["area_radius"],
+		"telegraph": float(c["telegraph"]) * float(r["telegraph"]),
+		"telegraph_enraged": float(c["telegraph_enraged"]) * float(r["telegraph"]),
+		"telegraph_chain": float(c["telegraph_chain"]) * float(r["telegraph"]),
+		"skill_interval": p["skill_interval"], "skill_interval_enraged": p["skill_interval_enraged"],
+		"seq": p["seq"], "seq_enraged": p["seq_enraged"],
+		"has_charge": p["has_charge"],
+		"charge_damage": float(c["charge_damage"]) * float(r["dmg"]),
+		"charge_speed": c["charge_speed"],
+		"core_color": c["core_color"], "light_color": c["light_color"],
+		"eye_color": c["eye_color"], "tele_color": c["tele_color"],
+		"bar_color": c["bar_color"],
+		"skill_id": skill_id,
+		"skill_name": SKILLS[skill_id]["name"] if SKILLS.has(skill_id) else "",
+		"skill_rank": SKILLS[skill_id]["rank"] if SKILLS.has(skill_id) else 0,
+		"conditions": conditions,
+		"enrage_banner": enrage_banner,
+		"note": note,
+	}
+	return spec
+
+static func enemy_spec(enemy_id: String) -> Dictionary:
+	match enemy_id:
+		"ignis":
+			return compose("colossus", "flame", "siege", 1, "ignis",
+				"炎の巨像 イグニス", "flame_dash",
+				[{"source": "pillar", "needed": 3, "text": "炎柱の瞬間、範囲内でジャスト回避"}],
+				"イグニスが怒りに燃える！",
+				"HPが半分を切ると激化する。炎柱と連撃が苛烈になるぞ。")
+		"ignis_ii":
+			return compose("colossus", "flame", "siege", 2, "ignis_ii",
+				"紅蓮の巨像 イグニス", "flame_dash_2",
+				[{"source": "pillar", "needed": 3, "text": "炎柱の瞬間、範囲内でジャスト回避"},
+				 {"source": "melee", "needed": 2, "text": "近接の振り下ろしをジャスト回避"}],
+				"紅蓮のイグニスが怒りに燃える！",
+				"上位個体：条件が2層になっている。近接の振り下ろしも回避で読め。")
+		"volt":
+			return compose("colossus", "lightning", "storm", 2, "volt",
+				"嵐の騎士 ヴォルト", "lightning_dash",
+				[{"source": "strike", "needed": 2, "text": "落雷の瞬間、範囲内でジャスト回避"},
+				 {"source": "charge", "needed": 1, "text": "雷の突進を攻撃で迎え撃ち、止めろ"}],
+				"ヴォルトの雷が荒れ狂う！",
+				"巨像の素体に雷核を積んだ騎士。落雷と突進で間合いを詰めてくる。突進は攻撃で迎え撃つと止められる。")
+	return compose("colossus", "flame", "siege", 1, enemy_id)
+
+## Fresh, mutable copy of the spec's condition layers with counters.
+static func condition_layers(spec: Dictionary) -> Array:
+	var out: Array = []
+	for c in spec.get("conditions", []):
+		out.append({
+			"source": c["source"], "needed": int(c["needed"]),
+			"text": c["text"], "count": 0,
+		})
+	return out
+
+# ------------------------------------------------------------------ mobs (道中)
+## Road-section mobs come from the SAME parts as the bosses: a small
+## frame x a core x one simple behaviour pattern. They are the boss's
+## rehearsal — a caster mob fires a small version of the boss's area
+## skill, a charger mob rehearses the counter-stop. Mobs carry an
+## empty skill_id for now: stealing stays a boss-only system, but the
+## data shape already allows mob skills later.
+
+const MOB_PATTERNS := {
+	"chase": {
+		"label": "追跡", "speed_mult": 1.0,
+		"cast_interval": 0.0, "cast_damage": 0.0, "cast_radius": 0.0,
+		"cast_telegraph": 0.0, "keep_distance": 0.0,
+		"charge_damage": 0.0, "charge_speed": 0.0, "charge_cooldown": 0.0,
+	},
+	"cast": {
+		"label": "詠唱", "speed_mult": 0.8,
+		"cast_interval": 2.8, "cast_damage": 9.0, "cast_radius": 1.7,
+		"cast_telegraph": 0.75, "keep_distance": 6.5,
+		"charge_damage": 0.0, "charge_speed": 0.0, "charge_cooldown": 0.0,
+	},
+	"charge": {
+		"label": "突進", "speed_mult": 0.95,
+		"cast_interval": 0.0, "cast_damage": 0.0, "cast_radius": 0.0,
+		"cast_telegraph": 0.0, "keep_distance": 0.0,
+		"charge_damage": 10.0, "charge_speed": 11.0, "charge_cooldown": 2.6,
+	},
+}
+
+static func mob_spec(frame_id: String, core_id: String, pattern_id: String) -> Dictionary:
+	var f: Dictionary = FRAMES[frame_id]
+	var c: Dictionary = CORES[core_id]
+	var p: Dictionary = MOB_PATTERNS[pattern_id]
+	return {
+		"frame_id": frame_id, "core_id": core_id, "pattern_id": pattern_id,
+		"label": "%sの%s" % [c["label"], f["label"]],
+		"scale": f["scale"], "bulk": f["bulk"],
+		"body_color": f["body_color"], "trim_color": f["trim_color"],
+		"max_hp": f["hp"],
+		"speed": float(f["speed"]) * float(p["speed_mult"]),
+		"melee_range": f["melee_range"], "melee_damage": f["melee_damage"],
+		"melee_windup": f["melee_windup"], "melee_cooldown": f["melee_cooldown"],
+		"area_tag": c["area_tag"],
+		"core_color": c["core_color"], "light_color": c["light_color"],
+		"eye_color": c["eye_color"], "tele_color": c["tele_color"],
+		"cast_interval": p["cast_interval"], "cast_damage": p["cast_damage"],
+		"cast_radius": p["cast_radius"], "cast_telegraph": p["cast_telegraph"],
+		"keep_distance": p["keep_distance"],
+		"charge_damage": p["charge_damage"], "charge_speed": p["charge_speed"],
+		"charge_cooldown": p["charge_cooldown"],
+		"skill_id": "",  # future expansion: mob steal skills
+	}
+
+## Encounters per boss stage: 2 short waves of part-built mobs whose
+## tricks are small versions of that stage's boss.
+static func road_waves(enemy_id: String) -> Array:
+	match enemy_id:
+		"volt":
+			return [
+				[{"frame": "imp", "core": "lightning", "pattern": "cast"}],
+				[{"frame": "imp", "core": "lightning", "pattern": "charge"},
+				 {"frame": "imp", "core": "lightning", "pattern": "chase"}],
+			]
+		"ignis_ii":
+			return [
+				[{"frame": "imp", "core": "flame", "pattern": "chase"},
+				 {"frame": "imp", "core": "none", "pattern": "chase"}],
+				[{"frame": "imp", "core": "flame", "pattern": "cast"},
+				 {"frame": "imp", "core": "flame", "pattern": "chase"}],
+			]
+		_:  # ignis and any future flame stage
+			return [
+				[{"frame": "imp", "core": "flame", "pattern": "chase"}],
+				[{"frame": "imp", "core": "flame", "pattern": "cast"},
+				 {"frame": "imp", "core": "none", "pattern": "chase"}],
+			]
+
+## Teaching lines shown during the road: what to practise, and how it
+## maps onto the boss waiting at the end of the stage.
+static func road_hint(enemy_id: String) -> PackedStringArray:
+	match enemy_id:
+		"volt":
+			return PackedStringArray([
+				"雷の小鬼：落雷の小型版と雷の突進を使う",
+				"突進は攻撃で迎え撃つと止められる（ボスも同じ）",
+				"落雷は発動の瞬間に回避で抜ける練習を",
+			])
+		_:  # flame stages
+			return PackedStringArray([
+				"炎の小鬼：近づいて殴る／炎柱の小型版を放つ",
+				"炎柱は発動の瞬間に回避で抜ける練習を",
+				"ボスの炎柱も同じ読みで避けられる",
+			])

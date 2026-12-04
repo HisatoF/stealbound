@@ -7,20 +7,27 @@ extends CanvasLayer
 signal start_pressed
 signal restart_pressed
 signal close_pressed
+signal route_chosen(route: String)
+signal next_pressed
 
 var player_ref: Player
 
 var _player_bar: ProgressBar
 var _boss_bar: ProgressBar
+var _boss_fill: StyleBoxFlat
 var _boss_name_label: Label
 var _condition_label: Label
 var _condition_panel: PanelContainer
 var _banner: Label
 var _banner_alpha := 0.0
+var _route_panel: CenterContainer
 var _intro_panel: CenterContainer
+var _disc_title: Label
+var _disc_body: Label
 var _result_panel: CenterContainer
 var _result_label: Label
 var _close_btn: Button
+var _next_btn: Button
 var _font: Font
 
 # Touch controls
@@ -43,6 +50,7 @@ func _ready() -> void:
 	_font = _load_font()
 	_build_top_bar()
 	_build_banner()
+	_build_route()
 	_build_intro()
 	_build_result()
 	_build_touch()
@@ -111,6 +119,7 @@ func _build_top_bar() -> void:
 	_boss_name_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	bbox.add_child(_boss_name_label)
 	_boss_bar = _bar(440, Color(0.95, 0.35, 0.15))
+	_boss_fill = _boss_bar.get_theme_stylebox("fill") as StyleBoxFlat
 	bbox.add_child(_boss_bar)
 	top.add_child(bbox)
 
@@ -165,18 +174,67 @@ func _panel_box(title: String, title_color: Color) -> VBoxContainer:
 	cc.visible = false
 	return vb
 
-func _build_intro() -> void:
-	var vb := _panel_box("STEALBOUND — STEP1 プロトタイプ", Color(1.0, 0.85, 0.4))
-	_intro_panel = vb.get_parent().get_parent() as CenterContainer
-	var desc := _label("中ボス：炎の巨像 イグニス\n\n奪えるスキル：フレイムダッシュ（ランクI）\n奪取条件：炎柱の発動の瞬間、範囲の中でジャスト回避を決めろ ×3回\n\n条件を満たしてから倒せばスキルを奪える。\n満たさずに倒すと、その周回では二度と奪えない。\nイグニスはHPが半分を切ると激化する。炎柱と連撃が苛烈になるぞ。\n\n操作：WASD 移動 ／ J・クリック 攻撃（連打で3段コンボ）／ Space・右クリック 回避 ／ Q スキル（奪取後）", 17)
-	vb.add_child(desc)
+func _panel_button(text: String, min_size := Vector2(220, 52)) -> Button:
 	var btn := Button.new()
-	btn.text = "戦闘開始"
-	btn.custom_minimum_size = Vector2(220, 52)
+	btn.text = text
+	btn.custom_minimum_size = min_size
 	btn.add_theme_font_override("font", _font)
 	btn.add_theme_font_size_override("font_size", 20)
+	return btn
+
+func _build_route() -> void:
+	var vb := _panel_box("STEALBOUND — プロトタイプ", Color(1.0, 0.85, 0.4))
+	_route_panel = vb.get_parent().get_parent() as CenterContainer
+	var desc := _label("条件を満たしてボスを倒し、技を奪う3Dアクション。\nこのプロトタイプでは2戦を続けて戦える。\n\n第1戦：炎の巨像（炎）　→　第2戦：嵐の騎士 ヴォルト（雷）\n\nルートを選んで出撃しよう。\n・通常ルート：第1戦はランクIのイグニス\n・上位ルート：第1戦はランクIIの上位個体（条件2層・上位スキル）\n\nどちらのルートでも、条件未達で倒した技はその周回では二度と奪えない。", 17)
+	vb.add_child(desc)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	row.alignment = BoxContainer.ALIGNMENT_CENTER
+	vb.add_child(row)
+	var b1 := _panel_button("通常ルートで出撃")
+	b1.pressed.connect(func() -> void: emit_signal("route_chosen", "normal"))
+	row.add_child(b1)
+	var b2 := _panel_button("上位ルートで出撃")
+	b2.pressed.connect(func() -> void: emit_signal("route_chosen", "elite"))
+	row.add_child(b2)
+	_route_panel.visible = true
+
+func _build_intro() -> void:
+	# Per-battle disclosure: title/body are filled by show_disclosure().
+	var cc := CenterContainer.new()
+	cc.set_anchors_preset(Control.PRESET_FULL_RECT)
+	add_child(cc)
+	var pc := PanelContainer.new()
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.06, 0.07, 0.1, 0.95)
+	sb.set_corner_radius_all(12)
+	sb.set_content_margin_all(26)
+	sb.set_border_width_all(1)
+	sb.border_color = Color(1, 1, 1, 0.2)
+	pc.add_theme_stylebox_override("panel", sb)
+	cc.add_child(pc)
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 14)
+	pc.add_child(vb)
+	_disc_title = _label("", 30, Color(1.0, 0.85, 0.4))
+	_disc_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(_disc_title)
+	_disc_body = _label("", 17)
+	vb.add_child(_disc_body)
+	var btn := _panel_button("戦闘開始")
 	btn.pressed.connect(func() -> void: emit_signal("start_pressed"))
 	vb.add_child(btn)
+	_intro_panel = cc
+	_intro_panel.visible = false
+
+func show_route() -> void:
+	_route_panel.visible = true
+	_intro_panel.visible = false
+
+func show_disclosure(title: String, body: String) -> void:
+	_route_panel.visible = false
+	_disc_title.text = title
+	_disc_body.text = body
 	_intro_panel.visible = true
 
 func _build_result() -> void:
@@ -188,6 +246,13 @@ func _build_result() -> void:
 	row.add_theme_constant_override("separation", 12)
 	row.alignment = BoxContainer.ALIGNMENT_CENTER
 	vb.add_child(row)
+	_next_btn = Button.new()
+	_next_btn.text = "次の戦いへ"
+	_next_btn.custom_minimum_size = Vector2(180, 48)
+	_next_btn.add_theme_font_override("font", _font)
+	_next_btn.add_theme_font_size_override("font_size", 18)
+	_next_btn.pressed.connect(func() -> void: emit_signal("next_pressed"))
+	row.add_child(_next_btn)
 	var restart := Button.new()
 	restart.text = "リスタート"
 	restart.custom_minimum_size = Vector2(180, 48)
@@ -313,6 +378,24 @@ func set_condition(count: int, needed: int, ready: bool) -> void:
 	else:
 		_condition_label.text = "奪取条件【ランクI】\nフレイムダッシュ\n炎柱の瞬間、範囲内でジャスト回避\n進捗 %d / %d" % [count, needed]
 
+## Layered conditions (STEP3): one line per layer, all shown at once
+## so "あと1回" is visible for every layer during the fight.
+func set_conditions(header: String, lines: PackedStringArray, ready: bool) -> void:
+	var text := header
+	for line in lines:
+		text += "\n" + line
+	if ready:
+		text += "\n★ 奪取可能 — コアが露出している\nとどめを刺せ！"
+	_condition_label.text = text
+
+func set_boss_name(text: String, color: Color) -> void:
+	_boss_name_label.text = text
+	_boss_name_label.add_theme_color_override("font_color", color)
+
+func set_boss_fill(color: Color) -> void:
+	if _boss_fill:
+		_boss_fill.bg_color = color
+
 ## Punchy feedback when the steal counter advances: the condition
 ## panel pops and flashes so progress is felt, not just read.
 func pop_condition() -> void:
@@ -329,9 +412,10 @@ func banner(text: String, color := Color(1.0, 0.85, 0.3)) -> void:
 	_banner.add_theme_color_override("font_color", color)
 	_banner_alpha = 1.0
 
-func show_result(text: String, can_close: bool) -> void:
+func show_result(text: String, can_close: bool, can_next := false) -> void:
 	_result_label.text = text
 	_close_btn.visible = can_close
+	_next_btn.visible = can_next
 	_result_panel.visible = true
 
 func hide_result() -> void:
@@ -339,6 +423,7 @@ func hide_result() -> void:
 
 func hide_intro() -> void:
 	_intro_panel.visible = false
+	_route_panel.visible = false
 
 func _process(delta: float) -> void:
 	if _banner_alpha > 0.0:

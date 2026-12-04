@@ -23,6 +23,19 @@ const SKILL_DAMAGE := 26.0
 const SKILL_SPEED := 21.0
 const SKILL_TIME := 0.30
 const SKILL_COOLDOWN := 1.1
+
+## Stolen-skill behaviour table. Each dash is deliberately different:
+## flame = balanced single hit + fire trail; nokoribi (rank II flame)
+## = same dash, but the trail stays as damaging fire zones;
+## lightning = much faster, shorter cooldown, hits everything passed.
+const SKILL_SPECS := {
+	"flame_dash": {"speed": 21.0, "time": 0.30, "damage": 26.0, "cooldown": 1.1,
+		"color": Color(1.0, 0.45, 0.1), "trail": "fire", "multi": false},
+	"flame_dash_2": {"speed": 21.0, "time": 0.30, "damage": 26.0, "cooldown": 1.1,
+		"color": Color(1.0, 0.55, 0.15), "trail": "fire_zone", "multi": false},
+	"lightning_dash": {"speed": 36.0, "time": 0.17, "damage": 20.0, "cooldown": 0.65,
+		"color": Color(0.45, 0.9, 1.0), "trail": "spark", "multi": true},
+}
 const ARENA_RADIUS := 15.5
 const HURT_TIME := 0.22
 
@@ -35,9 +48,20 @@ const COMBO_LUNGE := [2.6, 2.6, 5.4]
 var max_hp := 100.0
 var hp := 100.0
 var input_enabled := false
-var has_skill := false  ## True once the Flame Dash has been stolen.
+var has_skill := false  ## True once any skill has been stolen.
+var skill_ids: Array = []  ## Stolen skills, in acquisition order.
+var current_skill := ""  ## Skill id of the dash in progress.
 var touch_move := Vector2.ZERO  ## Set by HUD virtual joystick.
 var arena_center := Vector3.ZERO
+
+# Active dash parameters (resolved from SKILL_SPECS at dash start).
+var _dash_speed := SKILL_SPEED
+var _dash_damage := SKILL_DAMAGE
+var _dash_trail := "fire"
+var _dash_color := Color(1.0, 0.45, 0.1)
+var _dash_multi := false
+var _dash_hit_set: Dictionary = {}
+var _zones: Array = []  ## lingering fire zones {node, life, tick}
 
 var _dodge_timer := 0.0
 var _dodge_cooldown := 0.0
@@ -261,7 +285,9 @@ func _physics_process(delta: float) -> void:
 		if Input.is_action_just_pressed("dodge"):
 			try_dodge()
 		if Input.is_action_just_pressed("skill"):
-			try_skill()
+			try_skill_slot(0)
+		if Input.is_action_just_pressed("skill2"):
+			try_skill_slot(1)
 
 	var move_dir := Vector3(input_dir.x, 0.0, input_dir.y)
 	if move_dir.length() > 1.0:
@@ -275,7 +301,7 @@ func _physics_process(delta: float) -> void:
 	var planar := Vector3.ZERO
 	if _skill_timer > 0.0:
 		_skill_timer -= delta
-		planar = -global_transform.basis.z * SKILL_SPEED
+		planar = -global_transform.basis.z * _dash_speed
 		_update_skill_dash(delta)
 	elif _dodge_timer > 0.0:
 		_dodge_timer -= delta
@@ -296,6 +322,7 @@ func _physics_process(delta: float) -> void:
 	move_and_slide()
 	_clamp_to_arena()
 	_update_trail(delta)
+	_update_zones(delta)
 	_update_ghosts(delta)
 
 func _clamp_to_arena() -> void:
@@ -375,49 +402,124 @@ func is_invincible() -> bool:
 func msec_since_dodge_start() -> int:
 	return Time.get_ticks_msec() - last_dodge_start_msec
 
+## Use the most recently stolen skill (touch button / legacy callers).
 func try_skill() -> void:
+	if skill_ids.is_empty():
+		return
+	_start_dash(skill_ids[skill_ids.size() - 1])
+
+## Use the skill in the given acquisition slot (Q = slot 0, E = slot 1).
+func try_skill_slot(idx: int) -> void:
+	if idx < 0 or idx >= skill_ids.size():
+		# Fall back to the newest skill so a single-skill build always works.
+		try_skill()
+		return
+	_start_dash(skill_ids[idx])
+
+func _start_dash(skill_id: String) -> void:
 	if not input_enabled or not has_skill:
 		return
 	if _skill_cooldown > 0.0 or _skill_timer > 0.0 or _dodge_timer > 0.0:
 		return
-	_skill_timer = SKILL_TIME
-	_skill_cooldown = SKILL_COOLDOWN
+	var sp: Dictionary = SKILL_SPECS.get(skill_id, SKILL_SPECS["flame_dash"])
+	current_skill = skill_id
+	_dash_speed = float(sp["speed"])
+	_dash_damage = float(sp["damage"])
+	_dash_trail = sp["trail"]
+	_dash_color = sp["color"]
+	_dash_multi = bool(sp["multi"])
+	_skill_timer = float(sp["time"])
+	_skill_cooldown = float(sp["cooldown"])
 	_skill_hit_done = false
+	_dash_hit_set.clear()
 	_trail_timer = 0.0
 	_combo_stage = 0
 	emit_signal("skill_used")
 
 func _update_skill_dash(delta: float) -> void:
-	# Damage hostiles touched during the dash, once per dash.
-	if not _skill_hit_done:
-		for node in get_tree().get_nodes_in_group("hostile"):
-			if not is_instance_valid(node):
-				continue
-			var to: Vector3 = (node as Node3D).global_position - global_position
-			to.y = 0.0
-			if to.length() <= 1.9:
-				if node.has_method("take_damage"):
-					node.take_damage(SKILL_DAMAGE)
-				emit_signal("hit_connected", (node as Node3D).global_position + Vector3(0, 1.2, 0), true)
-				_skill_hit_done = true
-	# Spawn fire trail pieces.
+	# Damage hostiles touched during the dash. Single-hit skills stop
+	# at the first target; the lightning dash cuts through everything.
+	for node in get_tree().get_nodes_in_group("hostile"):
+		if not is_instance_valid(node):
+			continue
+		if _dash_hit_set.has(node.get_instance_id()):
+			continue
+		if not _dash_multi and _skill_hit_done:
+			break
+		var to: Vector3 = (node as Node3D).global_position - global_position
+		to.y = 0.0
+		if to.length() <= 1.9:
+			_dash_hit_set[node.get_instance_id()] = true
+			if node.has_method("take_damage"):
+				node.take_damage(_dash_damage)
+			emit_signal("hit_connected", (node as Node3D).global_position + Vector3(0, 1.2, 0), true)
+			_skill_hit_done = true
+	# Spawn trail pieces in the dash's element color.
 	_trail_timer -= delta
 	if _trail_timer <= 0.0:
 		_trail_timer = 0.03
 		var piece := MeshInstance3D.new()
 		var bm := BoxMesh.new()
-		bm.size = Vector3(0.8, 1.1, 0.8)
+		bm.size = Vector3(0.5, 1.2, 0.5) if _dash_trail == "spark" else Vector3(0.8, 1.1, 0.8)
 		piece.mesh = bm
 		var m := StandardMaterial3D.new()
-		m.albedo_color = Color(1.0, 0.45, 0.1, 0.75)
+		m.albedo_color = Color(_dash_color.r, _dash_color.g, _dash_color.b, 0.75)
 		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		m.emission_enabled = true
-		m.emission = Color(1.0, 0.4, 0.05)
-		m.emission_energy_multiplier = 2.0
+		m.emission = _dash_color
+		m.emission_energy_multiplier = 2.6 if _dash_trail == "spark" else 2.0
 		piece.material_override = m
 		get_parent().add_child(piece)
 		piece.global_position = global_position + Vector3(0, 0.6, 0)
-		_trail_parts.append({"node": piece, "life": 0.45})
+		_trail_parts.append({"node": piece, "life": 0.25 if _dash_trail == "spark" else 0.45})
+		if _dash_trail == "fire_zone":
+			_spawn_zone(global_position)
+
+## Nokoribi Dash: the trail stays behind as burning ground that keeps
+## damaging anything standing in it for a few seconds.
+func _spawn_zone(at: Vector3) -> void:
+	var zone := MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.top_radius = 0.95
+	cm.bottom_radius = 0.95
+	cm.height = 0.9
+	zone.mesh = cm
+	var m := StandardMaterial3D.new()
+	m.albedo_color = Color(1.0, 0.5, 0.12, 0.32)
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.emission_enabled = true
+	m.emission = Color(1.0, 0.42, 0.05)
+	m.emission_energy_multiplier = 1.6
+	zone.material_override = m
+	zone.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	get_parent().add_child(zone)
+	zone.global_position = Vector3(at.x, 0.5, at.z)
+	_zones.append({"node": zone, "life": 2.5, "tick": 0.0})
+
+func _update_zones(delta: float) -> void:
+	for i in range(_zones.size() - 1, -1, -1):
+		var e: Dictionary = _zones[i]
+		e["life"] = float(e["life"]) - delta
+		e["tick"] = float(e["tick"]) - delta
+		var n: MeshInstance3D = e["node"]
+		if float(e["life"]) <= 0.0:
+			n.queue_free()
+			_zones.remove_at(i)
+			continue
+		if float(e["tick"]) <= 0.0:
+			e["tick"] = 0.5
+			for node in get_tree().get_nodes_in_group("hostile"):
+				if not is_instance_valid(node):
+					continue
+				var to: Vector3 = (node as Node3D).global_position - n.global_position
+				to.y = 0.0
+				if to.length() <= 1.15 and node.has_method("take_damage"):
+					node.take_damage(8.0)
+		var m := n.material_override as StandardMaterial3D
+		var c := m.albedo_color
+		c.a = 0.32 * clampf(float(e["life"]) / 2.5, 0.0, 1.0)
+		m.albedo_color = c
+		_zones[i] = e
 
 func _update_trail(delta: float) -> void:
 	for i in range(_trail_parts.size() - 1, -1, -1):
@@ -628,10 +730,18 @@ func take_damage(amount: float) -> void:
 	if hp <= 0.0:
 		emit_signal("died")
 
-func unlock_skill() -> void:
+func unlock_skill(skill_id := "flame_dash") -> void:
+	if not skill_ids.has(skill_id):
+		skill_ids.append(skill_id)
 	has_skill = true
+
+func reset_hp() -> void:
+	hp = max_hp
+	emit_signal("hp_changed", hp, max_hp)
 
 func reset_full() -> void:
 	hp = max_hp
 	has_skill = false
+	skill_ids.clear()
+	current_skill = ""
 	emit_signal("hp_changed", hp, max_hp)

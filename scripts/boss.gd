@@ -1,58 +1,91 @@
 class_name Boss
 extends CharacterBody3D
-## Mid-boss "Ignis, the Flame Colossus" (prototype, primitive meshes on
-## a posed rig: body pivot, head pivot, two arm pivots, hover base).
-## Skill attack: telegraphed fire pillars in a chain on the player's
-## position. At 50% HP he enrages: faster, longer pillar chains, a
-## 3-hit melee combo. The steal condition is judged in main.gd from
-## the skill_fired signal.
+## A boss assembled from parts (see EnemyData): frame x core x pattern
+## x rank. The body is primitive meshes on a posed rig (body pivot,
+## head pivot, two arm pivots, hover base), tinted by the core.
+## Cores bring the signature area skill (flame = fire pillar,
+## lightning = thunder strike) and the storm pattern adds a charge
+## that can be countered by attacking it head-on.
+## The steal condition is judged in main.gd from these signals.
 
 signal hp_changed(current: float, maximum: float)
 signal died
 signal skill_telegraphed(center: Vector3)
-signal skill_fired(center: Vector3, radius: float)
+signal skill_fired(center: Vector3, radius: float, tag: String)
 signal ground_slam(at: Vector3)
 signal stepped
 signal phase_changed
+signal melee_struck(at: Vector3)
+signal charge_started
+signal charge_stopped
 
+## Ignis defaults, kept for compatibility with older callers/tests.
 const MAX_HP := 300.0
-const SPEED := 2.3
-const SPEED_ENRAGED := 3.0
-const MELEE_RANGE := 3.1
-const MELEE_DAMAGE := 10.0
-const MELEE_WINDUP := 0.5
-const MELEE_WINDUP_CHAIN := 0.34
-const MELEE_COOLDOWN := 1.1
 const SKILL_DAMAGE := 25.0
-const SKILL_RADIUS := 2.4
-const SKILL_TELEGRAPH_TIME := 1.15
-const SKILL_TELEGRAPH_TIME_ENRAGED := 0.95
-const SKILL_TELEGRAPH_CHAIN := 0.8
-const SKILL_INTERVAL := 3.6
-const SKILL_INTERVAL_ENRAGED := 2.6
-const SKILL_RANGE := 16.0
 const ARENA_RADIUS := 14.6
+const SKILL_RANGE := 16.0
+const CHARGE_WINDUP := 0.75
+const CHARGE_WINDUP_ENRAGED := 0.6
+const CHARGE_TIME := 1.25
+const STAGGER_COUNTER := 2.0
+const STAGGER_WALL := 0.9
 
-enum State { INACTIVE, CHASE, MELEE_WINDUP, MELEE_STRIKE, TELEGRAPH }
+enum State { INACTIVE, CHASE, MELEE_WINDUP, MELEE_STRIKE, TELEGRAPH, CHARGE_WINDUP, CHARGE, STAGGER }
 
+var spec: Dictionary = {}
+var enemy_id := "ignis"
+var display_name := "炎の巨像 イグニス"
+var max_hp := MAX_HP
 var hp := MAX_HP
 var active := false
 var target: Node3D
 var enraged := false
 
+# Spec-derived tuning (filled by _apply_spec).
+var _speed := 2.3
+var _speed_enraged := 3.0
+var _melee_range := 3.1
+var _melee_damage := 10.0
+var _melee_windup := 0.5
+var _melee_windup_chain := 0.34
+var _melee_cooldown_t := 1.1
+var _melee_chain_n := 2
+var _melee_chain_e := 3
+var _area_tag := "pillar"
+var _area_damage := SKILL_DAMAGE
+var _area_radius := 2.4
+var _telegraph_t := 1.15
+var _telegraph_t_e := 0.95
+var _telegraph_chain_t := 0.8
+var _skill_interval := 3.6
+var _skill_interval_e := 2.6
+var _seq_n := 2
+var _seq_e := 3
+var _has_charge := false
+var _charge_damage := 0.0
+var _charge_speed := 0.0
+
 var _state: int = State.INACTIVE
 var _skill_timer := 2.0  ## first skill comes a bit early so the loop is seen fast
 var _melee_cooldown := 0.0
 var _windup_timer := 0.0
-var _windup_duration := MELEE_WINDUP
+var _windup_duration := 0.5
 var _strike_timer := 0.0
 var _melee_chain_left := 0
 var _melee_use_left_arm := false
 var _telegraph_timer := 0.0
-var _telegraph_duration := SKILL_TELEGRAPH_TIME
+var _telegraph_duration := 1.15
 var _telegraph_center := Vector3.ZERO
-var _seq_left := 0        ## pillars remaining in the current sequence
+var _seq_left := 0        ## area skills remaining in the current sequence
 var _seq_continue := false
+var _next_is_charge := false
+var _charge_timer := 0.0
+var _charge_windup_timer := 0.0
+var _charge_dir := Vector3.ZERO
+var _charge_hit_done := false
+var _charge_chain_left := 0
+var _stagger_timer := 0.0
+var _after_stagger := "chase"
 var _flash := 0.0
 var _flinch := 0.0
 
@@ -68,12 +101,16 @@ var _core_mat: StandardMaterial3D
 var _core_light: OmniLight3D
 var _core_halo: MeshInstance3D
 var _body_mat: StandardMaterial3D
+var _body_color := Color(0.33, 0.31, 0.39)
 
 var _telegraph_ring: MeshInstance3D
 var _telegraph_inner: MeshInstance3D
 var _telegraph_edge: MeshInstance3D
 var _pillar: MeshInstance3D
 var _pillar_timer := 0.0
+var _bolt: Node3D
+var _bolt_timer := 0.0
+var _lane: MeshInstance3D
 var _core_exposed := false
 var _core_pulse := 0.0
 var _time := 0.0
@@ -90,9 +127,46 @@ var _p_rig_y := 0.0
 
 func _ready() -> void:
 	add_to_group("hostile")
+	if spec.is_empty():
+		spec = EnemyData.enemy_spec("ignis")
+	_apply_spec()
 	_build_body()
 	_build_skill_visuals()
-	hp = MAX_HP
+	hp = max_hp
+
+func _apply_spec() -> void:
+	enemy_id = spec.get("id", "ignis")
+	display_name = spec.get("name", display_name)
+	max_hp = float(spec.get("max_hp", MAX_HP))
+	_speed = float(spec.get("speed", _speed))
+	_speed_enraged = float(spec.get("speed_enraged", _speed_enraged))
+	_melee_range = float(spec.get("melee_range", _melee_range))
+	_melee_damage = float(spec.get("melee_damage", _melee_damage))
+	_melee_windup = float(spec.get("melee_windup", _melee_windup))
+	_melee_windup_chain = float(spec.get("melee_windup_chain", _melee_windup_chain))
+	_melee_cooldown_t = float(spec.get("melee_cooldown", _melee_cooldown_t))
+	_melee_chain_n = int(spec.get("melee_chain", _melee_chain_n))
+	_melee_chain_e = int(spec.get("melee_chain_enraged", _melee_chain_e))
+	_area_tag = spec.get("area_tag", _area_tag)
+	_area_damage = float(spec.get("area_damage", _area_damage))
+	_area_radius = float(spec.get("area_radius", _area_radius))
+	_telegraph_t = float(spec.get("telegraph", _telegraph_t))
+	_telegraph_t_e = float(spec.get("telegraph_enraged", _telegraph_t_e))
+	_telegraph_chain_t = float(spec.get("telegraph_chain", _telegraph_chain_t))
+	_skill_interval = float(spec.get("skill_interval", _skill_interval))
+	_skill_interval_e = float(spec.get("skill_interval_enraged", _skill_interval_e))
+	_seq_n = int(spec.get("seq", _seq_n))
+	_seq_e = int(spec.get("seq_enraged", _seq_e))
+	_has_charge = bool(spec.get("has_charge", false))
+	_charge_damage = float(spec.get("charge_damage", 0.0))
+	_charge_speed = float(spec.get("charge_speed", 0.0))
+	_body_color = spec.get("body_color", _body_color)
+
+func get_area_damage() -> float:
+	return _area_damage
+
+func get_melee_range() -> float:
+	return _melee_range
 
 func _mat(color: Color, rough := 0.85) -> StandardMaterial3D:
 	var m := StandardMaterial3D.new()
@@ -111,27 +185,35 @@ func _box(parent: Node, size: Vector3, pos: Vector3, mat: Material) -> MeshInsta
 	return mi
 
 func _build_body() -> void:
+	var bulk := float(spec.get("bulk", 1.0))
+	var body_col: Color = spec.get("body_color", _body_color)
+	var trim_col: Color = spec.get("trim_color", Color(0.21, 0.20, 0.26))
+	var core_col: Color = spec.get("core_color", Color(1.0, 0.35, 0.03))
+	var light_col: Color = spec.get("light_color", Color(1.0, 0.45, 0.1))
+	var eye_col: Color = spec.get("eye_color", Color(1.0, 0.25, 0.02))
+
 	var col := CollisionShape3D.new()
 	var cap := CapsuleShape3D.new()
-	cap.radius = 0.95
+	cap.radius = 0.95 * bulk + 0.3
 	cap.height = 3.2
 	col.shape = cap
 	col.position.y = 1.6
 	add_child(col)
 
 	_rig = Node3D.new()
+	_rig.scale = Vector3.ONE * float(spec.get("scale", 1.0))
 	add_child(_rig)
 
-	_body_mat = _mat(Color(0.33, 0.31, 0.39))
-	var trim_mat := _mat(Color(0.21, 0.20, 0.26), 0.7)
+	_body_mat = _mat(body_col)
+	var trim_mat := _mat(trim_col, 0.7)
 	trim_mat.metallic = 0.35
 
 	_body_p = Node3D.new()
 	_body_p.position.y = 1.0
 	_rig.add_child(_body_p)
-	_box(_body_p, Vector3(1.9, 2.4, 1.2), Vector3(0, 0.9, 0), _body_mat)
-	_box(_body_p, Vector3(2.1, 0.35, 1.35), Vector3(0, 1.95, 0), trim_mat)  # shoulder slab
-	_box(_body_p, Vector3(2.0, 0.3, 1.3), Vector3(0, -0.15, 0), trim_mat)   # waist slab
+	_box(_body_p, Vector3(1.9 * bulk + 0.35, 2.4, 1.2), Vector3(0, 0.9, 0), _body_mat)
+	_box(_body_p, Vector3(2.1 * bulk + 0.35, 0.35, 1.35), Vector3(0, 1.95, 0), trim_mat)  # shoulder slab
+	_box(_body_p, Vector3(2.0 * bulk + 0.35, 0.3, 1.3), Vector3(0, -0.15, 0), trim_mat)   # waist slab
 
 	# Head on its pivot, with the glowing eye slit.
 	_head_p = Node3D.new()
@@ -139,21 +221,46 @@ func _build_body() -> void:
 	_body_p.add_child(_head_p)
 	_box(_head_p, Vector3(0.9, 0.7, 0.9), Vector3(0, 0.25, 0), _body_mat)
 	var eye_mat := StandardMaterial3D.new()
-	eye_mat.albedo_color = Color(1, 0.3, 0.05)
+	eye_mat.albedo_color = eye_col
 	eye_mat.emission_enabled = true
-	eye_mat.emission = Color(1, 0.25, 0.02)
+	eye_mat.emission = eye_col
 	eye_mat.emission_energy_multiplier = 3.0
 	_box(_head_p, Vector3(0.6, 0.08, 0.05), Vector3(0, 0.3, -0.46), eye_mat)
-	_box(_head_p, Vector3(0.16, 0.5, 0.16), Vector3(0.3, 0.75, 0), trim_mat)  # horn
+	if spec.get("core_id", "flame") == "lightning":
+		# Twin lightning rods instead of the flame horn.
+		var rod_l := _box(_head_p, Vector3(0.09, 0.85, 0.09), Vector3(0.28, 0.85, 0), trim_mat)
+		rod_l.rotation.z = -0.22
+		var rod_r := _box(_head_p, Vector3(0.09, 0.85, 0.09), Vector3(-0.28, 0.85, 0), trim_mat)
+		rod_r.rotation.z = 0.22
+		var tip_mat := StandardMaterial3D.new()
+		tip_mat.albedo_color = core_col
+		tip_mat.emission_enabled = true
+		tip_mat.emission = core_col
+		tip_mat.emission_energy_multiplier = 3.2
+		_box(_head_p, Vector3(0.14, 0.14, 0.14), Vector3(0.37, 1.25, 0), tip_mat)
+		_box(_head_p, Vector3(0.14, 0.14, 0.14), Vector3(-0.37, 1.25, 0), tip_mat)
+	else:
+		_box(_head_p, Vector3(0.16, 0.5, 0.16), Vector3(0.3, 0.75, 0), trim_mat)  # horn
 
-	# Arms on shoulder pivots (they hang from the pivot).
+	# Arms on shoulder pivots (they hang from the pivot). Lightning
+	# builds get emissive arc strips along the arms: the core shows.
+	var arc_mat: StandardMaterial3D = null
+	if spec.get("core_id", "flame") == "lightning":
+		arc_mat = StandardMaterial3D.new()
+		arc_mat.albedo_color = core_col
+		arc_mat.emission_enabled = true
+		arc_mat.emission = core_col
+		arc_mat.emission_energy_multiplier = 2.4
 	for side in [-1.0, 1.0]:
 		var pivot := Node3D.new()
-		pivot.position = Vector3(1.3 * side, 1.75, 0)
+		pivot.position = Vector3((1.05 * bulk + 0.28) * side, 1.75, 0)
 		_body_p.add_child(pivot)
 		_box(pivot, Vector3(0.55, 1.9, 0.55), Vector3(0, -0.9, 0), _body_mat)
 		_box(pivot, Vector3(0.68, 0.5, 0.68), Vector3(0, -1.95, 0), trim_mat)  # fist
 		_box(pivot, Vector3(0.7, 0.4, 0.7), Vector3(0, -0.1, 0), trim_mat)     # shoulder guard
+		if arc_mat:
+			_box(pivot, Vector3(0.6, 0.1, 0.6), Vector3(0, -0.55, 0), arc_mat)
+			_box(pivot, Vector3(0.6, 0.1, 0.6), Vector3(0, -1.3, 0), arc_mat)
 		if side < 0.0:
 			_arm_l = pivot
 		else:
@@ -166,9 +273,9 @@ func _build_body() -> void:
 	sm.height = 0.68
 	_core.mesh = sm
 	_core_mat = StandardMaterial3D.new()
-	_core_mat.albedo_color = Color(1.0, 0.45, 0.08)
+	_core_mat.albedo_color = core_col
 	_core_mat.emission_enabled = true
-	_core_mat.emission = Color(1.0, 0.35, 0.03)
+	_core_mat.emission = core_col
 	_core_mat.emission_energy_multiplier = 0.8
 	_core.material_override = _core_mat
 	_core.position = Vector3(0, 1.2, -0.62)
@@ -184,14 +291,14 @@ func _build_body() -> void:
 	halo_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	halo_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
 	halo_mat.albedo_texture = _radial_texture()
-	halo_mat.albedo_color = Color(1.0, 0.45, 0.08, 0.4)
+	halo_mat.albedo_color = Color(core_col.r, core_col.g, core_col.b, 0.4)
 	halo_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
 	_core_halo.material_override = halo_mat
 	_core_halo.position = Vector3(0, 1.2, -0.7)
 	_body_p.add_child(_core_halo)
 
 	_core_light = OmniLight3D.new()
-	_core_light.light_color = Color(1.0, 0.45, 0.1)
+	_core_light.light_color = light_col
 	_core_light.light_energy = 1.7
 	_core_light.omni_range = 7.0
 	_core_light.position = Vector3(0, 1.2, -1.0)
@@ -224,15 +331,16 @@ func core_world_position() -> Vector3:
 	return _core.global_position
 
 func _build_skill_visuals() -> void:
+	var tele_col: Color = spec.get("tele_color", Color(1.0, 0.2, 0.05))
 	# Telegraph: translucent disc + shrinking inner disc (timing cue).
 	var ring_mat := StandardMaterial3D.new()
-	ring_mat.albedo_color = Color(1, 0.15, 0.05, 0.5)
+	ring_mat.albedo_color = Color(tele_col.r, tele_col.g, tele_col.b, 0.5)
 	ring_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	ring_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	_telegraph_ring = MeshInstance3D.new()
 	var rm := CylinderMesh.new()
-	rm.top_radius = SKILL_RADIUS
-	rm.bottom_radius = SKILL_RADIUS
+	rm.top_radius = _area_radius
+	rm.bottom_radius = _area_radius
 	rm.height = 0.06
 	_telegraph_ring.mesh = rm
 	_telegraph_ring.material_override = ring_mat
@@ -240,13 +348,13 @@ func _build_skill_visuals() -> void:
 	_telegraph_ring.visible = false
 
 	var inner_mat := StandardMaterial3D.new()
-	inner_mat.albedo_color = Color(1, 0.5, 0.1, 0.68)
+	inner_mat.albedo_color = Color(tele_col.r, tele_col.g, tele_col.b, 0.68)
 	inner_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	inner_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	_telegraph_inner = MeshInstance3D.new()
 	var im := CylinderMesh.new()
-	im.top_radius = SKILL_RADIUS
-	im.bottom_radius = SKILL_RADIUS
+	im.top_radius = _area_radius
+	im.bottom_radius = _area_radius
 	im.height = 0.08
 	_telegraph_inner.mesh = im
 	_telegraph_inner.material_override = inner_mat
@@ -256,13 +364,13 @@ func _build_skill_visuals() -> void:
 	# Bright outline at the exact blast radius: the boundary must read
 	# instantly, even on a small phone screen in daylight.
 	var edge_mat := StandardMaterial3D.new()
-	edge_mat.albedo_color = Color(1, 0.32, 0.06, 0.95)
+	edge_mat.albedo_color = Color(tele_col.r, tele_col.g, tele_col.b, 0.95)
 	edge_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	edge_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	_telegraph_edge = MeshInstance3D.new()
 	var tm := TorusMesh.new()
-	tm.inner_radius = SKILL_RADIUS - 0.1
-	tm.outer_radius = SKILL_RADIUS + 0.1
+	tm.inner_radius = _area_radius - 0.1
+	tm.outer_radius = _area_radius + 0.1
 	tm.rings = 64
 	tm.ring_segments = 6
 	_telegraph_edge.mesh = tm
@@ -271,7 +379,7 @@ func _build_skill_visuals() -> void:
 	_telegraph_edge.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_telegraph_edge.visible = false
 
-	# Fire pillar shown at the moment of firing.
+	# Fire pillar shown at the moment of firing (flame core).
 	var pillar_mat := StandardMaterial3D.new()
 	pillar_mat.albedo_color = Color(1, 0.5, 0.08, 0.8)
 	pillar_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
@@ -280,20 +388,88 @@ func _build_skill_visuals() -> void:
 	pillar_mat.emission_energy_multiplier = 3.0
 	_pillar = MeshInstance3D.new()
 	var pm := CylinderMesh.new()
-	pm.top_radius = SKILL_RADIUS
-	pm.bottom_radius = SKILL_RADIUS
+	pm.top_radius = _area_radius
+	pm.bottom_radius = _area_radius
 	pm.height = 7.0
 	_pillar.mesh = pm
 	_pillar.material_override = pillar_mat
 	_pillar.visible = false
 
+	# Lightning bolt (lightning core): a white-hot thin bolt inside a
+	# wider cyan sheath, shown for a blink at the firing instant.
+	_bolt = Node3D.new()
+	_bolt.visible = false
+	var bolt_core_mat := StandardMaterial3D.new()
+	bolt_core_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	bolt_core_mat.albedo_color = Color(0.95, 1.0, 1.0, 0.95)
+	bolt_core_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	bolt_core_mat.emission_enabled = true
+	bolt_core_mat.emission = Color(0.9, 0.98, 1.0)
+	bolt_core_mat.emission_energy_multiplier = 4.0
+	var bolt_core := MeshInstance3D.new()
+	var bcm := CylinderMesh.new()
+	bcm.top_radius = 0.32
+	bcm.bottom_radius = 0.5
+	bcm.height = 10.0
+	bolt_core.mesh = bcm
+	bolt_core.material_override = bolt_core_mat
+	bolt_core.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_bolt.add_child(bolt_core)
+	var bolt_glow_mat := StandardMaterial3D.new()
+	bolt_glow_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	bolt_glow_mat.albedo_color = Color(0.4, 0.85, 1.0, 0.3)
+	bolt_glow_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	bolt_glow_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	var bolt_glow := MeshInstance3D.new()
+	var bgm := CylinderMesh.new()
+	bgm.top_radius = 1.05
+	bgm.bottom_radius = 1.3
+	bgm.height = 10.0
+	bolt_glow.mesh = bgm
+	bolt_glow.material_override = bolt_glow_mat
+	bolt_glow.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_bolt.add_child(bolt_glow)
+
+	# Charge lane: a glowing strip on the ground during the windup, so
+	# the charge line can be read and sidestepped (or intercepted).
+	var lane_mat := StandardMaterial3D.new()
+	lane_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	lane_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	lane_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	lane_mat.albedo_color = Color(tele_col.r, tele_col.g, tele_col.b, 0.3)
+	_lane = MeshInstance3D.new()
+	var lm := BoxMesh.new()
+	lm.size = Vector3(2.4, 0.05, 1.0)
+	_lane.mesh = lm
+	_lane.material_override = lane_mat
+	_lane.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_lane.visible = false
+
 func _attach_skill_visuals() -> void:
-	# Telegraph/pillar live in the arena (parent), positioned in world space.
+	# Telegraph/pillar/bolt/lane live in the arena (parent), in world space.
 	if _telegraph_ring.get_parent() == null:
 		get_parent().add_child(_telegraph_ring)
 		get_parent().add_child(_telegraph_inner)
 		get_parent().add_child(_telegraph_edge)
 		get_parent().add_child(_pillar)
+		get_parent().add_child(_bolt)
+		get_parent().add_child(_lane)
+
+func _hide_skill_visuals() -> void:
+	_telegraph_ring.visible = false
+	_telegraph_inner.visible = false
+	_telegraph_edge.visible = false
+	_pillar.visible = false
+	_bolt.visible = false
+	_lane.visible = false
+
+## Called by main before this boss is freed on a battle change: the
+## skill visuals are parented to the arena, not to the boss.
+func cleanup_visuals() -> void:
+	for n in [_telegraph_ring, _telegraph_inner, _telegraph_edge, _pillar, _bolt, _lane]:
+		if is_instance_valid(n) and (n as Node).get_parent() != null:
+			(n as Node).get_parent().remove_child(n)
+			(n as Node).queue_free()
 
 # ---------------------------------------------------------------- lifecycle
 
@@ -317,6 +493,12 @@ func motion_state() -> String:
 			return "melee_windup"
 		State.MELEE_STRIKE:
 			return "melee_strike"
+		State.CHARGE_WINDUP:
+			return "charge_windup"
+		State.CHARGE:
+			return "charge"
+		State.STAGGER:
+			return "stagger"
 		State.CHASE:
 			return "walk" if _moving else "idle"
 	return "idle"
@@ -325,14 +507,19 @@ func motion_state() -> String:
 
 func _physics_process(delta: float) -> void:
 	_flash = maxf(0.0, _flash - delta)
-	if _flash <= 0.0 and _body_mat.albedo_color != Color(0.33, 0.31, 0.39):
-		_body_mat.albedo_color = Color(0.33, 0.31, 0.39)
+	if _flash <= 0.0 and _body_mat.albedo_color != _body_color:
+		_body_mat.albedo_color = _body_color
 	_flinch = maxf(0.0, _flinch - delta)
 	_melee_cooldown = maxf(0.0, _melee_cooldown - delta)
 	if _pillar_timer > 0.0:
 		_pillar_timer -= delta
 		if _pillar_timer <= 0.0:
 			_pillar.visible = false
+	if _bolt_timer > 0.0:
+		_bolt_timer -= delta
+		_bolt.scale = Vector3(randf_range(0.8, 1.25), 1.0, randf_range(0.8, 1.25))
+		if _bolt_timer <= 0.0:
+			_bolt.visible = false
 	if _core_exposed:
 		_core_pulse += delta * 6.0
 		var s := 1.0 + 0.18 * sin(_core_pulse)
@@ -346,30 +533,37 @@ func _physics_process(delta: float) -> void:
 	var to_target: Vector3 = target.global_position - global_position
 	to_target.y = 0.0
 	var dist := to_target.length()
-	if dist > 0.1:
-		rotation.y = lerp_angle(rotation.y, atan2(to_target.x, to_target.z) + PI, 1.0 - pow(0.001, delta))
-	var speed := SPEED_ENRAGED if enraged else SPEED
+	var speed := _speed_enraged if enraged else _speed
 
 	match _state:
 		State.CHASE:
+			if dist > 0.1:
+				rotation.y = lerp_angle(rotation.y, atan2(to_target.x, to_target.z) + PI, 1.0 - pow(0.001, delta))
 			var planar := Vector3.ZERO
-			if dist > MELEE_RANGE * 0.9:
+			if dist > _melee_range * 0.9:
 				planar = to_target.normalized() * speed
 				_moving = true
 			velocity = Vector3(planar.x, -9.8 if not is_on_floor() else 0.0, planar.z)
 			move_and_slide()
 			_clamp_to_arena()
-			if dist <= MELEE_RANGE and _melee_cooldown <= 0.0:
-				_melee_chain_left = (3 if enraged else 2)
+			if dist <= _melee_range and _melee_cooldown <= 0.0:
+				_melee_chain_left = _melee_chain_e if enraged else _melee_chain_n
 				_melee_use_left_arm = false
-				_begin_melee_windup(MELEE_WINDUP)
-			_skill_timer -= delta
-			if _skill_timer <= 0.0 and dist <= SKILL_RANGE:
-				if _seq_continue:
-					_seq_continue = false
-					_begin_telegraph(SKILL_TELEGRAPH_CHAIN)
-				else:
-					_begin_skill_sequence()
+				_begin_melee_windup(_melee_windup)
+			if _state == State.CHASE:
+				_skill_timer -= delta
+				if _skill_timer <= 0.0 and dist <= SKILL_RANGE:
+					if _seq_continue:
+						_seq_continue = false
+						_begin_telegraph(_telegraph_chain_t)
+					elif _has_charge and _next_is_charge and dist > _melee_range + 1.2:
+						_next_is_charge = false
+						_charge_chain_left = 1 if enraged else 0
+						_begin_charge()
+					else:
+						if _has_charge:
+							_next_is_charge = true
+						_begin_skill_sequence()
 		State.MELEE_WINDUP:
 			velocity = Vector3.ZERO
 			_windup_timer -= delta
@@ -379,11 +573,11 @@ func _physics_process(delta: float) -> void:
 			velocity = Vector3.ZERO
 			_strike_timer -= delta
 			if _strike_timer <= 0.0:
-				if _melee_chain_left > 0 and dist <= MELEE_RANGE + 1.4:
+				if _melee_chain_left > 0 and dist <= _melee_range + 1.4:
 					_melee_use_left_arm = not _melee_use_left_arm
-					_begin_melee_windup(MELEE_WINDUP_CHAIN)
+					_begin_melee_windup(_melee_windup_chain)
 				else:
-					_melee_cooldown = MELEE_COOLDOWN
+					_melee_cooldown = _melee_cooldown_t
 					_state = State.CHASE
 		State.TELEGRAPH:
 			velocity = Vector3.ZERO
@@ -392,6 +586,38 @@ func _physics_process(delta: float) -> void:
 			_telegraph_inner.scale = Vector3(frac, 1.0, frac)
 			if _telegraph_timer <= 0.0:
 				_fire_skill()
+		State.CHARGE_WINDUP:
+			velocity = Vector3.ZERO
+			_charge_windup_timer -= delta
+			if _charge_windup_timer <= 0.0:
+				_lane.visible = false
+				_state = State.CHARGE
+				_charge_timer = CHARGE_TIME
+				_charge_hit_done = false
+				emit_signal("charge_started")
+		State.CHARGE:
+			velocity = Vector3(_charge_dir.x * _charge_speed, -9.8 if not is_on_floor() else 0.0, _charge_dir.z * _charge_speed)
+			move_and_slide()
+			_moving = true
+			if not _charge_hit_done and dist <= 1.9:
+				_charge_hit_done = true
+				if target.has_method("take_damage"):
+					target.take_damage(_charge_damage)
+				emit_signal("ground_slam", target.global_position)
+			_charge_timer -= delta
+			var flat := Vector3(global_position.x, 0.0, global_position.z)
+			if _charge_timer <= 0.0 or flat.length() >= ARENA_RADIUS - 0.4:
+				_end_charge()
+		State.STAGGER:
+			velocity = Vector3.ZERO
+			_stagger_timer -= delta
+			if _stagger_timer <= 0.0:
+				if _after_stagger == "charge" and _charge_chain_left > 0:
+					_charge_chain_left -= 1
+					_begin_charge()
+				else:
+					_state = State.CHASE
+					_skill_timer = maxf(_skill_timer, 0.9)
 
 func _begin_melee_windup(duration: float) -> void:
 	_state = State.MELEE_WINDUP
@@ -404,9 +630,10 @@ func _do_melee_strike(dist: float) -> void:
 	_melee_chain_left -= 1
 	var hand_pos := global_position + -global_transform.basis.z * 2.6 + Vector3(0, 0.2, 0)
 	emit_signal("ground_slam", hand_pos)
-	if dist <= MELEE_RANGE + 0.5:
+	emit_signal("melee_struck", hand_pos)
+	if dist <= _melee_range + 0.5:
 		if target.has_method("take_damage"):
-			target.take_damage(MELEE_DAMAGE)
+			target.take_damage(_melee_damage)
 
 func _clamp_to_arena() -> void:
 	var p := global_position
@@ -418,10 +645,10 @@ func _clamp_to_arena() -> void:
 # ---------------------------------------------------------------- skill
 
 func _default_telegraph_time() -> float:
-	return SKILL_TELEGRAPH_TIME_ENRAGED if enraged else SKILL_TELEGRAPH_TIME
+	return _telegraph_t_e if enraged else _telegraph_t
 
 func _begin_skill_sequence() -> void:
-	_seq_left = 3 if enraged else 2
+	_seq_left = _seq_e if enraged else _seq_n
 	_begin_telegraph(_default_telegraph_time())
 
 func _begin_telegraph(duration := -1.0) -> void:
@@ -444,18 +671,57 @@ func _fire_skill() -> void:
 	_telegraph_ring.visible = false
 	_telegraph_inner.visible = false
 	_telegraph_edge.visible = false
-	_pillar.global_position = _telegraph_center + Vector3(0, 3.5, 0)
-	_pillar.visible = true
-	_pillar_timer = 0.35
+	if _area_tag == "strike":
+		_bolt.global_position = _telegraph_center + Vector3(0, 5.0, 0)
+		_bolt.visible = true
+		_bolt_timer = 0.22
+	else:
+		_pillar.global_position = _telegraph_center + Vector3(0, 3.5, 0)
+		_pillar.visible = true
+		_pillar_timer = 0.35
 	_state = State.CHASE
-	emit_signal("skill_fired", _telegraph_center, SKILL_RADIUS)
+	emit_signal("skill_fired", _telegraph_center, _area_radius, _area_tag)
 	if _seq_left > 1:
 		_seq_left -= 1
 		_seq_continue = true
 		_skill_timer = 0.5
 	else:
 		_seq_left = 0
-		_skill_timer = SKILL_INTERVAL_ENRAGED if enraged else SKILL_INTERVAL
+		_skill_timer = _skill_interval_e if enraged else _skill_interval
+
+# ---------------------------------------------------------------- charge
+
+func _begin_charge() -> void:
+	_attach_skill_visuals()
+	_state = State.CHARGE_WINDUP
+	_charge_windup_timer = CHARGE_WINDUP_ENRAGED if enraged else CHARGE_WINDUP
+	if target:
+		var to: Vector3 = target.global_position - global_position
+		to.y = 0.0
+		_charge_dir = to.normalized() if to.length() > 0.1 else -global_transform.basis.z
+	else:
+		_charge_dir = -global_transform.basis.z
+	rotation.y = atan2(_charge_dir.x, _charge_dir.z) + PI
+	# Show the lane the charge will travel.
+	var len := clampf(global_position.distance_to(target.global_position) + 4.0, 6.0, 22.0) if target else 10.0
+	_lane.scale = Vector3(1.0, 1.0, len)
+	_lane.global_position = global_position + _charge_dir * (len * 0.5) + Vector3(0, 0.09, 0)
+	_lane.rotation.y = atan2(_charge_dir.x, _charge_dir.z) + PI
+	_lane.visible = true
+
+func _end_charge() -> void:
+	# Brief recovery after a charge; while enraged, one follow-up
+	# charge is chained after this pause (re-aimed at the player).
+	_after_stagger = "charge" if _charge_chain_left > 0 else "chase"
+	_stagger_timer = STAGGER_WALL
+	_state = State.STAGGER
+	_skill_timer = maxf(_skill_timer, (_skill_interval_e if enraged else _skill_interval) * 0.7)
+
+func _enter_stagger(duration: float) -> void:
+	_after_stagger = "chase"
+	_stagger_timer = duration
+	_state = State.STAGGER
+	_lane.visible = false
 
 # ---------------------------------------------------------------- motion
 
@@ -469,8 +735,12 @@ func _process(delta: float) -> void:
 	var t_rig_y := 0.05 * sin(_time * 0.9)
 	var blend := 8.0
 	if not _core_exposed and hp > 0.0:
-		_core_mat.emission_energy_multiplier = (1.5 if enraged else 0.8) + 0.25 * sin(_time * 2.2)
-		_core_light.light_energy = (2.6 if enraged else 1.7) + 0.4 * sin(_time * 2.2)
+		if _state == State.STAGGER:
+			_core_mat.emission_energy_multiplier = 2.6 + 1.3 * sin(_time * 26.0)  # flickering, vulnerable
+			_core_light.light_energy = 2.2 + 0.9 * sin(_time * 26.0)
+		else:
+			_core_mat.emission_energy_multiplier = (1.5 if enraged else 0.8) + 0.25 * sin(_time * 2.2)
+			_core_light.light_energy = (2.6 if enraged else 1.7) + 0.4 * sin(_time * 2.2)
 
 	var state := motion_state()
 	match state:
@@ -528,6 +798,32 @@ func _process(delta: float) -> void:
 			t_body.y = 0.15
 			t_rig_y = -0.12
 			blend = 42.0
+		"charge_windup":
+			# Crouched coil, arms swept back: the charge is coming.
+			var prog := 1.0 - clampf(_charge_windup_timer / (CHARGE_WINDUP_ENRAGED if enraged else CHARGE_WINDUP), 0.0, 1.0)
+			t_body.x = 0.38 * prog
+			t_rig_y = -0.34 * prog
+			t_arm_r.x = -0.7 * prog
+			t_arm_l.x = -0.7 * prog
+			t_head.x = -0.15 * prog
+			_core_mat.emission_energy_multiplier = lerpf(1.0, 3.6, prog)
+			_core_light.light_energy = lerpf(1.4, 5.0, prog)
+			blend = 16.0
+		"charge":
+			t_body.x = 0.52
+			t_arm_r.x = -0.9
+			t_arm_l.x = -0.9
+			t_head.x = -0.1
+			t_rig_y = -0.15 + 0.05 * sin(_time * 30.0)
+			blend = 30.0
+		"stagger":
+			# Kneeling, head down, arms drooping: the punish window.
+			t_rig_y = -0.55
+			t_head.x = 0.5
+			t_body.x = 0.22
+			t_arm_r = Vector3(0.75, 0, -0.3)
+			t_arm_l = Vector3(0.75, 0, 0.3)
+			blend = 10.0
 		"dead":
 			t_arm_r = Vector3(0.85, 0, -0.4)
 			t_arm_l = Vector3(0.85, 0, 0.4)
@@ -561,22 +857,28 @@ func _process(delta: float) -> void:
 func take_damage(amount: float) -> void:
 	if hp <= 0.0:
 		return
+	if _state == State.STAGGER:
+		amount *= 1.3  # punish window while staggered
 	hp = maxf(0.0, hp - amount)
-	emit_signal("hp_changed", hp, MAX_HP)
+	emit_signal("hp_changed", hp, max_hp)
 	_flash = 0.08
 	_flinch = 0.12
 	_body_mat.albedo_color = Color(0.7, 0.4, 0.32)
 	if hp <= 0.0:
 		active = false
-		_telegraph_ring.visible = false
-		_telegraph_inner.visible = false
-		_pillar.visible = false
+		_hide_skill_visuals()
 		_core_light.light_energy = 0.4
 		emit_signal("died")
 		# Collapse: fall over and sink.
 		var tw := create_tween()
 		tw.tween_property(self, "rotation:z", deg_to_rad(78.0), 0.7)
 		tw.tween_property(self, "position:y", -0.6, 0.8)
-	elif not enraged and hp <= MAX_HP * 0.5:
+		return
+	# Counter: a hit taken mid-charge stops the charge cold.
+	if _state == State.CHARGE:
+		emit_signal("charge_stopped")
+		_enter_stagger(STAGGER_COUNTER)
+		return
+	if not enraged and hp <= max_hp * 0.5:
 		enraged = true
 		emit_signal("phase_changed")

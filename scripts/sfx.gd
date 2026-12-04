@@ -33,6 +33,10 @@ func _ready() -> void:
 	_streams["die"] = _make_die()
 	_streams["enrage"] = _make_enrage()
 	_streams["step"] = _make_hit(65.0, 0.07, 0.35)
+	_streams["thunder"] = _make_thunder()
+	_streams["zap"] = _make_zap()
+	_streams["chargeup"] = _make_chargeup()
+	_streams["counter"] = _make_counter()
 
 func play(sound_name: String, vol_db := 0.0, pitch := 1.0) -> void:
 	if not _streams.has(sound_name):
@@ -188,6 +192,68 @@ func _make_die() -> AudioStreamWAV:
 		var freq := lerpf(190.0, 28.0, k)
 		phase += TAU * freq / RATE
 		out[i] = (sin(phase) * 0.8 + lp * 1.6) * pow(1.0 - k, 1.2) * 0.9
+	return _wav(out)
+
+## Thunderclap: a crack of broadband noise over a rolling low rumble.
+func _make_thunder() -> AudioStreamWAV:
+	var dur := 0.65
+	var n := int(RATE * dur)
+	var out := PackedFloat32Array()
+	out.resize(n)
+	var lp := 0.0
+	var phase := 0.0
+	for i in n:
+		var k := float(i) / float(n)
+		lp += lerpf(0.9, 0.05, k) * (_noise() - lp)
+		var freq := lerpf(70.0, 32.0, k)
+		phase += TAU * freq / RATE
+		var crack := _noise() * pow(1.0 - k, 7.0) * 0.7
+		out[i] = (lp * 1.5 + sin(phase) * 0.55 + crack) * pow(1.0 - k, 1.1) * 0.9
+	return _wav(out)
+
+## Electric zap: a fast descending saw sweep with grit.
+func _make_zap() -> AudioStreamWAV:
+	var dur := 0.22
+	var n := int(RATE * dur)
+	var out := PackedFloat32Array()
+	out.resize(n)
+	var phase := 0.0
+	for i in n:
+		var k := float(i) / float(n)
+		var freq := lerpf(2100.0, 240.0, k * k)
+		phase += TAU * freq / RATE
+		var saw := 2.0 * fmod(phase / TAU, 1.0) - 1.0
+		out[i] = (saw * 0.4 + _noise() * 0.3) * pow(1.0 - k, 1.5) * 0.7
+	return _wav(out)
+
+## Rising charge-up sweep while the boss coils for its charge.
+func _make_chargeup() -> AudioStreamWAV:
+	var dur := 0.7
+	var n := int(RATE * dur)
+	var out := PackedFloat32Array()
+	out.resize(n)
+	var phase := 0.0
+	for i in n:
+		var k := float(i) / float(n)
+		var freq := lerpf(160.0, 980.0, k * k)
+		phase += TAU * freq / RATE
+		var trem := 0.75 + 0.25 * sin(TAU * 30.0 * k * dur)
+		out[i] = (sin(phase) * 0.5 + sin(phase * 2.0) * 0.18) * trem * sin(PI * clampf(k * 1.05, 0.0, 1.0)) * 0.6
+	return _wav(out)
+
+## Metallic clang for stopping the charge with a counter hit.
+func _make_counter() -> AudioStreamWAV:
+	var dur := 0.4
+	var n := int(RATE * dur)
+	var out := PackedFloat32Array()
+	out.resize(n)
+	var partials := [1244.0, 1866.0, 2513.0, 3390.0]
+	for i in n:
+		var t := float(i) / RATE
+		var v := _noise() * exp(-t * 60.0) * 0.5
+		for j in partials.size():
+			v += sin(TAU * partials[j] * t) * exp(-t * (10.0 + 4.0 * j)) * (0.32 - 0.05 * j)
+		out[i] = v * 0.9
 	return _wav(out)
 
 func _make_enrage() -> AudioStreamWAV:
