@@ -129,7 +129,8 @@ static func rank_label(rank: int) -> String:
 
 static func compose(frame_id: String, core_id: String, pattern_id: String, rank: int,
 		enemy_id := "", display_name := "", skill_id := "",
-		conditions: Array = [], enrage_banner := "", note := "") -> Dictionary:
+		conditions: Array = [], enrage_banner := "", note := "",
+		model_id := "") -> Dictionary:
 	var f: Dictionary = FRAMES[frame_id]
 	var c: Dictionary = CORES[core_id]
 	var p: Dictionary = PATTERNS[pattern_id]
@@ -171,6 +172,7 @@ static func compose(frame_id: String, core_id: String, pattern_id: String, rank:
 		"conditions": conditions,
 		"enrage_banner": enrage_banner,
 		"note": note,
+		"model_id": model_id,
 	}
 	return spec
 
@@ -181,21 +183,24 @@ static func enemy_spec(enemy_id: String) -> Dictionary:
 				"炎の巨像 イグニス", "flame_dash",
 				[{"source": "pillar", "needed": 3, "text": "炎柱の瞬間、範囲内でジャスト回避"}],
 				"イグニスが怒りに燃える！",
-				"HPが半分を切ると激化する。炎柱と連撃が苛烈になるぞ。")
+				"HPが半分を切ると激化する。炎柱と連撃が苛烈になるぞ。",
+				"ignis")
 		"ignis_ii":
 			return compose("colossus", "flame", "siege", 2, "ignis_ii",
 				"紅蓮の巨像 イグニス", "flame_dash_2",
 				[{"source": "pillar", "needed": 3, "text": "炎柱の瞬間、範囲内でジャスト回避"},
 				 {"source": "melee", "needed": 2, "text": "近接の振り下ろしをジャスト回避"}],
 				"紅蓮のイグニスが怒りに燃える！",
-				"上位個体：条件が2層になっている。近接の振り下ろしも回避で読め。")
+				"上位個体：条件が2層になっている。近接の振り下ろしも回避で読め。",
+				"ignis_elite")
 		"volt":
 			return compose("colossus", "lightning", "storm", 2, "volt",
 				"嵐の騎士 ヴォルト", "lightning_dash",
 				[{"source": "strike", "needed": 2, "text": "落雷の瞬間、範囲内でジャスト回避"},
 				 {"source": "charge", "needed": 1, "text": "雷の突進を攻撃で迎え撃ち、止めろ"}],
 				"ヴォルトの雷が荒れ狂う！",
-				"巨像の素体に雷核を積んだ騎士。落雷と突進で間合いを詰めてくる。突進は攻撃で迎え撃つと止められる。")
+				"巨像の素体に雷核を積んだ騎士。落雷と突進で間合いを詰めてくる。突進は攻撃で迎え撃つと止められる。",
+				"volt")
 	return compose("colossus", "flame", "siege", 1, enemy_id)
 
 ## Fresh, mutable copy of the spec's condition layers with counters.
@@ -259,6 +264,7 @@ static func mob_spec(frame_id: String, core_id: String, pattern_id: String) -> D
 		"charge_damage": p["charge_damage"], "charge_speed": p["charge_speed"],
 		"charge_cooldown": p["charge_cooldown"],
 		"skill_id": "",  # future expansion: mob steal skills
+		"model_id": "imp_" + core_id,
 	}
 
 ## Encounters per boss stage: 2 short waves of part-built mobs whose

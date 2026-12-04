@@ -211,20 +211,64 @@ func _build_body() -> void:
 	_body_p = Node3D.new()
 	_body_p.position.y = 1.0
 	_rig.add_child(_body_p)
+
+	_head_p = Node3D.new()
+	_head_p.position.y = 2.25
+	_body_p.add_child(_head_p)
+
+	for side in [-1.0, 1.0]:
+		var pivot := Node3D.new()
+		pivot.position = Vector3((1.05 * bulk + 0.28) * side, 1.75, 0)
+		_body_p.add_child(pivot)
+		if side < 0.0:
+			_arm_l = pivot
+		else:
+			_arm_r = pivot
+
+	# The core material is shared by both build paths: its emission
+	# is driven by the fight state in _process.
+	_core_mat = StandardMaterial3D.new()
+	_core_mat.albedo_color = core_col
+	_core_mat.emission_enabled = true
+	_core_mat.emission = core_col
+	_core_mat.emission_energy_multiplier = 0.8
+
+	# Preferred path: a Blender-built model (models/<model_id>.glb,
+	# see tools/blender/build_enemies.py) whose parts hang on the same
+	# pivots the motion code poses. Primitives remain as the fallback.
+	var model_ok := _attach_model(String(spec.get("model_id", "")), trim_col, core_col, eye_col)
+	if not model_ok:
+		_build_body_primitives(bulk, trim_mat, eye_col)
+	if _core == null:
+		_build_core_sphere()
+	_build_core_fx(core_col, light_col, model_ok)
+	if not model_ok:
+		# Hover base (floating colossus: a rock cone instead of legs).
+		_base = MeshInstance3D.new()
+		var cm := CylinderMesh.new()
+		cm.top_radius = 0.85
+		cm.bottom_radius = 0.25
+		cm.height = 1.1
+		_base.mesh = cm
+		_base.material_override = trim_mat
+		_base.position.y = 0.55
+		_rig.add_child(_base)
+
+## Fallback body: the original primitive build, hung on the same
+## pivots (torso boxes, head + eye slit, horn or lightning rods,
+## arms with emissive arc strips for lightning cores).
+func _build_body_primitives(bulk: float, trim_mat: Material, eye_col: Color) -> void:
+	var core_col: Color = spec.get("core_color", Color(1.0, 0.35, 0.03))
 	_box(_body_p, Vector3(1.9 * bulk + 0.35, 2.4, 1.2), Vector3(0, 0.9, 0), _body_mat)
 	_box(_body_p, Vector3(2.1 * bulk + 0.35, 0.35, 1.35), Vector3(0, 1.95, 0), trim_mat)  # shoulder slab
 	_box(_body_p, Vector3(2.0 * bulk + 0.35, 0.3, 1.3), Vector3(0, -0.15, 0), trim_mat)   # waist slab
 
-	# Head on its pivot, with the glowing eye slit.
-	_head_p = Node3D.new()
-	_head_p.position.y = 2.25
-	_body_p.add_child(_head_p)
-	_box(_head_p, Vector3(0.9, 0.7, 0.9), Vector3(0, 0.25, 0), _body_mat)
 	var eye_mat := StandardMaterial3D.new()
 	eye_mat.albedo_color = eye_col
 	eye_mat.emission_enabled = true
 	eye_mat.emission = eye_col
 	eye_mat.emission_energy_multiplier = 3.0
+	_box(_head_p, Vector3(0.9, 0.7, 0.9), Vector3(0, 0.25, 0), _body_mat)
 	_box(_head_p, Vector3(0.6, 0.08, 0.05), Vector3(0, 0.3, -0.46), eye_mat)
 	if spec.get("core_id", "flame") == "lightning":
 		# Twin lightning rods instead of the flame horn.
@@ -242,8 +286,8 @@ func _build_body() -> void:
 	else:
 		_box(_head_p, Vector3(0.16, 0.5, 0.16), Vector3(0.3, 0.75, 0), trim_mat)  # horn
 
-	# Arms on shoulder pivots (they hang from the pivot). Lightning
-	# builds get emissive arc strips along the arms: the core shows.
+	# Arms hang from the shoulder pivots. Lightning builds get
+	# emissive arc strips along the arms: the core shows.
 	var arc_mat: StandardMaterial3D = null
 	if spec.get("core_id", "flame") == "lightning":
 		arc_mat = StandardMaterial3D.new()
@@ -252,36 +296,31 @@ func _build_body() -> void:
 		arc_mat.emission = core_col
 		arc_mat.emission_energy_multiplier = 2.4
 	for side in [-1.0, 1.0]:
-		var pivot := Node3D.new()
-		pivot.position = Vector3((1.05 * bulk + 0.28) * side, 1.75, 0)
-		_body_p.add_child(pivot)
+		var pivot := _arm_l if side < 0.0 else _arm_r
 		_box(pivot, Vector3(0.55, 1.9, 0.55), Vector3(0, -0.9, 0), _body_mat)
 		_box(pivot, Vector3(0.68, 0.5, 0.68), Vector3(0, -1.95, 0), trim_mat)  # fist
 		_box(pivot, Vector3(0.7, 0.4, 0.7), Vector3(0, -0.1, 0), trim_mat)     # shoulder guard
 		if arc_mat:
 			_box(pivot, Vector3(0.6, 0.1, 0.6), Vector3(0, -0.55, 0), arc_mat)
 			_box(pivot, Vector3(0.6, 0.1, 0.6), Vector3(0, -1.3, 0), arc_mat)
-		if side < 0.0:
-			_arm_l = pivot
-		else:
-			_arm_r = pivot
 
-	# Core in the chest: the steal target. Glows hard when exposed.
+## Primitive core sphere (fallback path, and insurance if a model
+## ships without a CoreMesh part).
+func _build_core_sphere() -> void:
 	_core = MeshInstance3D.new()
 	var sm := SphereMesh.new()
 	sm.radius = 0.34
 	sm.height = 0.68
 	_core.mesh = sm
-	_core_mat = StandardMaterial3D.new()
-	_core_mat.albedo_color = core_col
-	_core_mat.emission_enabled = true
-	_core_mat.emission = core_col
-	_core_mat.emission_energy_multiplier = 0.8
 	_core.material_override = _core_mat
 	_core.position = Vector3(0, 1.2, -0.62)
 	_body_p.add_child(_core)
 
-	# Additive halo so the core reads as glowing even without bloom.
+## Additive halo + point light at the core, so the steal target reads
+## as glowing even without bloom. Model cores sit a little further
+## forward than the primitive sphere, hence the two depths.
+func _build_core_fx(core_col: Color, light_col: Color, model_ok: bool) -> void:
+	var front_z := -1.25 if model_ok else -0.7
 	_core_halo = MeshInstance3D.new()
 	var qm := QuadMesh.new()
 	qm.size = Vector2(2.4, 2.4)
@@ -294,26 +333,155 @@ func _build_body() -> void:
 	halo_mat.albedo_color = Color(core_col.r, core_col.g, core_col.b, 0.4)
 	halo_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
 	_core_halo.material_override = halo_mat
-	_core_halo.position = Vector3(0, 1.2, -0.7)
+	_core_halo.position = Vector3(0, 1.2, front_z)
 	_body_p.add_child(_core_halo)
 
 	_core_light = OmniLight3D.new()
 	_core_light.light_color = light_col
 	_core_light.light_energy = 1.7
 	_core_light.omni_range = 7.0
-	_core_light.position = Vector3(0, 1.2, -1.0)
+	_core_light.position = Vector3(0, 1.2, front_z - 0.3)
 	_body_p.add_child(_core_light)
 
-	# Hover base (floating colossus: a rock cone instead of legs).
-	_base = MeshInstance3D.new()
-	var cm := CylinderMesh.new()
-	cm.top_radius = 0.85
-	cm.bottom_radius = 0.25
-	cm.height = 1.1
-	_base.mesh = cm
-	_base.material_override = trim_mat
-	_base.position.y = 0.55
-	_rig.add_child(_base)
+# ------------------------------------------------------------- 3D model
+
+var _noise_albedo: Texture2D
+var _noise_normal: Texture2D
+var _flash_extra: Array = []  ## [{mat, base}] extra mats joining the hit flash
+var _flash_on := false
+
+## Procedural stone grain, shared by every textured material of the
+## model path: a fractal-noise albedo multiplier plus a normal map
+## derived from the same noise.
+func _ensure_noise() -> void:
+	if _noise_albedo != null:
+		return
+	var noise := FastNoiseLite.new()
+	noise.seed = 7717
+	noise.frequency = 0.055
+	noise.fractal_type = FastNoiseLite.FRACTAL_FBM
+	noise.fractal_octaves = 4
+	var img := Image.create(256, 256, false, Image.FORMAT_RGB8)
+	for y in 256:
+		for x in 256:
+			var v := noise.get_noise_2d(float(x), float(y)) * 0.5 + 0.5
+			var g := clampf(0.8 + v * 0.22, 0.0, 1.0)
+			img.set_pixel(x, y, Color(g, g, g))
+	_noise_albedo = ImageTexture.create_from_image(img)
+	var nimg := img.duplicate() as Image
+	nimg.bump_map_to_normal_map(1.6)
+	_noise_normal = ImageTexture.create_from_image(nimg)
+
+func _textured_mat(color: Color, rough: float, metallic := 0.0, grain := 0.55) -> StandardMaterial3D:
+	_ensure_noise()
+	var m := StandardMaterial3D.new()
+	m.albedo_color = color
+	m.albedo_texture = _noise_albedo
+	m.normal_enabled = true
+	m.normal_texture = _noise_normal
+	m.normal_scale = grain
+	m.roughness = rough
+	m.metallic = metallic
+	return m
+
+## Loads models/<model_id>.glb and hangs its parts (Body / Head /
+## ArmR / ArmL / Base) on the rig pivots, remapping the Blender
+## material names (Stone / StoneDark / Metal / Core / Eye / Glow)
+## onto spec-tinted game materials. Returns false when the model is
+## missing or incomplete, so the caller can fall back to primitives.
+func _attach_model(model_id: String, trim_col: Color, core_col: Color, eye_col: Color) -> bool:
+	if model_id == "":
+		return false
+	var path := "res://models/%s.glb" % model_id
+	if not ResourceLoader.exists(path):
+		return false
+	var packed := load(path) as PackedScene
+	if packed == null:
+		return false
+	var root := packed.instantiate()
+	var parts := {}
+	for pname in ["Body", "Head", "ArmR", "ArmL", "Base"]:
+		var n := root.get_node_or_null(pname) as Node3D
+		if n == null:
+			root.free()
+			return false
+		parts[pname] = n
+	for pname in parts:
+		var n := parts[pname] as Node3D
+		root.remove_child(n)
+		n.transform = Transform3D.IDENTITY
+	root.free()
+
+	# Stone is the shared body material (so the hit flash still
+	# works); it just gains the procedural grain on this path.
+	_ensure_noise()
+	_body_mat.albedo_texture = _noise_albedo
+	_body_mat.normal_enabled = true
+	_body_mat.normal_texture = _noise_normal
+	_body_mat.normal_scale = 0.55
+	_body_mat.roughness = 0.94
+
+	var dark_mat := _textured_mat(trim_col, 0.95)
+	var metal_mat := _textured_mat(trim_col.lerp(Color(0.5, 0.53, 0.62), 0.55), 0.42, 0.85, 0.3)
+	var eye_mat := StandardMaterial3D.new()
+	eye_mat.albedo_color = eye_col
+	eye_mat.emission_enabled = true
+	eye_mat.emission = eye_col
+	eye_mat.emission_energy_multiplier = 3.0
+	var glow_mat := StandardMaterial3D.new()
+	glow_mat.albedo_color = core_col
+	glow_mat.emission_enabled = true
+	glow_mat.emission = core_col
+	glow_mat.emission_energy_multiplier = 2.2
+	_flash_extra = [
+		{"mat": dark_mat, "base": dark_mat.albedo_color},
+		{"mat": metal_mat, "base": metal_mat.albedo_color},
+	]
+	var mats := {
+		"stone": _body_mat, "dark": dark_mat, "metal": metal_mat,
+		"core": _core_mat, "eye": eye_mat, "glow": glow_mat,
+	}
+	_body_p.add_child(parts["Body"])
+	_head_p.add_child(parts["Head"])
+	_arm_r.add_child(parts["ArmR"])
+	_arm_l.add_child(parts["ArmL"])
+	_rig.add_child(parts["Base"])
+	for pname in parts:
+		_map_model_materials(parts[pname], mats)
+	return true
+
+func _map_model_materials(node: Node, mats: Dictionary) -> void:
+	if node is MeshInstance3D:
+		var mi := node as MeshInstance3D
+		if mi.mesh != null:
+			for i in mi.mesh.get_surface_count():
+				var sm := mi.mesh.surface_get_material(i)
+				var key := sm.resource_name if sm != null else ""
+				var repl: Material = null
+				if key.begins_with("Core"):
+					repl = mats["core"]
+				elif key.begins_with("Eye"):
+					repl = mats["eye"]
+				elif key.begins_with("Glow"):
+					repl = mats["glow"]
+				elif key.begins_with("Metal"):
+					repl = mats["metal"]
+				elif key.begins_with("StoneDark"):
+					repl = mats["dark"]
+				elif key.begins_with("Stone"):
+					repl = mats["stone"]
+				if repl != null:
+					mi.set_surface_override_material(i, repl)
+				if mi.name == "CoreMesh" and key.begins_with("Core"):
+					_core = mi
+	for c in node.get_children():
+		_map_model_materials(c, mats)
+
+func _apply_flash(on: bool) -> void:
+	_flash_on = on
+	_body_mat.albedo_color = Color(0.7, 0.4, 0.32) if on else _body_color
+	for e in _flash_extra:
+		(e["mat"] as StandardMaterial3D).albedo_color = Color(0.7, 0.4, 0.32) if on else (e["base"] as Color)
 
 func _radial_texture() -> Texture2D:
 	var size := 128
@@ -507,8 +675,8 @@ func motion_state() -> String:
 
 func _physics_process(delta: float) -> void:
 	_flash = maxf(0.0, _flash - delta)
-	if _flash <= 0.0 and _body_mat.albedo_color != _body_color:
-		_body_mat.albedo_color = _body_color
+	if _flash <= 0.0 and _flash_on:
+		_apply_flash(false)
 	_flinch = maxf(0.0, _flinch - delta)
 	_melee_cooldown = maxf(0.0, _melee_cooldown - delta)
 	if _pillar_timer > 0.0:
@@ -863,7 +1031,7 @@ func take_damage(amount: float) -> void:
 	emit_signal("hp_changed", hp, max_hp)
 	_flash = 0.08
 	_flinch = 0.12
-	_body_mat.albedo_color = Color(0.7, 0.4, 0.32)
+	_apply_flash(true)
 	if hp <= 0.0:
 		active = false
 		_hide_skill_visuals()
