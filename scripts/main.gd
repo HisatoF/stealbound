@@ -17,7 +17,7 @@ enum Phase { INTRO, ROAD, BATTLE, WON, MISSED, DEAD }
 ## instant, or the dodge started within this window before it.
 const JUST_WINDOW_MSEC := 320
 const AREA_MARGIN := 0.4
-const CAMERA_OFFSET := Vector3(0, 11.0, 8.0)
+const CAMERA_OFFSET := Vector3(0, 9.6, 7.0)
 
 var phase: int = Phase.INTRO
 var counter_count := 0  ## total progress across all layers
@@ -43,6 +43,8 @@ var _dummy: PracticeDummy
 
 var _trauma := 0.0
 var _ts_until := 0  ## msec until Engine.time_scale restores
+var _debug_charge := false  ## ?charge=1: force boss charges for screenshots
+var _debug_charge_t := 0.0
 var _skill_light: OmniLight3D
 var _burst_sparks: GPUParticles3D
 var _burst_dust: GPUParticles3D
@@ -113,6 +115,15 @@ func _apply_debug_params() -> void:
 		road_enabled = false
 	if qs.contains("start=1"):
 		start_battle()
+	if qs.contains("charge=1"):
+		_debug_charge = true
+	if qs.contains("expose=1") and phase == Phase.BATTLE:
+		# Screenshot shortcut: fill every layer so the core exposes.
+		for l in layers:
+			l["count"] = int(l["needed"])
+			counter_count += int(l["needed"])
+		_refresh_condition_hud(false)
+		_check_steal_ready()
 
 func choose_route(r: String) -> void:
 	if phase != Phase.INTRO or battle_index != 0:
@@ -133,6 +144,11 @@ func _process(delta: float) -> void:
 	if _ts_until > 0 and Time.get_ticks_msec() >= _ts_until:
 		_ts_until = 0
 		Engine.time_scale = 1.0
+	if _debug_charge and phase == Phase.BATTLE and boss and boss.active:
+		_debug_charge_t += delta
+		if _debug_charge_t > 2.2 and boss.motion_state() in ["walk", "idle"]:
+			_debug_charge_t = 0.0
+			boss._begin_charge()
 	if _skill_light:
 		_skill_light.light_energy = maxf(0.0, _skill_light.light_energy - delta * 9.0)
 	_update_orbs(delta)
@@ -242,34 +258,38 @@ func _on_boss_phase_changed() -> void:
 func _build_environment() -> void:
 	var we := WorldEnvironment.new()
 	var env := Environment.new()
+	# Grade (v6): back to a deep, desaturated navy -- the v3 pass had
+	# lifted everything into a vivid blue-purple and lost the mood.
+	# Readability is carried by the emissives (cores, telegraphs, rim
+	# light, ground markers) and value contrast, not by ambient wash.
 	env.background_mode = Environment.BG_COLOR
-	env.background_color = Color(0.04, 0.055, 0.105)
+	env.background_color = Color(0.018, 0.025, 0.05)
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color(0.45, 0.53, 0.75)
-	env.ambient_light_energy = 0.9
+	env.ambient_light_color = Color(0.36, 0.42, 0.58)
+	env.ambient_light_energy = 0.55
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
 	env.adjustment_enabled = true
-	env.adjustment_brightness = 1.15
-	env.adjustment_saturation = 1.12
-	env.adjustment_contrast = 1.03
+	env.adjustment_brightness = 1.05
+	env.adjustment_saturation = 0.85
+	env.adjustment_contrast = 1.05
 	env.fog_enabled = true
-	env.fog_light_color = Color(0.08, 0.10, 0.17)
+	env.fog_light_color = Color(0.045, 0.06, 0.105)
 	env.fog_light_energy = 1.0
-	env.fog_density = 0.0055
+	env.fog_density = 0.0075
 	env.fog_sky_affect = 0.35
 	we.environment = env
 	add_child(we)
 	# Cold moonlight from above, warm rim from behind the boss.
 	var sun := DirectionalLight3D.new()
 	sun.rotation_degrees = Vector3(-52, -35, 0)
-	sun.light_color = Color(0.55, 0.65, 1.0)
-	sun.light_energy = 1.2
+	sun.light_color = Color(0.5, 0.6, 0.95)
+	sun.light_energy = 1.25
 	sun.shadow_enabled = true
 	add_child(sun)
 	var rim := DirectionalLight3D.new()
 	rim.rotation_degrees = Vector3(-18, 145, 0)
 	rim.light_color = Color(1.0, 0.5, 0.2)
-	rim.light_energy = 0.5
+	rim.light_energy = 0.55
 	rim.shadow_enabled = false
 	add_child(rim)
 
@@ -278,6 +298,79 @@ func _stone_mat(color: Color, rough := 0.9) -> StandardMaterial3D:
 	m.albedo_color = color
 	m.roughness = rough
 	return m
+
+var _pave_albedo: Texture2D
+var _pave_normal: Texture2D
+
+## Procedural stone paving: large slabs with per-slab value shifts
+## and dark grout lines, plus a normal map from the same pattern.
+## Grayscale -- the material colour does the tinting.
+func _ensure_paving() -> void:
+	if _pave_albedo != null:
+		return
+	var noise := FastNoiseLite.new()
+	noise.seed = 90210
+	noise.frequency = 0.06
+	noise.fractal_type = FastNoiseLite.FRACTAL_FBM
+	noise.fractal_octaves = 4
+	var img := Image.create(256, 256, false, Image.FORMAT_RGB8)
+	for y in 256:
+		for x in 256:
+			var v := noise.get_noise_2d(float(x), float(y)) * 0.5 + 0.5
+			var tile := (x / 128) * 7 + (y / 128) * 13
+			var shade := 0.86 + float(tile % 5) * 0.045
+			var grout := 0.42 if (x % 128) < 3 or (y % 128) < 3 else 1.0
+			var g := clampf((0.52 + v * 0.55) * shade * grout, 0.0, 1.0)
+			img.set_pixel(x, y, Color(g, g, g))
+	_pave_albedo = ImageTexture.create_from_image(img)
+	var nimg := img.duplicate() as Image
+	nimg.bump_map_to_normal_map(1.5)
+	_pave_normal = ImageTexture.create_from_image(nimg)
+
+func _paved_mat(color: Color, rough: float, repeat: float) -> StandardMaterial3D:
+	_ensure_paving()
+	var m := StandardMaterial3D.new()
+	m.albedo_color = color
+	m.albedo_texture = _pave_albedo
+	m.normal_enabled = true
+	m.normal_texture = _pave_normal
+	m.normal_scale = 0.7
+	m.roughness = rough
+	m.uv1_scale = Vector3(repeat, repeat, repeat)
+	return m
+
+## One ruined classical column: plinth, round shaft, and (when it
+## survived) a capital. The whole group leans as one piece.
+func _column(at: Vector3, h: float, mat: Material, capital: bool, tilt: float, yaw: float) -> void:
+	var g := Node3D.new()
+	g.position = at
+	g.rotation = Vector3(0, yaw, tilt)
+	add_child(g)
+	var plinth := MeshInstance3D.new()
+	var pb := BoxMesh.new()
+	pb.size = Vector3(2.3, 0.55, 2.3)
+	plinth.mesh = pb
+	plinth.material_override = mat
+	plinth.position.y = 0.275
+	g.add_child(plinth)
+	var shaft := MeshInstance3D.new()
+	var sm := CylinderMesh.new()
+	sm.top_radius = 0.78
+	sm.bottom_radius = 0.86
+	sm.height = h
+	sm.radial_segments = 16
+	shaft.mesh = sm
+	shaft.material_override = mat
+	shaft.position.y = 0.55 + h * 0.5
+	g.add_child(shaft)
+	if capital:
+		var cap := MeshInstance3D.new()
+		var cm := BoxMesh.new()
+		cm.size = Vector3(2.0, 0.45, 2.0)
+		cap.mesh = cm
+		cap.material_override = mat
+		cap.position.y = 0.55 + h + 0.225
+		g.add_child(cap)
 
 func _build_arena() -> void:
 	var rng := RandomNumberGenerator.new()
@@ -288,7 +381,7 @@ func _build_arena() -> void:
 	var fm := BoxMesh.new()
 	fm.size = Vector3(46, 1, 46)
 	floor_mesh.mesh = fm
-	floor_mesh.material_override = _stone_mat(Color(0.105, 0.115, 0.155), 0.97)
+	floor_mesh.material_override = _paved_mat(Color(0.115, 0.12, 0.15), 0.97, 10.0)
 	floor_mesh.position.y = -0.5
 	floor_body.add_child(floor_mesh)
 	var floor_col := CollisionShape3D.new()
@@ -298,15 +391,16 @@ func _build_arena() -> void:
 	floor_col.position.y = -0.5
 	floor_body.add_child(floor_col)
 
-	# Arena disc: wet dark stone.
+	# Arena disc: wet dark stone paving, a step brighter than the
+	# outer floor so the fighting ground reads by value alone.
 	var disc := MeshInstance3D.new()
 	var dm := CylinderMesh.new()
 	dm.top_radius = 16.0
 	dm.bottom_radius = 16.0
 	dm.height = 0.06
 	disc.mesh = dm
-	var disc_mat := _stone_mat(Color(0.17, 0.18, 0.23), 0.62)
-	disc_mat.metallic = 0.15
+	var disc_mat := _paved_mat(Color(0.20, 0.205, 0.24), 0.55, 8.0)
+	disc_mat.metallic = 0.12
 	disc.material_override = disc_mat
 	disc.position.y = 0.03
 	add_child(disc)
@@ -330,25 +424,21 @@ func _build_arena() -> void:
 	ring.position.y = 0.05
 	add_child(ring)
 
-	# Broken pillars at the corners, each ruined differently.
-	var pillar_mat := _stone_mat(Color(0.24, 0.25, 0.32), 0.88)
-	var pillar_mat2 := _stone_mat(Color(0.18, 0.19, 0.25), 0.92)
+	# Ruined classical architecture (v6): round columns with bases
+	# and capitals at the corners, each ruined differently, a broken
+	# arch standing behind the boss, and fallen column drums.
+	var pillar_mat := _paved_mat(Color(0.21, 0.215, 0.27), 0.9, 1.5)
+	var pillar_mat2 := _paved_mat(Color(0.15, 0.155, 0.20), 0.94, 1.5)
 	var heights := [5.5, 3.1, 6.4, 2.2]
 	var idx := 0
 	for sx in [-1.0, 1.0]:
 		for sz in [-1.0, 1.0]:
 			var h: float = heights[idx]
 			idx += 1
-			var p := MeshInstance3D.new()
-			var pm := BoxMesh.new()
-			pm.size = Vector3(1.5, h, 1.5)
-			p.mesh = pm
-			p.material_override = pillar_mat if idx % 2 == 0 else pillar_mat2
-			p.position = Vector3(sx * 12.5, h * 0.5, sz * 12.5)
-			p.rotation.z = 0.05 * sx
-			p.rotation.y = rng.randf_range(-0.2, 0.2)
-			add_child(p)
-			# Capital / base rubble block.
+			_column(Vector3(sx * 12.5, 0, sz * 12.5), h,
+				pillar_mat if idx % 2 == 0 else pillar_mat2, h > 4.0,
+				0.04 * sx, rng.randf_range(-0.15, 0.15))
+			# A rubble block beside each column foot.
 			var cap_block := MeshInstance3D.new()
 			var cb := BoxMesh.new()
 			cb.size = Vector3(1.9, 0.5, 1.9)
@@ -357,6 +447,39 @@ func _build_arena() -> void:
 			cap_block.position = Vector3(sx * 12.5 + rng.randf_range(-0.7, 0.7), 0.25, sz * 12.5 + rng.randf_range(-0.7, 0.7))
 			cap_block.rotation.y = rng.randf_range(0.0, TAU)
 			add_child(cap_block)
+	# The broken arch behind the boss: two tall columns, a lintel
+	# that still spans most of the gap, and its fallen other half.
+	_column(Vector3(-3.4, 0, -18.5), 6.6, pillar_mat, true, 0.015, 0.0)
+	_column(Vector3(3.4, 0, -18.5), 6.6, pillar_mat2, true, -0.02, 0.0)
+	var lintel := MeshInstance3D.new()
+	var lm := BoxMesh.new()
+	lm.size = Vector3(6.4, 1.05, 1.5)
+	lintel.mesh = lm
+	lintel.material_override = pillar_mat
+	lintel.position = Vector3(-1.6, 8.05, -18.5)
+	lintel.rotation.z = 0.02
+	add_child(lintel)
+	var lintel_b := MeshInstance3D.new()
+	var lb := BoxMesh.new()
+	lb.size = Vector3(3.6, 0.95, 1.45)
+	lintel_b.mesh = lb
+	lintel_b.material_override = pillar_mat2
+	lintel_b.position = Vector3(3.3, 7.45, -18.5)
+	lintel_b.rotation.z = -0.22
+	add_child(lintel_b)
+	# Fallen column drums lying on the outer floor.
+	for drum_spec in [[10.5, -6.0, 0.4], [-11.0, 5.0, 1.9], [6.0, 14.5, 2.8]]:
+		var drum := MeshInstance3D.new()
+		var dcm := CylinderMesh.new()
+		dcm.top_radius = 0.8
+		dcm.bottom_radius = 0.8
+		dcm.height = 1.7
+		dcm.radial_segments = 16
+		drum.mesh = dcm
+		drum.material_override = pillar_mat if int(drum_spec[1]) % 2 == 0 else pillar_mat2
+		drum.position = Vector3(drum_spec[0], 0.8, drum_spec[1])
+		drum.rotation = Vector3(0, drum_spec[2], deg_to_rad(88.0))
+		add_child(drum)
 	# Two fallen pillars lying across the outer floor.
 	for spec2 in [[8.5, 11.5, 0.7], [-10.5, -8.0, -0.4]]:
 		var fp := MeshInstance3D.new()
@@ -390,23 +513,23 @@ func _build_arena() -> void:
 
 	# Drifting embers over the whole arena (tinted per boss core).
 	var embers := GPUParticles3D.new()
-	embers.amount = 90
+	embers.amount = 170
 	embers.lifetime = 7.0
 	embers.preprocess = 7.0
 	var epm := ParticleProcessMaterial.new()
 	epm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
-	epm.emission_box_extents = Vector3(17, 1.5, 17)
+	epm.emission_box_extents = Vector3(18, 2.0, 18)
 	epm.direction = Vector3(0, 1, 0)
 	epm.spread = 22.0
-	epm.initial_velocity_min = 0.25
-	epm.initial_velocity_max = 0.6
+	epm.initial_velocity_min = 0.3
+	epm.initial_velocity_max = 0.75
 	epm.gravity = Vector3(0.12, 0.32, 0.05)
 	epm.scale_min = 0.6
-	epm.scale_max = 1.4
+	epm.scale_max = 1.5
 	epm.color = Color(1.0, 0.5, 0.12)
 	embers.process_material = epm
 	var em := BoxMesh.new()
-	em.size = Vector3(0.05, 0.05, 0.05)
+	em.size = Vector3(0.06, 0.06, 0.06)
 	_embers_mat = StandardMaterial3D.new()
 	_embers_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	_embers_mat.albedo_color = Color(1.0, 0.5, 0.12)
@@ -719,6 +842,7 @@ func _on_boss_died() -> void:
 		hud.show_result(text, true, not last)
 	else:
 		phase = Phase.MISSED
+		boss.extinguish_core()  # the unclaimed core shatters dark
 		player.input_enabled = false
 		var text := "取り逃がし…\n\n条件未達（%s）のまま倒したため、\n%sは失われた。\nアーケード式：この周回では二度と奪えない。\n" % [_progress_summary(), spec["skill_name"]]
 		if last:

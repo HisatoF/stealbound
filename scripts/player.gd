@@ -223,7 +223,7 @@ func _build_body() -> void:
 	# Glowing chest slit (the hero's cyan accent).
 	_box(_torso, Vector3(0.3, 0.07, 0.05), Vector3(0, 0.62, -0.31), cyan)
 	# Cape behind the back.
-	_cape = _box(_torso, Vector3(0.66, 1.05, 0.07), Vector3(0, 0.28, 0.3), _mat(Color(0.11, 0.14, 0.24), 0.9))
+	_cape = _box(_torso, Vector3(0.78, 1.22, 0.07), Vector3(0, 0.22, 0.31), _mat(Color(0.11, 0.14, 0.24), 0.9))
 	_cape.rotation.x = 0.35
 
 	# Head on its pivot.
@@ -239,6 +239,29 @@ func _build_body() -> void:
 	head_mesh.position.y = 0.14
 	_head.add_child(head_mesh)
 	_box(_head, Vector3(0.3, 0.06, 0.05), Vector3(0, 0.16, -0.21), cyan)  # visor
+	# Hood: a dark shell over the head with a point leaning back, so
+	# the silhouette reads as the hooded figure of the key visual and
+	# the visor glows out from under the brim.
+	var hood_mat := _mat(Color(0.08, 0.09, 0.15), 0.95)
+	var hood := MeshInstance3D.new()
+	var hs := SphereMesh.new()
+	hs.radius = 0.27
+	hs.height = 0.54
+	hood.mesh = hs
+	hood.material_override = hood_mat
+	hood.position = Vector3(0, 0.19, 0.05)
+	hood.scale = Vector3(1.08, 1.12, 1.08)
+	_head.add_child(hood)
+	var hood_tip := MeshInstance3D.new()
+	var htm := CylinderMesh.new()
+	htm.top_radius = 0.0
+	htm.bottom_radius = 0.15
+	htm.height = 0.32
+	hood_tip.mesh = htm
+	hood_tip.material_override = hood_mat
+	hood_tip.position = Vector3(0, 0.47, 0.13)
+	hood_tip.rotation.x = 0.45
+	_head.add_child(hood_tip)
 
 	# Arms on shoulder pivots.
 	for side in [-1.0, 1.0]:

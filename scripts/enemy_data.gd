@@ -16,8 +16,8 @@ const FRAMES := {
 	"colossus": {
 		"label": "巨像型",
 		"scale": 1.0, "bulk": 1.0,
-		"body_color": Color(0.33, 0.31, 0.39),
-		"trim_color": Color(0.21, 0.20, 0.26),
+		"body_color": Color(0.225, 0.215, 0.27),
+		"trim_color": Color(0.125, 0.12, 0.155),
 		"hp": 300.0, "speed": 2.3, "speed_enraged": 3.0,
 		"melee_range": 3.1, "melee_damage": 10.0,
 		"melee_windup": 0.5, "melee_windup_chain": 0.34, "melee_cooldown": 1.1,
@@ -25,8 +25,8 @@ const FRAMES := {
 	"knight": {
 		"label": "騎士型",
 		"scale": 0.8, "bulk": 0.6,
-		"body_color": Color(0.30, 0.33, 0.42),
-		"trim_color": Color(0.18, 0.19, 0.24),
+		"body_color": Color(0.20, 0.225, 0.29),
+		"trim_color": Color(0.105, 0.11, 0.145),
 		"hp": 230.0, "speed": 3.3, "speed_enraged": 3.9,
 		"melee_range": 2.6, "melee_damage": 8.0,
 		"melee_windup": 0.38, "melee_windup_chain": 0.26, "melee_cooldown": 0.8,
@@ -34,8 +34,8 @@ const FRAMES := {
 	"imp": {
 		"label": "小鬼",
 		"scale": 0.5, "bulk": 0.45,
-		"body_color": Color(0.36, 0.33, 0.42),
-		"trim_color": Color(0.22, 0.21, 0.27),
+		"body_color": Color(0.25, 0.235, 0.30),
+		"trim_color": Color(0.135, 0.13, 0.165),
 		"hp": 36.0, "speed": 3.6, "speed_enraged": 3.6,
 		"melee_range": 1.8, "melee_damage": 7.0,
 		"melee_windup": 0.38, "melee_windup_chain": 0.3, "melee_cooldown": 0.9,

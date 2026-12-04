@@ -17,14 +17,23 @@
 #   Base (0, 0, 0). Mob pivots: Body (0,0,0), ArmR (-0.74, 0, 1.55),
 #   ArmL (+0.74, 0, 1.55). (Blender coords: x, depth, height.)
 # - Mesh materials are named Stone / StoneDark / Metal / Core / Eye /
-#   Glow. The game maps those names onto its own spec-tinted materials
-#   (body colour, trim, emissive core...), so Blender colours here are
-#   only placeholders for previewing.
-# - The chest core must be a single mesh object named "CoreMesh" so the
-#   game can find it (steal-light origin + pulse scaling).
+#   Glow / Hot. The game maps those names onto its own spec-tinted
+#   materials (body colour, trim, emissive core, red-hot metal...),
+#   so Blender colours here are only placeholders for previewing.
+# - The chest core must be a single mesh object named "CoreMesh" so
+#   the game can find it (steal-light origin + pulse scaling).
+# - Boss cores are shuttered by two armour plates named "CoreCoverL"
+#   / "CoreCoverR" (origins on their outer hinge edges). The game
+#   swings them open when the steal conditions are met.
 #
-# Poly budget (web verification build on phones): bosses ~10-25k tris,
-# mobs ~3-6k tris. Counts are printed per model.
+# Poly budget (web verification build on phones): bosses ~10-30k
+# tris, mobs ~1-3k tris. Counts are printed per model.
+#
+# v6 (boss visual overhaul): Ignis is a smelter-ruin colossus --
+# furnace door with glowing slits, red-hot (Hot) armour plates,
+# chimney stacks, a massive upper body. Volt is a slim storm knight
+# whose silhouette is built around his lightning spear (ArmR), with
+# electric-arc glow inlays and a kite shield on the left arm.
 
 import bpy
 import math
@@ -43,6 +52,7 @@ PLACEHOLDER = {
     "Core": (1.0, 0.35, 0.03, 1.0),
     "Eye": (1.0, 0.25, 0.02, 1.0),
     "Glow": (1.0, 0.45, 0.08, 1.0),
+    "Hot": (0.35, 0.08, 0.02, 1.0),
 }
 
 
@@ -86,11 +96,14 @@ def box(name, loc, size, material, rot=(0.0, 0.0, 0.0), bevel=0.02):
     return _finish(obj, material, bevel=bevel)
 
 
-def cone(name, loc, r1, r2, depth, material, verts=10, rot=(0.0, 0.0, 0.0)):
+def cone(name, loc, r1, r2, depth, material, verts=10, rot=(0.0, 0.0, 0.0), scale=None):
     bpy.ops.mesh.primitive_cone_add(vertices=verts, radius1=r1, radius2=r2,
                                     depth=depth, location=loc, rotation=rot)
     obj = bpy.context.active_object
     obj.name = name
+    if scale is not None:
+        obj.scale = scale
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
     return _finish(obj, material, flat=True)
 
 
@@ -109,9 +122,9 @@ def cyl(name, loc, r1, r2, depth, material, verts=12, rot=(0.0, 0.0, 0.0)):
     return _finish(obj, material, flat=True)
 
 
-def torus(name, loc, major, minor, material, rot=(0.0, 0.0, 0.0)):
+def torus(name, loc, major, minor, material, rot=(0.0, 0.0, 0.0), seg=36, seg2=10):
     bpy.ops.mesh.primitive_torus_add(major_radius=major, minor_radius=minor,
-                                     major_segments=28, minor_segments=8,
+                                     major_segments=seg, minor_segments=seg2,
                                      location=loc, rotation=rot)
     obj = bpy.context.active_object
     obj.name = name
@@ -161,6 +174,30 @@ def make_part(name, loc, children):
     return empty
 
 
+def rivets(prefix, y, z, xs, r, material):
+    return [sphere("%s%d" % (prefix, i), (x, y, z), r, material, detail=1)
+            for i, x in enumerate(xs)]
+
+
+def core_covers(prefix, cy, cz, half_w, thick, height, hinge_x, material):
+    """Two shutter plates hiding a chest core, origins on the hinges.
+    Each plate carries a raised rib as its child, so the game's hinge
+    animation takes the rib along."""
+    out = []
+    for side, tag in ((1.0, "R"), (-1.0, "L")):
+        cx = side * (half_w * 0.5 + 0.01)
+        plate = box("CoreCover%s" % tag, (cx, cy, cz),
+                    (half_w - 0.02, thick, height), material, bevel=0.015)
+        set_origin(plate, (side * hinge_x, cy, cz))
+        rib = box("%sRib%s" % (prefix, tag), (cx, cy + thick * 0.5 + 0.02, cz),
+                  (half_w * 0.45, 0.045, height * 0.7), material, bevel=0.01)
+        bpy.context.view_layer.update()
+        rib.parent = plate
+        rib.matrix_parent_inverse = plate.matrix_world.inverted()
+        out.append(plate)
+    return out
+
+
 def tri_count():
     dg = bpy.context.evaluated_depsgraph_get()
     total = 0
@@ -183,98 +220,152 @@ def export_glb(filename):
 
 
 # ------------------------------------------------------------------ ignis
-# Flame colossus: rock and iron, asymmetric shoulders, a big core in
-# the chest and fire glowing out of cracks. Rig space ~3.9 m tall.
+# Smelter-ruin colossus: rock fused with furnace iron. A furnace door
+# with glowing slits in the belly, red-hot armour plates, chimney
+# stacks on the back, and a shuttered core in a furnace-mouth housing.
+# Mass is piled into the chest / shoulders / arms; the head is small.
 
 def build_ignis(elite=False):
     reset_scene(1204 if not elite else 1219)
     stone, dark, metal = mat("Stone"), mat("StoneDark"), mat("Metal")
     core_m, eye_m, glow_m = mat("Core"), mat("Eye"), mat("Glow")
+    hot_m = mat("Hot")
 
-    # --- Base: broken rock cone it hovers over + floating shards.
+    # --- Base: slag mound + furnace ring + floating shards.
     base_parts = []
-    base_parts.append(cone("BaseCone", (0, 0, 0.55), 0.28, 0.92, 1.1, dark, verts=9))
+    base_parts.append(rock("SlagMound", (0, 0, 0.34), (1.55, 1.35, 0.55), dark, detail=3, jitter=0.2))
+    base_parts.append(cone("BaseCone", (0, 0, 0.62), 0.30, 0.98, 1.25, dark, verts=10))
+    base_parts.append(cyl("FurnaceRing", (0, 0, 1.12), 0.66, 0.66, 0.26, metal, verts=20))
+    for i in range(6):  # molten slag cracks around the mound's rim
+        a = i * (math.tau / 6.0) + 0.3
+        base_parts.append(box("SlagCrack%d" % i, (math.cos(a) * 0.72, math.sin(a) * 0.72, 0.88),
+                              (0.28, 0.07, 0.10), glow_m, rot=(0, 0, a), bevel=0.01))
     for i, (x, y, z, s) in enumerate([(1.15, 0.3, 0.75, 0.22), (-1.05, -0.45, 0.5, 0.17),
-                                     (0.55, -0.95, 0.95, 0.14), (-0.7, 0.85, 0.35, 0.12)]):
-        base_parts.append(rock("Shard%d" % i, (x, y, z), (s, s, s * 1.5), dark, detail=1, jitter=0.25))
-    for i in range(5):  # fire cracks glowing around the cone's rim
-        a = i * (math.tau / 5.0) + 0.4
-        base_parts.append(box("BaseCrack%d" % i, (math.cos(a) * 0.62, math.sin(a) * 0.62, 0.92),
-                              (0.2, 0.05, 0.07), glow_m, rot=(0, 0, a), bevel=0.01))
+                                      (0.55, -0.95, 0.95, 0.14), (-0.7, 0.85, 0.35, 0.12)]):
+        base_parts.append(rock("Shard%d" % i, (x, y, z), (s, s, s * 1.5), dark, detail=2, jitter=0.25))
+    base_parts.append(cyl("PipeA", (0.85, -0.55, 0.85), 0.09, 0.09, 0.7, metal, verts=10,
+                          rot=(math.radians(24), 0, 0)))
+    base_parts.append(cyl("PipeB", (-0.8, -0.6, 0.72), 0.07, 0.07, 0.55, metal, verts=10,
+                          rot=(math.radians(-18), 0, math.radians(10))))
     make_part("Base", (0, 0, 0), base_parts)
 
     # --- Body (pivot z=1.00). Local z here = world z - 1.00.
     body = []
-    body.append(rock("TorsoLow", (0, 0, 1.55), (1.02, 0.68, 0.62), stone, detail=3, jitter=0.13))
-    body.append(rock("Chest", (0, 0.05, 2.28), (1.22, 0.78, 0.62), stone, detail=3, jitter=0.13))
-    body.append(box("WaistBand", (0, 0, 1.08), (1.95, 1.3, 0.3), metal, bevel=0.03))
-    body.append(cyl("Neck", (0, 0, 2.98), 0.34, 0.4, 0.35, dark, verts=8))
-    # Chest plate the core sits in, metal socket ring + the core itself.
-    body.append(box("ChestPlate", (0, 0.66, 2.18), (1.15, 0.22, 1.15), dark, bevel=0.04))
-    body.append(torus("CoreRing", (0, 0.78, 2.20), 0.44, 0.07, metal, rot=(math.radians(90), 0, 0)))
-    core_obj = sphere("CoreMesh", (0, 0.80, 2.20), 0.35, core_m, detail=3)
-    set_origin(core_obj, (0, 0.80, 2.20))
+    body.append(rock("Hips", (0, 0, 1.32), (0.80, 0.56, 0.44), dark, detail=3, jitter=0.14))
+    body.append(box("WaistBand", (0, 0, 1.06), (1.6, 1.08, 0.3), metal, bevel=0.04))
+    body += rivets("WaistRivet", 0.55, 1.06, [-0.63 + i * 0.21 for i in range(7)], 0.045, metal)
+    body.append(rock("TorsoLow", (0, 0, 1.66), (1.10, 0.74, 0.58), stone, detail=4, jitter=0.13))
+    # Furnace door in the belly: dark plate, three glowing slits, a
+    # heat-bleached frame along the top edge.
+    body.append(box("FurnaceDoor", (0, 0.62, 1.58), (1.0, 0.14, 0.92), dark, bevel=0.05))
+    for i, dz in enumerate((-0.26, 0.0, 0.26)):
+        body.append(box("FurnaceSlit%d" % i, (0, 0.70, 1.58 + dz), (0.64, 0.045, 0.10),
+                        glow_m, bevel=0.008))
+    body.append(box("DoorFrame", (0, 0.66, 2.07), (1.06, 0.07, 0.10), hot_m, bevel=0.01))
+    # The chest: one huge rock, armour plates overlapping its face.
+    body.append(rock("Chest", (0, 0.02, 2.32), (1.44, 0.84, 0.64), stone, detail=5, jitter=0.12))
+    body.append(box("ChestPlateA", (-0.28, 0.80, 2.62), (1.25, 0.16, 0.52), metal,
+                    rot=(math.radians(-12), 0, 0.04), bevel=0.045))
+    body.append(box("ChestPlateB", (0.32, 0.76, 2.46), (1.0, 0.14, 0.42), dark,
+                    rot=(math.radians(-10), 0, -0.05), bevel=0.04))
+    # Red-hot plates: the flame core heats the armour from inside.
+    body.append(box("HotPlateA", (0.78, 0.74, 2.32), (0.46, 0.07, 0.40), hot_m,
+                    rot=(0, 0, 0.18), bevel=0.015))
+    body.append(box("HotPlateB", (-0.82, 0.68, 2.14), (0.42, 0.07, 0.36), hot_m,
+                    rot=(0, 0, -0.15), bevel=0.015))
+    # Core housing: a furnace mouth of riveted iron, bezel ring, the
+    # core recessed inside, and two shutters covering it.
+    body.append(cyl("CoreHousing", (0, 0.72, 2.24), 0.52, 0.52, 0.62, metal, verts=24,
+                    rot=(math.radians(90), 0, 0)))
+    for i in range(6):
+        a = i * (math.tau / 6.0) + 0.26
+        body.append(sphere("HousingBolt%d" % i, (math.cos(a) * 0.47, 1.0, 2.24 + math.sin(a) * 0.47),
+                           0.045, dark, detail=1))
+    body.append(torus("CoreRing", (0, 1.05, 2.24), 0.50, 0.055, metal,
+                      rot=(math.radians(90), 0, 0)))
+    core_obj = sphere("CoreMesh", (0, 0.74, 2.24), 0.34, core_m, detail=2)
+    set_origin(core_obj, (0, 0.74, 2.24))
     body.append(core_obj)
-    # Fire cracks across the chest and shoulders.
-    crack_spots = [(0.55, 0.72, 2.55, 0.5), (-0.62, 0.70, 2.38, -0.4), (0.3, 0.74, 1.95, 0.9),
-                   (-0.35, 0.72, 2.72, 0.2), (0.85, 0.55, 2.2, 1.2), (-0.9, 0.5, 2.45, -1.0),
-                   (0.12, 0.75, 2.62, 1.5), (-0.15, 0.6, 1.7, 0.6)]
+    body += core_covers("IgnisCover", 1.13, 2.24, 0.42, 0.09, 0.66, 0.43, dark)
+    # Thick fire cracks branching across chest and belly.
+    crack_spots = [(0.5, 0.86, 2.45, 0.5), (-0.55, 0.84, 2.30, -0.4), (0.25, 0.88, 2.05, 0.9),
+                   (-0.30, 0.85, 2.60, 0.2), (0.95, 0.72, 2.35, 1.2), (-1.0, 0.68, 2.20, -1.0),
+                   (0.12, 0.80, 1.80, 1.5), (-0.45, 0.74, 1.50, 0.6), (0.62, 0.80, 1.95, -0.8),
+                   (-0.15, 0.88, 2.42, 1.1)]
     if elite:
-        crack_spots += [(0.7, 0.68, 2.05, -0.7), (-0.5, 0.74, 2.2, 1.1), (0.0, 0.7, 1.6, 0.3),
-                        (0.95, 0.4, 2.6, 0.8), (-0.8, 0.62, 1.95, -1.3)]
+        crack_spots += [(0.7, 0.68, 2.05, -0.7), (-0.5, 0.86, 2.55, 1.1), (0.0, 0.78, 1.62, 0.3),
+                        (0.95, 0.5, 2.6, 0.8), (-0.8, 0.62, 1.95, -1.3)]
     for i, (x, y, z, r) in enumerate(crack_spots):
-        body.append(box("Crack%d" % i, (x, y, z), (0.055, 0.05, random.uniform(0.3, 0.62)),
-                        glow_m, rot=(0, r, random.uniform(-0.3, 0.3)), bevel=0.008))
-    # Asymmetric shoulders: left a huge rock slab, right an iron plate.
-    body.append(rock("ShoulderRockL", (1.28, 0, 2.78), (0.52, 0.5, 0.34), stone, detail=3, jitter=0.18))
-    body.append(box("ShoulderPlateR", (-1.3, 0, 2.82), (0.95, 0.85, 0.3), metal,
-                    rot=(0, 0, -0.18), bevel=0.05))
+        body.append(box("Crack%d" % i, (x, y, z), (0.10, 0.05, random.uniform(0.38, 0.68)),
+                        glow_m, rot=(0, r, random.uniform(-0.3, 0.3)), bevel=0.01))
+    # Asymmetric shoulders: left a huge rock slab, right layered iron
+    # with a red-hot edge.
+    body.append(rock("ShoulderRockL", (1.36, 0, 2.82), (0.62, 0.56, 0.42), stone, detail=4, jitter=0.17))
+    body.append(box("ShoulderPlateR", (-1.34, 0, 2.88), (1.02, 0.92, 0.30), metal,
+                    rot=(0, 0, -0.16), bevel=0.05))
+    body.append(box("ShoulderPlateR2", (-1.40, 0, 3.08), (0.84, 0.74, 0.22), dark,
+                    rot=(0, 0, -0.10), bevel=0.04))
+    body.append(box("ShoulderHot", (-1.36, 0.44, 3.0), (0.72, 0.07, 0.12), hot_m, bevel=0.01))
+    # Chimney stacks on the back, still breathing fire.
+    for tag, x, y, z, r, h in (("A", 0.58, -0.60, 3.10, 0.14, 0.75), ("B", -0.38, -0.64, 2.98, 0.11, 0.55)):
+        body.append(cyl("Stack" + tag, (x, y, z), r, r * 1.08, h, metal, verts=12))
+        body.append(cyl("StackRim" + tag, (x, y, z + h * 0.5 + 0.05), r * 1.2, r * 1.2, 0.12, dark, verts=12))
+        body.append(cyl("StackGlow" + tag, (x, y, z + h * 0.5 + 0.06), r * 0.82, r * 0.82, 0.05, glow_m, verts=12))
     # Back spikes.
-    for i, (x, z, h) in enumerate([(-0.55, 2.7, 0.65), (0.1, 2.85, 0.85), (0.65, 2.6, 0.55)]):
-        body.append(cone("BackSpike%d" % i, (x, -0.62, z), 0.16, 0.0, h, dark, verts=7,
+    for i, (x, z, h) in enumerate([(-0.15, 2.75, 0.6), (0.3, 2.58, 0.45)]):
+        body.append(cone("BackSpike%d" % i, (x, -0.66, z), 0.15, 0.0, h, dark, verts=7,
                          rot=(math.radians(-24), 0, 0)))
+    body.append(cyl("Neck", (0, 0, 2.98), 0.38, 0.46, 0.38, dark, verts=12))
     if elite:
         # Second, smaller core set into the left shoulder + extra armour.
-        body.append(torus("SubRing", (1.3, 0.34, 2.95), 0.2, 0.045, metal,
+        body.append(torus("SubRing", (1.38, 0.40, 3.0), 0.19, 0.04, metal,
                           rot=(math.radians(65), 0, math.radians(-18))))
-        sub = sphere("SubCore", (1.34, 0.42, 2.97), 0.17, core_m, detail=2)
-        body.append(sub)
+        body.append(sphere("SubCore", (1.42, 0.47, 3.02), 0.16, core_m, detail=2))
         body.append(box("ArmourL", (0.78, 0.45, 1.6), (0.6, 0.5, 1.0), metal, rot=(0, 0, 0.15), bevel=0.04))
         body.append(box("ArmourR", (-0.8, 0.42, 1.75), (0.55, 0.5, 0.8), metal, rot=(0, 0, -0.12), bevel=0.04))
-        body.append(box("ChestTrim", (0, 0.62, 2.78), (1.5, 0.18, 0.22), metal, bevel=0.03))
+        body.append(box("ChestTrim", (0, 0.62, 2.80), (1.5, 0.18, 0.22), metal, bevel=0.03))
+        body.append(box("HotPlateC", (0.1, 0.80, 2.62), (0.5, 0.07, 0.34), hot_m,
+                        rot=(0, 0, 0.1), bevel=0.015))
     make_part("Body", (0, 0, 1.0), body)
 
-    # --- Head (pivot z=3.25).
+    # --- Head (pivot z=3.25). Deliberately small against the chest.
     head = []
-    head.append(rock("Helm", (0, 0, 3.48), (0.5, 0.46, 0.44), stone, jitter=0.1))
-    head.append(box("Brow", (0, 0.4, 3.62), (0.85, 0.22, 0.18), dark, bevel=0.03))
-    head.append(box("EyeSlit", (0, 0.47, 3.52), (0.58, 0.04, 0.07), eye_m, bevel=0.005))
-    head.append(box("Jaw", (0, 0.28, 3.22), (0.6, 0.3, 0.22), dark, bevel=0.03))
-    head.append(cone("Horn", (0.38, -0.05, 3.78), 0.11, 0.0, 0.55, dark, verts=7,
-                     rot=(0, math.radians(-28), 0)))
+    head.append(rock("Helm", (0, 0, 3.46), (0.46, 0.42, 0.40), stone, detail=3, jitter=0.1))
+    head.append(box("Brow", (0, 0.38, 3.60), (0.80, 0.20, 0.16), dark, bevel=0.03))
+    head.append(box("EyeSlit", (0, 0.44, 3.50), (0.54, 0.04, 0.06), eye_m, bevel=0.005))
+    head.append(box("Jaw", (0, 0.26, 3.20), (0.56, 0.28, 0.20), dark, bevel=0.03))
+    head.append(cone("HornR", (0.36, -0.02, 3.74), 0.10, 0.0, 0.52, dark, verts=7,
+                     rot=(0, math.radians(-26), 0)))
+    head.append(cone("HornL", (-0.34, -0.02, 3.66), 0.10, 0.045, 0.26, dark, verts=7,
+                     rot=(0, math.radians(24), 0)))  # the left horn is broken off
     if elite:  # a crown of horns for the elite build
-        head.append(cone("HornL", (-0.36, -0.05, 3.74), 0.09, 0.0, 0.45, dark, verts=7,
-                         rot=(0, math.radians(30), 0)))
-        head.append(cone("HornC", (0, -0.12, 3.86), 0.09, 0.0, 0.5, dark, verts=7,
+        head.append(cone("HornC", (0, -0.12, 3.84), 0.09, 0.0, 0.5, dark, verts=7,
                          rot=(math.radians(14), 0, 0)))
+        head.append(cone("HornL2", (-0.34, -0.02, 3.78), 0.08, 0.0, 0.4, dark, verts=7,
+                         rot=(0, math.radians(30), 0)))
     make_part("Head", (0, 0, 3.25), head)
 
-    # --- Arms (pivots z=2.75, x=+-1.33). Geometry hangs downward.
+    # --- Arms (pivots z=2.75, x=+-1.33). Thick, furnace-banded.
     def arm(side, big):
         parts = []
-        s = 1.08 if big else 1.0
+        s = 1.1 if big else 1.0
         x = 1.33 * side
-        parts.append(box("Guard", (x, 0, 2.72), (0.82 * s, 0.76 * s, 0.44), metal, bevel=0.05))
-        parts.append(cyl("Upper", (x, 0, 2.2), 0.35 * s, 0.29 * s, 0.95, stone, verts=10))
-        parts.append(rock("Elbow", (x, 0, 1.68), (0.33 * s, 0.33 * s, 0.33 * s), dark, detail=1, jitter=0.2))
-        parts.append(cyl("Fore", (x, 0, 1.18), 0.31 * s, 0.4 * s, 0.85, stone, verts=10))
-        parts.append(rock("Fist", (x, 0, 0.72), (0.43 * s, 0.4 * s, 0.37 * s), dark, jitter=0.12))
+        parts.append(box("Guard", (x, 0, 2.72), (0.88 * s, 0.82 * s, 0.48), metal, bevel=0.055))
+        parts += rivets("GuardRivet", 0.42 * s, 2.72,
+                        [x + (i - 1) * 0.24 * s for i in range(3)], 0.04, dark)
+        parts.append(cyl("Upper", (x, 0, 2.18), 0.40 * s, 0.33 * s, 0.95, stone, verts=14))
+        parts.append(rock("Elbow", (x, 0, 1.66), (0.37 * s, 0.37 * s, 0.37 * s), dark, detail=3, jitter=0.18))
+        parts.append(cyl("Fore", (x, 0, 1.16), 0.35 * s, 0.46 * s, 0.9, stone, verts=14))
+        parts.append(cyl("ForeBand", (x, 0, 1.40), 0.475 * s, 0.475 * s, 0.18, metal, verts=14))
+        parts.append(box("ForeCrack", (x, 0.44 * s, 1.18), (0.10, 0.05, 0.55), glow_m,
+                         rot=(0.25, 0.3, 0), bevel=0.01))
+        parts.append(rock("Fist", (x, 0, 0.68), (0.50 * s, 0.46 * s, 0.42 * s), dark, detail=3, jitter=0.12))
         for i in range(3):  # knuckle ridges on the fist
-            parts.append(box("Knuckle%d" % i, (x + (i - 1) * 0.22 * s, 0.18, 0.5),
+            parts.append(box("Knuckle%d" % i, (x + (i - 1) * 0.22 * s, 0.20, 0.46),
                              (0.16, 0.3, 0.22), stone, bevel=0.02))
         if big:
-            parts.append(box("ForeCrack", (x, 0.3, 1.25), (0.05, 0.05, 0.5), glow_m,
-                             rot=(0, 0.4, 0), bevel=0.008))
+            parts.append(box("ForeHot", (x, -0.44 * s, 1.30), (0.3, 0.05, 0.4), hot_m,
+                             rot=(0, 0, 0.2), bevel=0.01))
         return parts
 
     make_part("ArmR", (1.33, 0, 2.75), arm(1.0, False))
@@ -283,17 +374,19 @@ def build_ignis(elite=False):
 
 
 # ------------------------------------------------------------------ volt
-# Storm knight on the same colossus rig: slim steel cuirass, huge
-# angular pauldrons reaching out to the arm pivots, cyan core, a fin
-# crest and lightning rods. Base is a hovering ring of plates.
+# Storm knight on the same colossus rig: a slim steel cuirass, sharp
+# layered pauldrons, a kite shield on the left arm -- and the right
+# arm carries his signature lightning spear, the centre of his
+# silhouette. His charge is a spear thrust (posed in boss.gd).
 
 def build_volt():
     reset_scene(777)
     stone, dark, metal = mat("Stone"), mat("StoneDark"), mat("Metal")
     core_m, eye_m, glow_m = mat("Core"), mat("Eye"), mat("Glow")
+    hot_m = mat("Hot")
 
     base = []
-    base.append(cyl("HoverDisc", (0, 0, 0.78), 0.95, 0.95, 0.18, metal, verts=18))
+    base.append(cyl("HoverDisc", (0, 0, 0.78), 0.95, 0.95, 0.18, metal, verts=24))
     base.append(torus("HoverGlow", (0, 0, 0.66), 0.68, 0.045, glow_m))
     base.append(cone("BaseSpike", (0, 0, 0.38), 0.3, 0.0, 0.5, dark, verts=8,
                      rot=(math.radians(180), 0, 0)))
@@ -303,68 +396,124 @@ def build_volt():
                         (0.55, 0.08, 0.55), dark,
                         rot=(math.radians(24) * math.sin(a), 0, 0) if abs(math.cos(a)) < 0.5
                         else (0, 0, math.radians(-24) * math.cos(a)), bevel=0.02))
+    for i in range(4):  # glow slits around the disc's rim
+        a = i * (math.tau / 4.0)
+        base.append(box("DiscSlit%d" % i, (math.cos(a) * 0.86, math.sin(a) * 0.86, 0.78),
+                        (0.30, 0.05, 0.07), glow_m, rot=(0, 0, a), bevel=0.008))
     make_part("Base", (0, 0, 0), base)
 
     body = []
-    cuirass = cyl("Cuirass", (0, 0, 1.95), 0.58, 0.5, 1.85, metal, verts=10)
-    cuirass.scale = (1.28, 0.85, 1.0)
+    cuirass = cyl("Cuirass", (0, 0, 1.92), 0.46, 0.58, 1.8, metal, verts=16)
+    cuirass.scale = (1.08, 0.80, 1.0)
     bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
     body.append(cuirass)
-    body.append(box("ChestPlate", (0, 0.42, 2.15), (0.95, 0.25, 1.1), dark, bevel=0.04))
-    body.append(box("WaistBand", (0, 0, 1.12), (1.3, 0.95, 0.26), dark, bevel=0.03))
-    body.append(cyl("Gorget", (0, 0, 3.0), 0.42, 0.3, 0.35, dark, verts=10))
-    body.append(torus("CoreRing", (0, 0.56, 2.2), 0.3, 0.05, metal, rot=(math.radians(90), 0, 0)))
-    core_obj = sphere("CoreMesh", (0, 0.58, 2.2), 0.26, core_m, detail=2)
-    set_origin(core_obj, (0, 0.58, 2.2))
+    # Peaked breastplate: two angled plates meeting at a ridge.
+    for side in (1.0, -1.0):
+        body.append(box("BreastPlate", (0.27 * side, 0.44, 2.08), (0.60, 0.14, 0.95), dark,
+                        rot=(0, 0, -0.32 * side), bevel=0.03))
+    body.append(box("WaistBand", (0, 0, 1.12), (1.24, 0.92, 0.26), dark, bevel=0.03))
+    # Faulds: hanging skirt plates at the waist.
+    body.append(box("FauldF", (0, 0.40, 1.14), (0.95, 0.14, 0.40), dark,
+                    rot=(math.radians(20), 0, 0), bevel=0.03))
+    for side in (1.0, -1.0):
+        body.append(box("FauldS", (0.52 * side, 0.22, 1.16), (0.5, 0.12, 0.36), dark,
+                        rot=(math.radians(12), 0, -0.3 * side), bevel=0.03))
+    body.append(cyl("Gorget", (0, 0, 3.0), 0.40, 0.30, 0.35, dark, verts=12))
+    # Core socket + bezel + shutters (smaller than Ignis's furnace).
+    body.append(cyl("CoreSocket", (0, 0.55, 2.18), 0.35, 0.35, 0.24, metal, verts=8,
+                    rot=(math.radians(90), 0, 0)))
+    body.append(torus("CoreRing", (0, 0.88, 2.18), 0.35, 0.05, metal,
+                      rot=(math.radians(90), 0, 0)))
+    core_obj = sphere("CoreMesh", (0, 0.64, 2.18), 0.26, core_m, detail=2)
+    set_origin(core_obj, (0, 0.64, 2.18))
     body.append(core_obj)
-    for i, (x, z, rx, rz) in enumerate([(0.42, 2.48, 0, -0.5), (-0.42, 2.48, 0, 0.5),
-                                        (0.42, 1.92, 0, -0.5), (-0.42, 1.92, 0, 0.5)]):
-        body.append(cone("SocketSpike%d" % i, (x, 0.55, z), 0.05, 0.0, 0.3, metal, verts=6,
-                         rot=(math.radians(90), 0, rz)))
+    body += core_covers("VoltCover", 0.97, 2.18, 0.35, 0.08, 0.52, 0.36, dark)
     # Pauldrons: layered angular plates reaching out to the pivots.
     for side in (1.0, -1.0):
-        body.append(box("PauldronA", (1.08 * side, 0, 2.8), (0.95, 0.8, 0.42), metal,
-                        rot=(0, 0, -0.22 * side), bevel=0.04))
-        body.append(box("PauldronB", (1.22 * side, 0, 2.62), (0.8, 0.7, 0.3), dark,
-                        rot=(0, 0, -0.35 * side), bevel=0.03))
-        body.append(cone("PauldronSpike", (1.35 * side, 0, 3.08), 0.07, 0.0, 0.42, metal,
-                         verts=6, rot=(0, -0.3 * side, 0)))
-    # Arc strips glowing down the chest.
-    body.append(box("ArcStripL", (0.3, 0.5, 1.75), (0.06, 0.06, 0.55), glow_m, bevel=0.008))
-    body.append(box("ArcStripR", (-0.3, 0.5, 1.75), (0.06, 0.06, 0.55), glow_m, bevel=0.008))
+        body.append(box("PauldronA", (1.08 * side, 0, 2.82), (1.0, 0.85, 0.42), metal,
+                        rot=(0, 0, -0.20 * side), bevel=0.04))
+        body.append(box("PauldronB", (1.24 * side, 0, 2.62), (0.85, 0.72, 0.30), dark,
+                        rot=(0, 0, -0.34 * side), bevel=0.03))
+        body.append(cone("PauldronSpike", (1.32 * side, 0, 3.14), 0.07, 0.0, 0.5, metal,
+                         verts=6, rot=(0, -0.25 * side, 0)))
+        body.append(box("PauldronSlit", (1.08 * side, 0.44, 2.82), (0.7, 0.05, 0.08), glow_m,
+                        bevel=0.008))
+    # Arc inlays glowing down the cuirass + a back fin.
+    body.append(box("ArcStripL", (0.34, 0.40, 1.70), (0.06, 0.05, 0.55), glow_m, bevel=0.008))
+    body.append(box("ArcStripR", (-0.34, 0.40, 1.70), (0.06, 0.05, 0.55), glow_m, bevel=0.008))
+    body.append(box("BackFin", (0, -0.46, 2.45), (0.06, 0.5, 0.85), dark,
+                    rot=(math.radians(-12), 0, 0), bevel=0.015))
+    # A rigid cape of three overlapping plates down the back.
+    for i, (z, tilt) in enumerate(((2.62, -8), (2.05, -16), (1.50, -24))):
+        body.append(box("CapePlate%d" % i, (0, -0.52 - i * 0.07, z), (0.78 - i * 0.08, 0.10, 0.62),
+                        dark, rot=(math.radians(tilt), 0, 0), bevel=0.025))
     make_part("Body", (0, 0, 1.0), body)
 
     head = []
-    head.append(box("Helm", (0, 0, 3.5), (0.68, 0.62, 0.62), metal, bevel=0.05))
-    head.append(box("FacePlate", (0, 0.3, 3.38), (0.55, 0.12, 0.5), dark,
+    head.append(box("Helm", (0, 0, 3.5), (0.62, 0.56, 0.58), metal, bevel=0.04))
+    head.append(box("FacePlate", (0, 0.27, 3.36), (0.5, 0.10, 0.46), dark,
                     rot=(math.radians(18), 0, 0), bevel=0.02))
-    head.append(box("EyeSlit", (0, 0.33, 3.55), (0.5, 0.04, 0.06), eye_m, bevel=0.005))
-    head.append(box("EyeStem", (0, 0.335, 3.42), (0.06, 0.04, 0.22), eye_m, bevel=0.005))
-    head.append(box("Crest", (0, -0.05, 3.95), (0.07, 0.55, 0.42), dark,
+    head.append(box("EyeSlit", (0, 0.30, 3.56), (0.46, 0.04, 0.06), eye_m, bevel=0.005))
+    head.append(box("EyeStem", (0, 0.305, 3.44), (0.06, 0.04, 0.20), eye_m, bevel=0.005))
+    for side in (1.0, -1.0):  # cheek guards
+        head.append(box("Cheek", (0.30 * side, 0.18, 3.32), (0.08, 0.30, 0.34), dark,
+                        rot=(0, 0, -0.15 * side), bevel=0.02))
+    head.append(box("Crest", (0, -0.04, 3.98), (0.06, 0.5, 0.42), dark,
                     rot=(math.radians(-12), 0, 0), bevel=0.015))
+    head.append(box("CrestGlow", (0, -0.28, 4.02), (0.065, 0.05, 0.36), glow_m,
+                    rot=(math.radians(-12), 0, 0), bevel=0.008))
     for side in (1.0, -1.0):  # lightning rods with glowing tips
-        head.append(cyl("Rod", (0.3 * side, -0.05, 3.95), 0.035, 0.035, 0.55, metal, verts=6,
-                        rot=(0, -0.3 * side, 0)))
-        head.append(sphere("RodTip", (0.39 * side, -0.05, 4.2), 0.07, glow_m, detail=1))
+        head.append(cyl("Rod", (0.28 * side, -0.04, 4.0), 0.03, 0.03, 0.6, metal, verts=6,
+                        rot=(0, -0.28 * side, 0)))
+        head.append(sphere("RodTip", (0.36 * side, -0.04, 4.26), 0.065, glow_m, detail=1))
     make_part("Head", (0, 0, 3.25), head)
 
-    def arm(side):
+    def arm_r():
         parts = []
-        x = 1.33 * side
-        parts.append(box("Guard", (x, 0, 2.74), (0.6, 0.58, 0.34), dark, bevel=0.04))
-        parts.append(cyl("Upper", (x, 0, 2.25), 0.2, 0.17, 0.85, metal, verts=10))
-        parts.append(sphere("Elbow", (x, 0, 1.8), 0.21, dark, detail=1))
-        parts.append(box("Fore", (x, 0, 1.3), (0.44, 0.44, 0.85), metal, bevel=0.04))
-        parts.append(box("ForeGlowA", (x, 0.2, 1.42), (0.07, 0.06, 0.6), glow_m, bevel=0.008))
-        parts.append(box("ForeGlowB", (x, -0.2, 1.42), (0.07, 0.06, 0.6), glow_m, bevel=0.008))
+        x = 1.33
+        parts.append(box("Guard", (x, 0, 2.74), (0.58, 0.56, 0.34), dark, bevel=0.04))
+        parts.append(cyl("Upper", (x, 0, 2.25), 0.20, 0.17, 0.85, metal, verts=10))
+        parts.append(sphere("Elbow", (x, 0, 1.8), 0.20, dark, detail=2))
+        parts.append(box("Fore", (x, 0, 1.3), (0.42, 0.42, 0.85), metal, bevel=0.04))
+        parts.append(box("ForeGlowA", (x, 0.20, 1.42), (0.07, 0.05, 0.6), glow_m, bevel=0.008))
+        parts.append(box("ForeGlowB", (x, -0.20, 1.42), (0.07, 0.05, 0.6), glow_m, bevel=0.008))
+        parts.append(box("Hand", (x, 0, 0.84), (0.38, 0.36, 0.28), dark, bevel=0.03))
+        # --- The lightning spear, gripped at the fist (z=0.84) and
+        # aligned with the arm: butt spike above, blade below. When
+        # the arm swings forward (charge), the blade leads.
+        parts.append(cyl("SpearShaft", (x, 0.02, 1.28), 0.045, 0.045, 1.85, metal, verts=10))
+        parts.append(cyl("SpearGrip", (x, 0.02, 0.80), 0.068, 0.068, 0.30, dark, verts=10))
+        parts.append(torus("SpearRing", (x, 0.02, 1.04), 0.062, 0.018, glow_m))
+        blade = cone("SpearBlade", (x, 0.02, 0.19), 0.11, 0.0, 0.34, metal, verts=8,
+                     rot=(math.radians(180), 0, 0), scale=(1.0, 0.38, 1.0))
+        parts.append(blade)
+        parts.append(box("SpearInlay", (x, 0.048, 0.20), (0.03, 0.012, 0.26), glow_m, bevel=0.004))
+        parts.append(cone("SpearButt", (x, 0.02, 2.31), 0.05, 0.0, 0.22, metal, verts=8))
+        return parts
+
+    def arm_l():
+        parts = []
+        x = -1.33
+        parts.append(box("Guard", (x, 0, 2.74), (0.58, 0.56, 0.34), dark, bevel=0.04))
+        parts.append(cyl("Upper", (x, 0, 2.25), 0.20, 0.17, 0.85, metal, verts=10))
+        parts.append(sphere("Elbow", (x, 0, 1.8), 0.20, dark, detail=2))
+        parts.append(box("Fore", (x, 0, 1.3), (0.42, 0.42, 0.85), metal, bevel=0.04))
+        parts.append(box("ForeGlowA", (x, 0.20, 1.42), (0.07, 0.05, 0.6), glow_m, bevel=0.008))
+        parts.append(box("ForeGlowB", (x, -0.20, 1.42), (0.07, 0.05, 0.6), glow_m, bevel=0.008))
         parts.append(box("Hand", (x, 0, 0.82), (0.4, 0.38, 0.3), dark, bevel=0.03))
         for i in range(3):  # claw fingers
             parts.append(cone("Claw%d" % i, (x + (i - 1) * 0.13, 0.05, 0.58), 0.05, 0.0, 0.28,
                               metal, verts=6, rot=(math.radians(180), 0, 0)))
+        # Kite shield strapped to the forearm: the knight's other half.
+        parts.append(box("Shield", (x - 0.31, 0, 1.28), (0.09, 0.66, 0.92), metal,
+                         rot=(0, 0, 0.08), bevel=0.03))
+        parts.append(box("ShieldInner", (x - 0.37, 0, 1.28), (0.05, 0.52, 0.74), dark,
+                         rot=(0, 0, 0.08), bevel=0.02))
+        parts.append(sphere("ShieldGem", (x - 0.38, 0.02, 1.30), 0.07, glow_m, detail=1))
         return parts
 
-    make_part("ArmR", (1.33, 0, 2.75), arm(1.0))
-    make_part("ArmL", (-1.33, 0, 2.75), arm(-1.0))
+    make_part("ArmR", (1.33, 0, 2.75), arm_r())
+    make_part("ArmL", (-1.33, 0, 2.75), arm_l())
     export_glb("volt.glb")
 
 

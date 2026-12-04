@@ -112,6 +112,15 @@ var _bolt: Node3D
 var _bolt_timer := 0.0
 var _lane: MeshInstance3D
 var _core_exposed := false
+var _core_dead := false  ## missed-steal death: the core went dark
+var _cover_l: Node3D
+var _cover_r: Node3D
+var _cover_home := {}  ## Node3D -> [position, rotation] as modelled
+var _cover_tween: Tween
+var _core_home_z := 0.0
+var _has_spear := false  ## lightning knight: charge poses aim the spear
+var _arc_tip: GPUParticles3D  ## electric arcs crackling off the spear
+var _arc_core: GPUParticles3D
 var _core_pulse := 0.0
 var _time := 0.0
 var _walk_phase := 0.0
@@ -242,6 +251,16 @@ func _build_body() -> void:
 	if _core == null:
 		_build_core_sphere()
 	_build_core_fx(core_col, light_col, model_ok)
+	# Lightning builds crackle: arc emitters on the spear tip and the
+	# core, switched by fight state in _process.
+	_has_spear = String(spec.get("core_id", "")) == "lightning"
+	if _has_spear:
+		_arc_tip = _make_arc_emitter(22)
+		_arc_tip.position = Vector3(0, -2.55, -0.02)
+		_arm_r.add_child(_arc_tip)
+		_arc_core = _make_arc_emitter(14)
+		_arc_core.position = Vector3(0, 1.2, -0.8)
+		_body_p.add_child(_arc_core)
 	if not model_ok:
 		# Hover base (floating colossus: a rock cone instead of legs).
 		_base = MeshInstance3D.new()
@@ -320,7 +339,7 @@ func _build_core_sphere() -> void:
 ## as glowing even without bloom. Model cores sit a little further
 ## forward than the primitive sphere, hence the two depths.
 func _build_core_fx(core_col: Color, light_col: Color, model_ok: bool) -> void:
-	var front_z := -1.25 if model_ok else -0.7
+	var front_z := -1.0 if model_ok else -0.7
 	_core_halo = MeshInstance3D.new()
 	var qm := QuadMesh.new()
 	qm.size = Vector2(2.4, 2.4)
@@ -343,12 +362,62 @@ func _build_core_fx(core_col: Color, light_col: Color, model_ok: bool) -> void:
 	_core_light.position = Vector3(0, 1.2, front_z - 0.3)
 	_body_p.add_child(_core_light)
 
+## Small white-cyan sparks for the lightning knight's arcs: short
+## lived, thrown in every direction, switched by fight state.
+func _make_arc_emitter(count: int) -> GPUParticles3D:
+	var p := GPUParticles3D.new()
+	p.amount = count
+	p.lifetime = 0.3
+	p.explosiveness = 0.25
+	var pm := ParticleProcessMaterial.new()
+	pm.direction = Vector3(0, 1, 0)
+	pm.spread = 180.0
+	pm.initial_velocity_min = 1.2
+	pm.initial_velocity_max = 3.2
+	pm.gravity = Vector3(0, 1.5, 0)
+	pm.scale_min = 0.6
+	pm.scale_max = 1.3
+	pm.color = Color(0.75, 0.95, 1.0)
+	p.process_material = pm
+	var mesh := BoxMesh.new()
+	mesh.size = Vector3(0.035, 0.035, 0.035)
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.albedo_color = Color(0.8, 0.96, 1.0)
+	m.emission_enabled = true
+	m.emission = Color(0.6, 0.9, 1.0)
+	m.emission_energy_multiplier = 3.0
+	mesh.material = m
+	p.draw_pass_1 = mesh
+	p.emitting = false
+	return p
+
 # ------------------------------------------------------------- 3D model
 
 var _noise_albedo: Texture2D
 var _noise_normal: Texture2D
+var _heat_tex: Texture2D
 var _flash_extra: Array = []  ## [{mat, base}] extra mats joining the hit flash
 var _flash_on := false
+
+## High-contrast noise for the red-hot material: as an emission
+## texture it breaks the glow into mottled hot patches, so heated
+## armour reads as metal heated unevenly from inside.
+func _ensure_heat() -> void:
+	if _heat_tex != null:
+		return
+	var noise := FastNoiseLite.new()
+	noise.seed = 4242
+	noise.frequency = 0.09
+	noise.fractal_type = FastNoiseLite.FRACTAL_FBM
+	noise.fractal_octaves = 3
+	var img := Image.create(128, 128, false, Image.FORMAT_RGB8)
+	for y in 128:
+		for x in 128:
+			var v := noise.get_noise_2d(float(x), float(y)) * 0.5 + 0.5
+			var g := clampf(0.12 + v * 1.2, 0.0, 1.0)
+			img.set_pixel(x, y, Color(g, g, g))
+	_heat_tex = ImageTexture.create_from_image(img)
 
 ## Procedural stone grain, shared by every textured material of the
 ## model path: a fractal-noise albedo multiplier plus a normal map
@@ -433,13 +502,24 @@ func _attach_model(model_id: String, trim_col: Color, core_col: Color, eye_col: 
 	glow_mat.emission_enabled = true
 	glow_mat.emission = core_col
 	glow_mat.emission_energy_multiplier = 2.2
+	# Red-hot metal (flame core heating its armour from inside): dark
+	# iron whose emission is broken into patches by the heat noise.
+	_ensure_heat()
+	var hot_mat := _textured_mat(Color(0.30, 0.075, 0.025), 0.55, 0.25, 0.35)
+	hot_mat.albedo_texture = _heat_tex
+	hot_mat.emission_enabled = true
+	hot_mat.emission = Color(1.0, 0.24, 0.02)
+	hot_mat.emission_energy_multiplier = 1.6
+	hot_mat.emission_texture = _heat_tex
 	_flash_extra = [
 		{"mat": dark_mat, "base": dark_mat.albedo_color},
 		{"mat": metal_mat, "base": metal_mat.albedo_color},
+		{"mat": hot_mat, "base": hot_mat.albedo_color},
 	]
 	var mats := {
 		"stone": _body_mat, "dark": dark_mat, "metal": metal_mat,
 		"core": _core_mat, "eye": eye_mat, "glow": glow_mat,
+		"hot": hot_mat,
 	}
 	_body_p.add_child(parts["Body"])
 	_head_p.add_child(parts["Head"])
@@ -448,7 +528,25 @@ func _attach_model(model_id: String, trim_col: Color, core_col: Color, eye_col: 
 	_rig.add_child(parts["Base"])
 	for pname in parts:
 		_map_model_materials(parts[pname], mats)
+	# The core's armour shutters (modelled closed, origins on their
+	# hinges): set_core_exposed swings them open.
+	_cover_l = _find_named(parts["Body"], "CoreCoverL")
+	_cover_r = _find_named(parts["Body"], "CoreCoverR")
+	for cv in [_cover_l, _cover_r]:
+		if cv != null:
+			_cover_home[cv] = [cv.position, cv.rotation]
+	if _core != null:
+		_core_home_z = _core.position.z
 	return true
+
+func _find_named(node: Node, target: String) -> Node3D:
+	if node.name == target:
+		return node as Node3D
+	for c in node.get_children():
+		var hit := _find_named(c, target)
+		if hit != null:
+			return hit
+	return null
 
 func _map_model_materials(node: Node, mats: Dictionary) -> void:
 	if node is MeshInstance3D:
@@ -464,6 +562,8 @@ func _map_model_materials(node: Node, mats: Dictionary) -> void:
 					repl = mats["eye"]
 				elif key.begins_with("Glow"):
 					repl = mats["glow"]
+				elif key.begins_with("Hot"):
+					repl = mats["hot"]
 				elif key.begins_with("Metal"):
 					repl = mats["metal"]
 				elif key.begins_with("StoneDark"):
@@ -650,6 +750,48 @@ func activate(t: Node3D) -> void:
 func set_core_exposed(exposed: bool) -> void:
 	_core_exposed = exposed
 	_core_mat.emission_energy_multiplier = 4.0 if exposed else 0.8
+	if exposed:
+		_animate_covers(true)
+
+## Swing the core's armour shutters open (or shut): they slide out
+## and rotate forward on their hinges while the core pushes out of
+## its housing, so "the core is exposed" reads in the model itself.
+func _animate_covers(open: bool, dur := 0.45) -> void:
+	if _cover_l == null and _cover_r == null:
+		return
+	if _cover_tween != null and _cover_tween.is_valid():
+		_cover_tween.kill()
+	_cover_tween = create_tween()
+	_cover_tween.set_parallel(true)
+	for pair in [[_cover_l, -1.0], [_cover_r, 1.0]]:
+		var cv := pair[0] as Node3D
+		if cv == null or not _cover_home.has(cv):
+			continue
+		var home: Array = _cover_home[cv]
+		var hp: Vector3 = home[0]
+		var hr: Vector3 = home[1]
+		var s := float(pair[1])  # outward sign: L=-1, R=+1
+		if open:
+			_cover_tween.tween_property(cv, "position:x", hp.x + 0.20 * s, dur)
+			_cover_tween.tween_property(cv, "rotation:y", hr.y - 0.85 * s, dur)
+		else:
+			_cover_tween.tween_property(cv, "position:x", hp.x, dur)
+			_cover_tween.tween_property(cv, "rotation:y", hr.y, dur)
+	if open and _core != null:
+		_cover_tween.tween_property(_core, "position:z", _core_home_z - 0.14, dur)
+
+## Missed-steal death: the core goes dark -- shutters slam shut, the
+## light dies, the core shrinks. (A full shatter-into-shards FX is a
+## later polish step; this is its foundation.)
+func extinguish_core() -> void:
+	_core_dead = true
+	_animate_covers(false, 0.22)
+	var tw := create_tween()
+	tw.set_parallel(true)
+	tw.tween_property(_core_mat, "emission_energy_multiplier", 0.0, 0.45)
+	tw.tween_property(_core_light, "light_energy", 0.0, 0.45)
+	if _core != null:
+		tw.tween_property(_core, "scale", Vector3.ONE * 0.5, 0.45)
 
 func motion_state() -> String:
 	if hp <= 0.0:
@@ -843,6 +985,8 @@ func _fire_skill() -> void:
 		_bolt.global_position = _telegraph_center + Vector3(0, 5.0, 0)
 		_bolt.visible = true
 		_bolt_timer = 0.22
+		if _arc_core != null:
+			_arc_core.restart()
 	else:
 		_pillar.global_position = _telegraph_center + Vector3(0, 3.5, 0)
 		_pillar.visible = true
@@ -861,6 +1005,8 @@ func _fire_skill() -> void:
 
 func _begin_charge() -> void:
 	_attach_skill_visuals()
+	if _arc_tip != null:
+		_arc_tip.restart()
 	_state = State.CHARGE_WINDUP
 	_charge_windup_timer = CHARGE_WINDUP_ENRAGED if enraged else CHARGE_WINDUP
 	if target:
@@ -974,6 +1120,10 @@ func _process(delta: float) -> void:
 			t_arm_r.x = -0.7 * prog
 			t_arm_l.x = -0.7 * prog
 			t_head.x = -0.15 * prog
+			if _has_spear:
+				# The spear arm rises to aim instead of coiling: the
+				# thrust is telegraphed by the spear itself.
+				t_arm_r = Vector3(lerpf(0.0, 1.15, prog), 0, -0.12 * prog)
 			_core_mat.emission_energy_multiplier = lerpf(1.0, 3.6, prog)
 			_core_light.light_energy = lerpf(1.4, 5.0, prog)
 			blend = 16.0
@@ -981,6 +1131,9 @@ func _process(delta: float) -> void:
 			t_body.x = 0.52
 			t_arm_r.x = -0.9
 			t_arm_l.x = -0.9
+			if _has_spear:
+				# Spear levelled forward: the charge IS the thrust.
+				t_arm_r = Vector3(1.5, 0, -0.05)
 			t_head.x = -0.1
 			t_rig_y = -0.15 + 0.05 * sin(_time * 30.0)
 			blend = 30.0
@@ -1003,6 +1156,10 @@ func _process(delta: float) -> void:
 		t_body.x -= 0.07 * f  # a colossus barely flinches
 		t_head.x += 0.08 * f
 
+	if _arc_tip != null:
+		_arc_tip.emitting = state == "charge" or state == "charge_windup" or state == "cast"
+		_arc_core.emitting = enraged or state == "cast" or state == "charge_windup"
+
 	var w := clampf(delta * blend, 0.0, 1.0)
 	_p_body = Vector3(lerp_angle(_p_body.x, t_body.x, w), lerp_angle(_p_body.y, t_body.y, w), lerp_angle(_p_body.z, t_body.z, w))
 	_p_head = Vector3(lerp_angle(_p_head.x, t_head.x, w), lerp_angle(_p_head.y, t_head.y, w), lerp_angle(_p_head.z, t_head.z, w))
@@ -1014,7 +1171,7 @@ func _process(delta: float) -> void:
 	_arm_r.rotation = _p_arm_r
 	_arm_l.rotation = _p_arm_l
 	_rig.position.y = _p_rig_y
-	var halo_a := 0.55 if _core_exposed else (0.4 if enraged else 0.26)
+	var halo_a := 0.0 if _core_dead else (0.55 if _core_exposed else (0.4 if enraged else 0.26))
 	var hm := _core_halo.material_override as StandardMaterial3D
 	var hc := hm.albedo_color
 	hc.a = halo_a + 0.08 * sin(_time * 2.2)
