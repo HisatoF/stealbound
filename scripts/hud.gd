@@ -1,0 +1,326 @@
+class_name HUD
+extends CanvasLayer
+## All UI is built in code: status bars, condition panel, banner,
+## intro/result panels, and touch controls (virtual joystick + buttons)
+## shown on touchscreen devices for smartphone verification builds.
+
+signal start_pressed
+signal restart_pressed
+signal close_pressed
+
+var player_ref: Player
+
+var _player_bar: ProgressBar
+var _boss_bar: ProgressBar
+var _boss_name_label: Label
+var _condition_label: Label
+var _condition_panel: PanelContainer
+var _banner: Label
+var _banner_alpha := 0.0
+var _intro_panel: CenterContainer
+var _result_panel: CenterContainer
+var _result_label: Label
+var _close_btn: Button
+var _font: Font
+
+# Touch controls
+var _touch_root: Control
+var _joy_view: JoyView
+var _joy_touch := -1
+
+class JoyView extends Control:
+	var knob := Vector2.ZERO  ## -1..1
+	var active := false
+	func _draw() -> void:
+		var c := size * 0.5
+		var r := size.x * 0.5 - 6.0
+		draw_circle(c, r, Color(1, 1, 1, 0.10))
+		draw_arc(c, r, 0, TAU, 48, Color(1, 1, 1, 0.35), 3.0)
+		var k := c + knob * r * 0.55
+		draw_circle(k, 34.0, Color(1, 1, 1, 0.35) if active else Color(1, 1, 1, 0.22))
+
+func _ready() -> void:
+	_font = _load_font()
+	_build_top_bar()
+	_build_banner()
+	_build_intro()
+	_build_result()
+	_build_touch()
+
+func _load_font() -> Font:
+	var path := "res://assets/noto-sans-jp-v57-japanese-regular.ttf"
+	if ResourceLoader.exists(path):
+		var f := load(path) as Font
+		if f != null:
+			return f
+	var sf := SystemFont.new()
+	sf.font_names = PackedStringArray(["Noto Sans JP", "Noto Sans CJK JP", "Hiragino Sans", "Yu Gothic", "Meiryo", "sans-serif"])
+	return sf
+
+func _label(text: String, size: int, color := Color.WHITE) -> Label:
+	var l := Label.new()
+	l.text = text
+	l.add_theme_font_override("font", _font)
+	l.add_theme_font_size_override("font_size", size)
+	l.add_theme_color_override("font_color", color)
+	return l
+
+func _bar(width: float, fill: Color) -> ProgressBar:
+	var b := ProgressBar.new()
+	b.custom_minimum_size = Vector2(width, 20)
+	b.max_value = 100
+	b.value = 100
+	b.show_percentage = false
+	var bg := StyleBoxFlat.new()
+	bg.bg_color = Color(0.08, 0.08, 0.1, 0.85)
+	bg.set_corner_radius_all(4)
+	var fg := StyleBoxFlat.new()
+	fg.bg_color = fill
+	fg.set_corner_radius_all(4)
+	b.add_theme_stylebox_override("background", bg)
+	b.add_theme_stylebox_override("fill", fg)
+	return b
+
+func _build_top_bar() -> void:
+	var top := HBoxContainer.new()
+	top.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	top.offset_left = 14
+	top.offset_top = 10
+	top.offset_right = -14
+	top.offset_bottom = 92
+	top.add_theme_constant_override("separation", 18)
+	add_child(top)
+
+	var pbox := VBoxContainer.new()
+	pbox.add_child(_label("プレイヤー", 15, Color(0.75, 0.85, 1.0)))
+	_player_bar = _bar(250, Color(0.3, 0.65, 1.0))
+	pbox.add_child(_player_bar)
+	top.add_child(pbox)
+
+	var sp1 := Control.new()
+	sp1.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	top.add_child(sp1)
+
+	var bbox := VBoxContainer.new()
+	_boss_name_label = _label("炎の巨像 イグニス", 17, Color(1.0, 0.8, 0.6))
+	_boss_name_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	bbox.add_child(_boss_name_label)
+	_boss_bar = _bar(440, Color(0.95, 0.35, 0.15))
+	bbox.add_child(_boss_bar)
+	top.add_child(bbox)
+
+	var sp2 := Control.new()
+	sp2.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	top.add_child(sp2)
+
+	_condition_panel = PanelContainer.new()
+	_condition_panel.custom_minimum_size = Vector2(300, 0)
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.05, 0.05, 0.08, 0.78)
+	sb.set_corner_radius_all(8)
+	sb.set_content_margin_all(10)
+	_condition_panel.add_theme_stylebox_override("panel", sb)
+	_condition_label = _label("", 15)
+	_condition_panel.add_child(_condition_label)
+	top.add_child(_condition_panel)
+	set_condition(0, 3, false)
+
+func _build_banner() -> void:
+	_banner = _label("", 46, Color(1.0, 0.85, 0.3))
+	_banner.set_anchors_preset(Control.PRESET_CENTER)
+	_banner.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_banner.offset_left = -500
+	_banner.offset_right = 500
+	_banner.offset_top = -140
+	_banner.offset_bottom = -80
+	_banner.modulate.a = 0.0
+	add_child(_banner)
+
+func _panel_box(title: String, title_color: Color) -> VBoxContainer:
+	var cc := CenterContainer.new()
+	cc.set_anchors_preset(Control.PRESET_FULL_RECT)
+	add_child(cc)
+	var pc := PanelContainer.new()
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.06, 0.07, 0.1, 0.92)
+	sb.set_corner_radius_all(12)
+	sb.set_content_margin_all(26)
+	pc.add_theme_stylebox_override("panel", sb)
+	cc.add_child(pc)
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 14)
+	pc.add_child(vb)
+	var t := _label(title, 30, title_color)
+	t.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(t)
+	cc.visible = false
+	return vb
+
+func _build_intro() -> void:
+	var vb := _panel_box("STEALBOUND — STEP1 プロトタイプ", Color(1.0, 0.85, 0.4))
+	_intro_panel = vb.get_parent().get_parent() as CenterContainer
+	var desc := _label("中ボス：炎の巨像 イグニス\n\n奪えるスキル：フレイムダッシュ（ランクI）\n奪取条件：炎柱の発動の瞬間、範囲の中でジャスト回避を決めろ ×3回\n\n条件を満たしてから倒せばスキルを奪える。\n満たさずに倒すと、その周回では二度と奪えない。\n\n操作：WASD 移動 ／ J・クリック 攻撃 ／ Space・右クリック 回避 ／ Q スキル（奪取後）", 17)
+	vb.add_child(desc)
+	var btn := Button.new()
+	btn.text = "戦闘開始"
+	btn.custom_minimum_size = Vector2(220, 52)
+	btn.add_theme_font_override("font", _font)
+	btn.add_theme_font_size_override("font_size", 20)
+	btn.pressed.connect(func() -> void: emit_signal("start_pressed"))
+	vb.add_child(btn)
+	_intro_panel.visible = true
+
+func _build_result() -> void:
+	var vb := _panel_box("結果", Color.WHITE)
+	_result_panel = vb.get_parent().get_parent() as CenterContainer
+	_result_label = _label("", 18)
+	vb.add_child(_result_label)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	row.alignment = BoxContainer.ALIGNMENT_CENTER
+	vb.add_child(row)
+	var restart := Button.new()
+	restart.text = "リスタート"
+	restart.custom_minimum_size = Vector2(180, 48)
+	restart.add_theme_font_override("font", _font)
+	restart.add_theme_font_size_override("font_size", 18)
+	restart.pressed.connect(func() -> void: emit_signal("restart_pressed"))
+	row.add_child(restart)
+	_close_btn = Button.new()
+	_close_btn.text = "閉じて技を試す"
+	_close_btn.custom_minimum_size = Vector2(200, 48)
+	_close_btn.add_theme_font_override("font", _font)
+	_close_btn.add_theme_font_size_override("font_size", 18)
+	_close_btn.pressed.connect(_on_close_pressed)
+	row.add_child(_close_btn)
+
+func _on_close_pressed() -> void:
+	_result_panel.visible = false
+	emit_signal("close_pressed")
+
+# ---------------------------------------------------------------- touch
+
+func _build_touch() -> void:
+	_touch_root = Control.new()
+	_touch_root.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_touch_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_touch_root)
+
+	_joy_view = JoyView.new()
+	_joy_view.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	_joy_view.offset_left = 26
+	_joy_view.offset_top = -236
+	_joy_view.offset_right = 236
+	_joy_view.offset_bottom = -26
+	_joy_view.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_touch_root.add_child(_joy_view)
+
+	_make_touch_button("攻撃", Vector2(-96, -116), _on_touch_attack)
+	_make_touch_button("回避", Vector2(-196, -96), _on_touch_dodge)
+	_make_touch_button("スキル", Vector2(-106, -216), _on_touch_skill)
+
+	var show := DisplayServer.is_touchscreen_available() or OS.has_feature("android") or OS.has_feature("ios")
+	_touch_root.visible = show
+
+func _on_touch_attack() -> void:
+	if player_ref:
+		player_ref.try_attack()
+
+func _on_touch_dodge() -> void:
+	if player_ref:
+		player_ref.try_dodge()
+
+func _on_touch_skill() -> void:
+	if player_ref:
+		player_ref.try_skill()
+
+func _make_touch_button(text: String, offset: Vector2, on_press: Callable) -> void:
+	var b := Button.new()
+	b.text = text
+	b.custom_minimum_size = Vector2(84, 84)
+	b.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
+	b.offset_left = offset.x - 84
+	b.offset_top = offset.y - 84
+	b.offset_right = offset.x
+	b.offset_bottom = offset.y
+	b.add_theme_font_override("font", _font)
+	b.add_theme_font_size_override("font_size", 17)
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(1, 1, 1, 0.14)
+	sb.set_corner_radius_all(42)
+	b.add_theme_stylebox_override("normal", sb)
+	var sb2 := StyleBoxFlat.new()
+	sb2.bg_color = Color(1, 1, 1, 0.3)
+	sb2.set_corner_radius_all(42)
+	b.add_theme_stylebox_override("pressed", sb2)
+	b.button_down.connect(on_press)
+	_touch_root.add_child(b)
+
+func _input(event: InputEvent) -> void:
+	if not _touch_root.visible:
+		return
+	if event is InputEventScreenTouch:
+		var t := event as InputEventScreenTouch
+		var joy_rect := Rect2(_joy_view.global_position, _joy_view.size)
+		if t.pressed and _joy_touch == -1 and joy_rect.has_point(t.position):
+			_joy_touch = t.index
+			_update_joy(t.position)
+		elif not t.pressed and t.index == _joy_touch:
+			_joy_touch = -1
+			_joy_view.knob = Vector2.ZERO
+			_joy_view.active = false
+			_joy_view.queue_redraw()
+			if player_ref:
+				player_ref.touch_move = Vector2.ZERO
+	elif event is InputEventScreenDrag:
+		var d := event as InputEventScreenDrag
+		if d.index == _joy_touch:
+			_update_joy(d.position)
+
+func _update_joy(global_pos: Vector2) -> void:
+	var c := _joy_view.global_position + _joy_view.size * 0.5
+	var v := (global_pos - c) / (_joy_view.size.x * 0.5)
+	if v.length() > 1.0:
+		v = v.normalized()
+	_joy_view.knob = v
+	_joy_view.active = true
+	_joy_view.queue_redraw()
+	if player_ref:
+		player_ref.touch_move = v
+
+# ---------------------------------------------------------------- API
+
+func set_player_hp(cur: float, maximum: float) -> void:
+	_player_bar.max_value = maximum
+	_player_bar.value = cur
+
+func set_boss_hp(cur: float, maximum: float) -> void:
+	_boss_bar.max_value = maximum
+	_boss_bar.value = cur
+
+func set_condition(count: int, needed: int, ready: bool) -> void:
+	if ready:
+		_condition_label.text = "奪取条件【ランクI】達成！\n★ 奪取可能 — コアが露出している\nとどめを刺せ！"
+	else:
+		_condition_label.text = "奪取条件【ランクI】\nフレイムダッシュ\n炎柱の瞬間、範囲内でジャスト回避\n進捗 %d / %d" % [count, needed]
+
+func banner(text: String, color := Color(1.0, 0.85, 0.3)) -> void:
+	_banner.text = text
+	_banner.add_theme_color_override("font_color", color)
+	_banner_alpha = 1.0
+
+func show_result(text: String, can_close: bool) -> void:
+	_result_label.text = text
+	_close_btn.visible = can_close
+	_result_panel.visible = true
+
+func hide_result() -> void:
+	_result_panel.visible = false
+
+func hide_intro() -> void:
+	_intro_panel.visible = false
+
+func _process(delta: float) -> void:
+	if _banner_alpha > 0.0:
+		_banner_alpha = maxf(0.0, _banner_alpha - delta * 0.55)
+		_banner.modulate.a = _banner_alpha

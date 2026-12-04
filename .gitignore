@@ -1,0 +1,11 @@
+# Godot 4
+.godot/
+
+# Export outputs (regenerable, see README)
+builds/
+
+# Downloaded font source archive (the .ttf files are committed)
+assets/*.zip
+
+# OS
+.DS_Store
