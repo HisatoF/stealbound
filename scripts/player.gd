@@ -121,15 +121,55 @@ func _build_body() -> void:
 	col.position.y = 0.75
 	add_child(col)
 
+	# Ground marker: a soft cyan disc + bright rim under the feet, so the
+	# player can be located at a glance even on dark stone / small screens.
+	var marker_mat := StandardMaterial3D.new()
+	marker_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	marker_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	marker_mat.albedo_color = Color(0.25, 0.9, 1.0, 0.22)
+	var marker := MeshInstance3D.new()
+	var mm := CylinderMesh.new()
+	mm.top_radius = 0.62
+	mm.bottom_radius = 0.62
+	mm.height = 0.02
+	marker.mesh = mm
+	marker.material_override = marker_mat
+	marker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	marker.position.y = 0.09  # above the arena disc's top surface (0.06)
+	add_child(marker)
+	var edge_mat := StandardMaterial3D.new()
+	edge_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	edge_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	edge_mat.albedo_color = Color(0.3, 0.95, 1.0, 0.85)
+	var edge := MeshInstance3D.new()
+	var em := TorusMesh.new()
+	em.inner_radius = 0.56
+	em.outer_radius = 0.64
+	em.rings = 48
+	em.ring_segments = 6
+	edge.mesh = em
+	edge.scale.y = 0.12
+	edge.material_override = edge_mat
+	edge.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	edge.position.y = 0.09
+	add_child(edge)
+	# A gentle personal light lifts the hero and the stone around him.
+	var glow := OmniLight3D.new()
+	glow.light_color = Color(0.7, 0.85, 1.0)
+	glow.light_energy = 0.55
+	glow.omni_range = 6.5
+	glow.position.y = 2.3
+	add_child(glow)
+
 	_rig = Node3D.new()
 	add_child(_rig)
 	_hips = Node3D.new()
 	_hips.position.y = 0.92
 	_rig.add_child(_hips)
 
-	var armor := _mat(Color(0.13, 0.17, 0.27), 0.45)
-	var armor_dark := _mat(Color(0.08, 0.1, 0.17), 0.6)
-	var cyan := _mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 2.6)
+	var armor := _mat(Color(0.24, 0.31, 0.47), 0.45)
+	var armor_dark := _mat(Color(0.15, 0.19, 0.30), 0.6)
+	var cyan := _mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 3.4)
 
 	# Legs on hip pivots.
 	for side in [-1.0, 1.0]:
@@ -147,7 +187,7 @@ func _build_body() -> void:
 	_torso = Node3D.new()
 	_torso.position.y = 0.06
 	_hips.add_child(_torso)
-	_torso_mat = _mat(Color(0.16, 0.21, 0.33), 0.42)
+	_torso_mat = _mat(Color(0.28, 0.35, 0.52), 0.42)
 	var torso_mesh := MeshInstance3D.new()
 	var cap_mesh := CapsuleMesh.new()
 	cap_mesh.radius = 0.34
@@ -159,7 +199,7 @@ func _build_body() -> void:
 	# Glowing chest slit (the hero's cyan accent).
 	_box(_torso, Vector3(0.3, 0.07, 0.05), Vector3(0, 0.62, -0.31), cyan)
 	# Cape behind the back.
-	_cape = _box(_torso, Vector3(0.66, 1.05, 0.07), Vector3(0, 0.28, 0.3), _mat(Color(0.04, 0.05, 0.09), 0.9))
+	_cape = _box(_torso, Vector3(0.66, 1.05, 0.07), Vector3(0, 0.28, 0.3), _mat(Color(0.11, 0.14, 0.24), 0.9))
 	_cape.rotation.x = 0.35
 
 	# Head on its pivot.
@@ -584,7 +624,7 @@ func take_damage(amount: float) -> void:
 	_torso_mat.albedo_color = Color(0.9, 0.35, 0.3)
 	var tw := create_tween()
 	tw.tween_interval(0.09)
-	tw.tween_callback(func() -> void: _torso_mat.albedo_color = Color(0.16, 0.21, 0.33))
+	tw.tween_callback(func() -> void: _torso_mat.albedo_color = Color(0.28, 0.35, 0.52))
 	if hp <= 0.0:
 		emit_signal("died")
 

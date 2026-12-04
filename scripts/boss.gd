@@ -71,6 +71,7 @@ var _body_mat: StandardMaterial3D
 
 var _telegraph_ring: MeshInstance3D
 var _telegraph_inner: MeshInstance3D
+var _telegraph_edge: MeshInstance3D
 var _pillar: MeshInstance3D
 var _pillar_timer := 0.0
 var _core_exposed := false
@@ -121,8 +122,8 @@ func _build_body() -> void:
 	_rig = Node3D.new()
 	add_child(_rig)
 
-	_body_mat = _mat(Color(0.16, 0.15, 0.2))
-	var trim_mat := _mat(Color(0.1, 0.1, 0.14), 0.7)
+	_body_mat = _mat(Color(0.33, 0.31, 0.39))
+	var trim_mat := _mat(Color(0.21, 0.20, 0.26), 0.7)
 	trim_mat.metallic = 0.35
 
 	_body_p = Node3D.new()
@@ -191,7 +192,7 @@ func _build_body() -> void:
 
 	_core_light = OmniLight3D.new()
 	_core_light.light_color = Color(1.0, 0.45, 0.1)
-	_core_light.light_energy = 1.2
+	_core_light.light_energy = 1.7
 	_core_light.omni_range = 7.0
 	_core_light.position = Vector3(0, 1.2, -1.0)
 	_body_p.add_child(_core_light)
@@ -225,7 +226,7 @@ func core_world_position() -> Vector3:
 func _build_skill_visuals() -> void:
 	# Telegraph: translucent disc + shrinking inner disc (timing cue).
 	var ring_mat := StandardMaterial3D.new()
-	ring_mat.albedo_color = Color(1, 0.15, 0.05, 0.35)
+	ring_mat.albedo_color = Color(1, 0.15, 0.05, 0.5)
 	ring_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	ring_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	_telegraph_ring = MeshInstance3D.new()
@@ -235,10 +236,11 @@ func _build_skill_visuals() -> void:
 	rm.height = 0.06
 	_telegraph_ring.mesh = rm
 	_telegraph_ring.material_override = ring_mat
+	_telegraph_ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_telegraph_ring.visible = false
 
 	var inner_mat := StandardMaterial3D.new()
-	inner_mat.albedo_color = Color(1, 0.5, 0.1, 0.55)
+	inner_mat.albedo_color = Color(1, 0.5, 0.1, 0.68)
 	inner_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	inner_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	_telegraph_inner = MeshInstance3D.new()
@@ -248,7 +250,26 @@ func _build_skill_visuals() -> void:
 	im.height = 0.08
 	_telegraph_inner.mesh = im
 	_telegraph_inner.material_override = inner_mat
+	_telegraph_inner.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_telegraph_inner.visible = false
+
+	# Bright outline at the exact blast radius: the boundary must read
+	# instantly, even on a small phone screen in daylight.
+	var edge_mat := StandardMaterial3D.new()
+	edge_mat.albedo_color = Color(1, 0.32, 0.06, 0.95)
+	edge_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	edge_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_telegraph_edge = MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = SKILL_RADIUS - 0.1
+	tm.outer_radius = SKILL_RADIUS + 0.1
+	tm.rings = 64
+	tm.ring_segments = 6
+	_telegraph_edge.mesh = tm
+	_telegraph_edge.scale.y = 0.15
+	_telegraph_edge.material_override = edge_mat
+	_telegraph_edge.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_telegraph_edge.visible = false
 
 	# Fire pillar shown at the moment of firing.
 	var pillar_mat := StandardMaterial3D.new()
@@ -271,6 +292,7 @@ func _attach_skill_visuals() -> void:
 	if _telegraph_ring.get_parent() == null:
 		get_parent().add_child(_telegraph_ring)
 		get_parent().add_child(_telegraph_inner)
+		get_parent().add_child(_telegraph_edge)
 		get_parent().add_child(_pillar)
 
 # ---------------------------------------------------------------- lifecycle
@@ -303,8 +325,8 @@ func motion_state() -> String:
 
 func _physics_process(delta: float) -> void:
 	_flash = maxf(0.0, _flash - delta)
-	if _flash <= 0.0 and _body_mat.albedo_color != Color(0.16, 0.15, 0.2):
-		_body_mat.albedo_color = Color(0.16, 0.15, 0.2)
+	if _flash <= 0.0 and _body_mat.albedo_color != Color(0.33, 0.31, 0.39):
+		_body_mat.albedo_color = Color(0.33, 0.31, 0.39)
 	_flinch = maxf(0.0, _flinch - delta)
 	_melee_cooldown = maxf(0.0, _melee_cooldown - delta)
 	if _pillar_timer > 0.0:
@@ -411,14 +433,17 @@ func _begin_telegraph(duration := -1.0) -> void:
 	_telegraph_center.y = 0.0
 	_telegraph_ring.global_position = _telegraph_center + Vector3(0, 0.05, 0)
 	_telegraph_inner.global_position = _telegraph_center + Vector3(0, 0.06, 0)
+	_telegraph_edge.global_position = _telegraph_center + Vector3(0, 0.07, 0)
 	_telegraph_ring.visible = true
 	_telegraph_inner.visible = true
+	_telegraph_edge.visible = true
 	_telegraph_inner.scale = Vector3.ONE
 	emit_signal("skill_telegraphed", _telegraph_center)
 
 func _fire_skill() -> void:
 	_telegraph_ring.visible = false
 	_telegraph_inner.visible = false
+	_telegraph_edge.visible = false
 	_pillar.global_position = _telegraph_center + Vector3(0, 3.5, 0)
 	_pillar.visible = true
 	_pillar_timer = 0.35
@@ -445,7 +470,7 @@ func _process(delta: float) -> void:
 	var blend := 8.0
 	if not _core_exposed and hp > 0.0:
 		_core_mat.emission_energy_multiplier = (1.5 if enraged else 0.8) + 0.25 * sin(_time * 2.2)
-		_core_light.light_energy = (2.0 if enraged else 1.2) + 0.4 * sin(_time * 2.2)
+		_core_light.light_energy = (2.6 if enraged else 1.7) + 0.4 * sin(_time * 2.2)
 
 	var state := motion_state()
 	match state:

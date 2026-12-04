@@ -197,32 +197,33 @@ func _build_environment() -> void:
 	var we := WorldEnvironment.new()
 	var env := Environment.new()
 	env.background_mode = Environment.BG_COLOR
-	env.background_color = Color(0.012, 0.016, 0.04)
+	env.background_color = Color(0.04, 0.055, 0.105)
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color(0.32, 0.4, 0.62)
-	env.ambient_light_energy = 0.46
+	env.ambient_light_color = Color(0.45, 0.53, 0.75)
+	env.ambient_light_energy = 0.9
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
 	env.adjustment_enabled = true
+	env.adjustment_brightness = 1.15
 	env.adjustment_saturation = 1.12
-	env.adjustment_contrast = 1.06
+	env.adjustment_contrast = 1.03
 	env.fog_enabled = true
-	env.fog_light_color = Color(0.03, 0.04, 0.09)
+	env.fog_light_color = Color(0.08, 0.10, 0.17)
 	env.fog_light_energy = 1.0
-	env.fog_density = 0.016
-	env.fog_sky_affect = 0.5
+	env.fog_density = 0.0055
+	env.fog_sky_affect = 0.35
 	we.environment = env
 	add_child(we)
 	# Cold moonlight from above, warm rim from behind the boss.
 	var sun := DirectionalLight3D.new()
 	sun.rotation_degrees = Vector3(-52, -35, 0)
 	sun.light_color = Color(0.55, 0.65, 1.0)
-	sun.light_energy = 0.7
+	sun.light_energy = 1.2
 	sun.shadow_enabled = true
 	add_child(sun)
 	var rim := DirectionalLight3D.new()
 	rim.rotation_degrees = Vector3(-18, 145, 0)
 	rim.light_color = Color(1.0, 0.5, 0.2)
-	rim.light_energy = 0.35
+	rim.light_energy = 0.5
 	rim.shadow_enabled = false
 	add_child(rim)
 
@@ -241,7 +242,7 @@ func _build_arena() -> void:
 	var fm := BoxMesh.new()
 	fm.size = Vector3(46, 1, 46)
 	floor_mesh.mesh = fm
-	floor_mesh.material_override = _stone_mat(Color(0.045, 0.05, 0.075), 0.97)
+	floor_mesh.material_override = _stone_mat(Color(0.105, 0.115, 0.155), 0.97)
 	floor_mesh.position.y = -0.5
 	floor_body.add_child(floor_mesh)
 	var floor_col := CollisionShape3D.new()
@@ -258,7 +259,7 @@ func _build_arena() -> void:
 	dm.bottom_radius = 16.0
 	dm.height = 0.06
 	disc.mesh = dm
-	var disc_mat := _stone_mat(Color(0.085, 0.09, 0.12), 0.62)
+	var disc_mat := _stone_mat(Color(0.17, 0.18, 0.23), 0.62)
 	disc_mat.metallic = 0.15
 	disc.material_override = disc_mat
 	disc.position.y = 0.03
@@ -278,14 +279,14 @@ func _build_arena() -> void:
 	ring_mat.albedo_color = Color(1.0, 0.42, 0.06)
 	ring_mat.emission_enabled = true
 	ring_mat.emission = Color(1.0, 0.38, 0.04)
-	ring_mat.emission_energy_multiplier = 0.55
+	ring_mat.emission_energy_multiplier = 0.9
 	ring.material_override = ring_mat
 	ring.position.y = 0.05
 	add_child(ring)
 
 	# Broken pillars at the corners, each ruined differently.
-	var pillar_mat := _stone_mat(Color(0.13, 0.14, 0.19), 0.88)
-	var pillar_mat2 := _stone_mat(Color(0.1, 0.11, 0.16), 0.92)
+	var pillar_mat := _stone_mat(Color(0.24, 0.25, 0.32), 0.88)
+	var pillar_mat2 := _stone_mat(Color(0.18, 0.19, 0.25), 0.92)
 	var heights := [5.5, 3.1, 6.4, 2.2]
 	var idx := 0
 	for sx in [-1.0, 1.0]:

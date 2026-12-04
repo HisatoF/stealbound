@@ -34,10 +34,10 @@ class JoyView extends Control:
 	func _draw() -> void:
 		var c := size * 0.5
 		var r := size.x * 0.5 - 6.0
-		draw_circle(c, r, Color(1, 1, 1, 0.10))
-		draw_arc(c, r, 0, TAU, 48, Color(1, 1, 1, 0.35), 3.0)
+		draw_circle(c, r, Color(1, 1, 1, 0.16))
+		draw_arc(c, r, 0, TAU, 48, Color(1, 1, 1, 0.5), 3.0)
 		var k := c + knob * r * 0.55
-		draw_circle(k, 34.0, Color(1, 1, 1, 0.35) if active else Color(1, 1, 1, 0.22))
+		draw_circle(k, 34.0, Color(1, 1, 1, 0.5) if active else Color(1, 1, 1, 0.32))
 
 func _ready() -> void:
 	_font = _load_font()
@@ -63,6 +63,9 @@ func _label(text: String, size: int, color := Color.WHITE) -> Label:
 	l.add_theme_font_override("font", _font)
 	l.add_theme_font_size_override("font_size", size)
 	l.add_theme_color_override("font_color", color)
+	l.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.65))
+	l.add_theme_constant_override("shadow_offset_x", 2)
+	l.add_theme_constant_override("shadow_offset_y", 2)
 	return l
 
 func _bar(width: float, fill: Color) -> ProgressBar:
@@ -72,8 +75,10 @@ func _bar(width: float, fill: Color) -> ProgressBar:
 	b.value = 100
 	b.show_percentage = false
 	var bg := StyleBoxFlat.new()
-	bg.bg_color = Color(0.08, 0.08, 0.1, 0.85)
+	bg.bg_color = Color(0.08, 0.08, 0.1, 0.95)
 	bg.set_corner_radius_all(4)
+	bg.set_border_width_all(1)
+	bg.border_color = Color(1, 1, 1, 0.3)
 	var fg := StyleBoxFlat.new()
 	fg.bg_color = fill
 	fg.set_corner_radius_all(4)
@@ -116,9 +121,11 @@ func _build_top_bar() -> void:
 	_condition_panel = PanelContainer.new()
 	_condition_panel.custom_minimum_size = Vector2(300, 0)
 	var sb := StyleBoxFlat.new()
-	sb.bg_color = Color(0.05, 0.05, 0.08, 0.78)
+	sb.bg_color = Color(0.05, 0.05, 0.08, 0.9)
 	sb.set_corner_radius_all(8)
 	sb.set_content_margin_all(10)
+	sb.set_border_width_all(1)
+	sb.border_color = Color(1.0, 0.8, 0.35, 0.45)
 	_condition_panel.add_theme_stylebox_override("panel", sb)
 	_condition_label = _label("", 15)
 	_condition_panel.add_child(_condition_label)
@@ -142,9 +149,11 @@ func _panel_box(title: String, title_color: Color) -> VBoxContainer:
 	add_child(cc)
 	var pc := PanelContainer.new()
 	var sb := StyleBoxFlat.new()
-	sb.bg_color = Color(0.06, 0.07, 0.1, 0.92)
+	sb.bg_color = Color(0.06, 0.07, 0.1, 0.95)
 	sb.set_corner_radius_all(12)
 	sb.set_content_margin_all(26)
+	sb.set_border_width_all(1)
+	sb.border_color = Color(1, 1, 1, 0.2)
 	pc.add_theme_stylebox_override("panel", sb)
 	cc.add_child(pc)
 	var vb := VBoxContainer.new()
@@ -246,11 +255,11 @@ func _make_touch_button(text: String, offset: Vector2, on_press: Callable) -> vo
 	b.add_theme_font_override("font", _font)
 	b.add_theme_font_size_override("font_size", 17)
 	var sb := StyleBoxFlat.new()
-	sb.bg_color = Color(1, 1, 1, 0.14)
+	sb.bg_color = Color(1, 1, 1, 0.24)
 	sb.set_corner_radius_all(42)
 	b.add_theme_stylebox_override("normal", sb)
 	var sb2 := StyleBoxFlat.new()
-	sb2.bg_color = Color(1, 1, 1, 0.3)
+	sb2.bg_color = Color(1, 1, 1, 0.42)
 	sb2.set_corner_radius_all(42)
 	b.add_theme_stylebox_override("pressed", sb2)
 	b.button_down.connect(on_press)
