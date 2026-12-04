@@ -2,7 +2,7 @@ extends Node
 ## Registers all gameplay input actions at runtime.
 ## Keyboard/mouse layout (touch UI feeds the same Player methods directly):
 ##   Move: WASD / Arrow keys        Attack: J / Left mouse
-##   Dodge: Space / K / Right mouse Skill 1: Q / L   Skill 2: E
+##   Dodge: Space / K / Right mouse Skill 1: Q / L   Skill 2: E   Skill 3: R
 
 func _init() -> void:
 	_add_key_action("move_left", [KEY_A, KEY_LEFT])
@@ -13,6 +13,7 @@ func _init() -> void:
 	_add_key_action("dodge", [KEY_SPACE, KEY_K])
 	_add_key_action("skill", [KEY_Q, KEY_L])
 	_add_key_action("skill2", [KEY_E])
+	_add_key_action("skill3", [KEY_R])
 	_add_mouse_action("attack", MOUSE_BUTTON_LEFT)
 	_add_mouse_action("dodge", MOUSE_BUTTON_RIGHT)
 

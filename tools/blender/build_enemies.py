@@ -517,13 +517,101 @@ def build_volt():
     export_glb("volt.glb")
 
 
+# ------------------------------------------------------------------ gravia
+# The gravity witch (float frame): a robed figure hovering over a
+# ring of levitating rubble, more rubble orbiting her shoulders, a
+# wide-brimmed hat, and a shuttered core in her chest. Everything
+# about her silhouette says "things float around this one".
+
+def build_gravia():
+    reset_scene(2027)
+    stone, dark, metal = mat("Stone"), mat("StoneDark"), mat("Metal")
+    core_m, eye_m, glow_m = mat("Core"), mat("Eye"), mat("Glow")
+
+    # --- Base: levitating rubble ring + a gravity well glow disc.
+    base = []
+    base.append(torus("WellRing", (0, 0, 0.55), 0.72, 0.05, glow_m))
+    base.append(cyl("WellDisc", (0, 0, 0.5), 0.55, 0.55, 0.06, dark, verts=20))
+    for i in range(7):
+        a = i * (math.tau / 7.0) + 0.2
+        r = 1.05 + (0.18 if i % 2 == 0 else -0.08)
+        z = 0.35 + (i % 3) * 0.22
+        s = 0.16 + (i % 3) * 0.05
+        base.append(rock("FloatRock%d" % i, (math.cos(a) * r, math.sin(a) * r, z),
+                         (s, s, s * 1.3), dark, detail=2, jitter=0.25))
+    base.append(cone("RobeTip", (0, 0, 0.78), 0.34, 0.05, 0.5, dark, verts=10,
+                     rot=(math.radians(180), 0, 0)))
+    make_part("Base", (0, 0, 0), base)
+
+    # --- Body (pivot z=1.00): robe skirt, slim torso, shawl, core.
+    body = []
+    robe = cone("Robe", (0, 0, 1.55), 0.78, 0.34, 1.15, dark, verts=14)
+    body.append(robe)
+    body.append(torus("RobeHem", (0, 0, 1.02), 0.72, 0.045, glow_m))
+    body.append(cyl("Torso", (0, 0, 2.1), 0.30, 0.42, 0.75, stone, verts=12))
+    body.append(box("Sash", (0, 0.30, 1.78), (0.62, 0.2, 0.16), metal,
+                    rot=(0, 0, 0.35), bevel=0.02))
+    # Core socket + ring + shutters, same contract as the colossi.
+    body.append(cyl("CoreSocket", (0, 0.42, 2.18), 0.34, 0.34, 0.22, metal, verts=8,
+                    rot=(math.radians(90), 0, 0)))
+    body.append(torus("CoreRing", (0, 0.68, 2.18), 0.335, 0.045, metal,
+                      rot=(math.radians(90), 0, 0)))
+    core_obj = sphere("CoreMesh", (0, 0.5, 2.18), 0.25, core_m, detail=2)
+    set_origin(core_obj, (0, 0.5, 2.18))
+    body.append(core_obj)
+    body += core_covers("GraviaCover", 0.82, 2.18, 0.33, 0.08, 0.54, 0.34, dark)
+    # Shawl over the shoulders + a hanging amulet chain of shards.
+    body.append(cone("Shawl", (0, 0, 2.52), 0.52, 0.18, 0.42, dark, verts=12))
+    for i, (x, z, s) in enumerate(((0.3, 1.95, 0.09), (0.12, 1.82, 0.07), (-0.18, 1.9, 0.08))):
+        body.append(rock("Amulet%d" % i, (x, 0.48, z), (s, s, s * 1.4), glow_m, detail=1, jitter=0.2))
+    # Rubble orbiting at shoulder height: her weapons, at rest.
+    for i, (x, y, z, s) in enumerate(((1.25, 0.3, 2.5, 0.20), (-1.3, -0.2, 2.3, 0.17),
+                                     (0.9, -0.7, 2.75, 0.14), (-0.85, 0.65, 2.65, 0.15),
+                                     (1.5, -0.5, 2.1, 0.12))):
+        body.append(rock("OrbitRock%d" % i, (x, y, z), (s, s, s * 1.25), stone, detail=2, jitter=0.22))
+    body.append(cyl("Neck", (0, 0, 2.62), 0.16, 0.2, 0.25, dark, verts=10))
+    make_part("Body", (0, 0, 1.0), body)
+
+    # --- Head (pivot z=3.25): pale face, dark hair, wide-brim hat.
+    head = []
+    head.append(sphere("Face", (0, 0, 3.42), 0.26, stone, detail=2))
+    head.append(box("EyeL", (-0.1, 0.22, 3.46), (0.09, 0.03, 0.05), eye_m, bevel=0.004))
+    head.append(box("EyeR", (0.1, 0.22, 3.46), (0.09, 0.03, 0.05), eye_m, bevel=0.004))
+    head.append(rock("HairBack", (0, -0.1, 3.4), (0.3, 0.24, 0.42), dark, detail=2, jitter=0.08))
+    for side in (1.0, -1.0):  # hair falls past both shoulders
+        head.append(box("HairLock", (0.26 * side, -0.02, 3.12), (0.12, 0.2, 0.55), dark,
+                        rot=(0, 0, -0.1 * side), bevel=0.02))
+    head.append(cyl("HatBrim", (0, 0, 3.62), 0.62, 0.62, 0.07, dark, verts=18))
+    head.append(cone("HatCone", (0, -0.06, 3.95), 0.34, 0.02, 0.62, dark, verts=12,
+                     rot=(math.radians(-10), 0, 0)))
+    head.append(torus("HatBand", (0, 0, 3.68), 0.30, 0.035, glow_m))
+    head.append(rock("HatShard", (0.3, 0.1, 3.85), (0.07, 0.07, 0.12), glow_m, detail=1, jitter=0.2))
+    make_part("Head", (0, 0, 3.25), head)
+
+    # --- Arms (pivots z=2.75, x=+-1.33): slim sleeves, open hands.
+    def arm(side):
+        parts = []
+        x = 1.33 * side
+        parts.append(cone("Sleeve", (x, 0, 2.2), 0.16, 0.30, 1.0, dark, verts=10))
+        parts.append(sphere("Hand", (x, 0.05, 1.62), 0.13, stone, detail=2))
+        for i in range(3):  # thin fingers
+            parts.append(cyl("Finger%d" % i, (x + (i - 1) * 0.07, 0.08, 1.44), 0.02, 0.012, 0.2,
+                             stone, verts=6))
+        parts.append(rock("CuffRock", (x, -0.1, 2.45), (0.1, 0.1, 0.14), glow_m, detail=1, jitter=0.2))
+        return parts
+
+    make_part("ArmR", (1.33, 0, 2.75), arm(1.0))
+    make_part("ArmL", (-1.33, 0, 2.75), arm(-1.0))
+    export_glb("gravia.glb")
+
+
 # ------------------------------------------------------------------ imp
 # Road mob (~2.2 m in local space, node-scaled 0.5 in game). One body,
 # three core variants: horns and crest change with the core, matching
 # EnemyData.mob_spec's imp x flame/lightning/none.
 
 def build_imp(core_id):
-    reset_scene({"flame": 41, "lightning": 42, "none": 43}[core_id])
+    reset_scene({"flame": 41, "lightning": 42, "none": 43, "gravity": 44}[core_id])
     stone, dark, metal = mat("Stone"), mat("StoneDark"), mat("Metal")
     core_m, eye_m, glow_m = mat("Core"), mat("Eye"), mat("Glow")
 
@@ -554,6 +642,10 @@ def build_imp(core_id):
             body.append(cyl("Rod", (0.22 * side, 0, 2.5), 0.03, 0.03, 0.5, metal, verts=6,
                             rot=(0, -0.28 * side, 0)))
             body.append(sphere("RodTip", (0.29 * side, 0, 2.72), 0.06, glow_m, detail=1))
+    elif core_id == "gravity":  # crystal shards hovering over the head
+        for i, (x, y, z, s) in enumerate(((0.0, 0, 2.62, 0.14), (0.3, -0.1, 2.45, 0.09),
+                                          (-0.28, 0.08, 2.5, 0.08))):
+            body.append(rock("Shard%d" % i, (x, y, z), (s, s, s * 1.8), glow_m, detail=1, jitter=0.15))
     else:  # plain stubs
         for side in (1.0, -1.0):
             body.append(cone("Stub", (0.24 * side, 0, 2.42), 0.08, 0.0, 0.22, dark, verts=7,
@@ -576,7 +668,8 @@ def main():
     build_ignis(elite=False)
     build_ignis(elite=True)
     build_volt()
-    for core_id in ("flame", "lightning", "none"):
+    build_gravia()
+    for core_id in ("flame", "lightning", "none", "gravity"):
         build_imp(core_id)
     print("ALL DONE ->", OUT_DIR)
 

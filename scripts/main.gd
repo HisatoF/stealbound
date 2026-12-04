@@ -1,36 +1,48 @@
 class_name StealMain
 extends Node3D
 ## STEALBOUND prototype: the steal loop, now driven by the enemy
-## factory (EnemyData). A run is two battles back to back; each boss
-## is assembled from parts (frame x core x pattern x rank) and its
-## steal condition is a list of layers that must ALL be filled before
-## the kill, or the skill is lost for this run (arcade rule).
+## factory (EnemyData). A run is three battles chosen on a branching
+## "skill-hunting map" (proposal ch.07): each node shows the boss,
+## the stealable skill and its conditions up front, and the road not
+## taken does not exist for this run. Each boss is assembled from
+## parts (frame x core x pattern x rank) and its steal condition is
+## a list of layers that must ALL be filled before the kill, or the
+## skill is lost for this run (arcade rule, ch.09). Dying restarts
+## the current stage from its head; clearing a run records what was
+## stolen and what was lost, and the codex (図鑑) persists across
+## runs in user://.
 ##
 ## Presentation follows the approved art direction: a dark navy night
 ## ruin lit by a single strong attribute color per boss, a close
 ## combat camera, hitstop / shake / sparks, synthesized SFX, and the
 ## steal moment played as light streaming from the core to the player.
 
-enum Phase { INTRO, ROAD, BATTLE, WON, MISSED, DEAD }
+enum Phase { MAP, INTRO, ROAD, BATTLE, WON, MISSED, DEAD, RUN_END }
 
 ## Dodge counts as a "just dodge" if i-frames are active at the firing
 ## instant, or the dodge started within this window before it.
 const JUST_WINDOW_MSEC := 320
 const AREA_MARGIN := 0.4
 const CAMERA_OFFSET := Vector3(0, 9.6, 7.0)
+const CODEX_PATH := "user://stealbound_codex.json"
+const RUN_STAGES := 3
 
-var phase: int = Phase.INTRO
+var phase: int = Phase.MAP
 var counter_count := 0  ## total progress across all layers
 var steal_ready := false
 
-var route := "normal"
-var battle_index := 0
+var run_stage := 0  ## 0..RUN_STAGES-1
+var battle_index := 0  ## alias of run_stage, kept for older callers
+var current_options: Array = []  ## enemy ids offered on the map now
+var current_enemy_id := ""
+var fought: Array = []  ## base ids already fought this run, in order
+var run_results: Array = []  ## [{name, skill_name, outcome, reason}]
+var codex: Dictionary = {}  ## skill_id -> {name, stolen, seen}
 var road_enabled := true  ## tests may disable to jump straight to the boss
 var _road_waves: Array = []
 var _wave_index := 0
 var _mobs: Array = []
 var _counter_taught := false
-var battles: Array = []
 var spec: Dictionary = {}
 var layers: Array = []  ## [{source, needed, text, count}]
 
@@ -81,24 +93,31 @@ func _ready() -> void:
 	player.hurt.connect(func() -> void:
 		_add_shake(0.32)
 		sfx.play("hurt", -3.0))
-	player.skill_used.connect(func() -> void: sfx.play("zap" if player.current_skill == "lightning_dash" else "dodge", -2.0, 1.35))
+	player.skill_used.connect(func() -> void:
+		if player.current_skill == "lightning_dash":
+			sfx.play("zap", -2.0, 1.35)
+		elif player.current_skill.begins_with("gravity"):
+			sfx.play("zap", -2.0, 0.65)
+		else:
+			sfx.play("dodge", -2.0, 1.35))
 	hud.start_pressed.connect(start_battle)
-	hud.route_chosen.connect(choose_route)
-	hud.next_pressed.connect(next_battle)
+	hud.map_chosen.connect(choose_branch)
+	hud.next_pressed.connect(advance_run)
+	hud.retry_pressed.connect(retry_stage)
 	hud.restart_pressed.connect(func() -> void: get_tree().reload_current_scene())
 	hud.set_player_hp(player.hp, player.max_hp)
 
-	battles = EnemyData.ROUTES["normal"].duplicate()
-	_setup_battle(0)
-	hud.show_route()
+	_load_codex()
+	_show_map()
 	_apply_debug_params()
 
 func _exit_tree() -> void:
 	Engine.time_scale = 1.0
 
-## Verification shortcut for web builds: ?route=elite / ?battle=2
-## jumps straight to a battle's disclosure (battle=2 also grants the
-## first battle's skill, as if it had been stolen).
+## Verification shortcuts for web builds: ?battle=<enemy_id> jumps
+## straight to that battle's disclosure (battle=2 is the legacy
+## spelling of Volt and also grants Ignis's skill, as if stolen).
+## ?summary=1 fabricates a finished run and shows its results.
 func _apply_debug_params() -> void:
 	if not OS.has_feature("web"):
 		return
@@ -107,12 +126,22 @@ func _apply_debug_params() -> void:
 	var qs = JavaScriptBridge.eval("window.location.search")
 	if typeof(qs) != TYPE_STRING:
 		return
-	if qs.contains("route=elite"):
-		choose_route("elite")
-	if qs.contains("battle=2"):
-		debug_goto_battle(1)
 	if qs.contains("road=0"):
 		road_enabled = false
+	if qs.contains("route=elite"):
+		debug_start_battle("ignis_ii")
+	elif qs.contains("battle="):
+		var token := String(qs.split("battle=")[1].split("&")[0])
+		match token:
+			"1":
+				debug_start_battle("ignis")
+			"2":
+				debug_start_battle("volt", ["flame_dash"])
+			_:
+				debug_start_battle(token)
+	if qs.contains("summary=1"):
+		_debug_show_summary()
+		return
 	if qs.contains("start=1"):
 		start_battle()
 	if qs.contains("charge=1"):
@@ -125,20 +154,144 @@ func _apply_debug_params() -> void:
 		_refresh_condition_hud(false)
 		_check_steal_ready()
 
-func choose_route(r: String) -> void:
-	if phase != Phase.INTRO or battle_index != 0:
-		return
-	route = r
-	battles = EnemyData.ROUTES[r].duplicate()
-	_setup_battle(0)
+func _debug_show_summary() -> void:
+	fought = ["ignis", "gravia", "volt"]
+	run_results = [
+		{"name": "炎の巨像 イグニス", "skill_name": "フレイムダッシュ", "outcome": "stolen", "reason": ""},
+		{"name": "重力の魔女 グラヴィア", "skill_name": "グラビティオーブ", "outcome": "missed", "reason": "条件未達のまま撃破（瓦礫の弾き返し 1/3）"},
+		{"name": "蒼嵐の騎士 ヴォルト", "skill_name": "ライトニングダッシュ", "outcome": "stolen", "reason": ""},
+	]
+	# Seed the in-memory codex so the debug summary is self-consistent
+	# (not saved: this path exists for screenshots and layout checks).
+	codex = {
+		"flame_dash": {"name": "フレイムダッシュ", "seen": true, "stolen": 1},
+		"gravity_orb": {"name": "グラビティオーブ", "seen": true, "stolen": 0},
+		"lightning_dash": {"name": "ライトニングダッシュ", "seen": true, "stolen": 1},
+	}
+	run_stage = RUN_STAGES - 1
+	_show_run_summary()
 
-## Test/verification helper: jump to a battle, granting earlier skills.
-func debug_goto_battle(idx: int) -> void:
-	for i in idx:
-		var prev := EnemyData.enemy_spec(battles[i])
-		player.unlock_skill(prev["skill_id"])
-	battle_index = idx
-	_setup_battle(idx)
+# ---------------------------------------------------------------- run / map
+
+## Show the branching map for the current stage: every node states
+## the boss, the stealable skill and its conditions up front, and
+## the road not taken is gone for this run (proposal ch.07).
+func _show_map() -> void:
+	phase = Phase.MAP
+	hud.set_combat_hud_visible(false)
+	current_options = EnemyData.branch_options(fought)
+	var final := run_stage >= RUN_STAGES - 1
+	var title := "技の狩猟マップ — 最終戦" if final else "技の狩猟マップ — 第%d戦" % (run_stage + 1)
+	var intro := "奪える技と条件は全て事前に開示される。難しいのは知ることではなく、やり切ること。"
+	if final:
+		intro = "残るはこの一体。ここまでで奪った技の組み合わせが、そのまま最終戦の型になる。"
+	elif run_stage > 0:
+		intro += "\n選ばなかった道は、この周回では二度と行けない。"
+	var options: Array = []
+	for eid in current_options:
+		var sp := EnemyData.enemy_spec(eid)
+		var conds := PackedStringArray()
+		for l in EnemyData.condition_layers(sp):
+			conds.append("%s ×%d" % [l["text"], int(l["needed"])])
+		options.append({
+			"id": eid,
+			"place": sp["place"],
+			"boss": sp["name"],
+			"skill_line": "奪える技：%s（ランク%s）" % [sp["skill_name"], EnemyData.rank_label(sp["skill_rank"])],
+			"cond_line": " ／ ".join(conds),
+		})
+	hud.show_map(title, intro, options, _map_footer_text())
+
+func _map_footer_text() -> String:
+	var lines := PackedStringArray()
+	if player.skill_ids.is_empty():
+		lines.append("所持スキル：なし")
+	else:
+		var names := PackedStringArray()
+		for sid in player.skill_ids:
+			names.append(EnemyData.SKILLS[sid]["name"])
+		lines.append("所持スキル：%s（Q / E / R で発動）" % "、".join(names))
+	var stolen_total := 0
+	for sid in codex:
+		if int(codex[sid].get("stolen", 0)) > 0:
+			stolen_total += 1
+	if stolen_total > 0:
+		var cnames := PackedStringArray()
+		for sid in codex:
+			if int(codex[sid].get("stolen", 0)) > 0:
+				cnames.append("%s ×%d" % [codex[sid]["name"], int(codex[sid]["stolen"])])
+		lines.append("図鑑：これまで奪った技 %d種（%s）" % [stolen_total, "、".join(cnames)])
+	else:
+		lines.append("図鑑：まだ記録がない。奪った技は周回を越えて記録される。")
+	return "\n".join(lines)
+
+## Map choice: commit to one branch and move to its disclosure.
+func choose_branch(enemy_id: String) -> void:
+	if phase != Phase.MAP or not current_options.has(enemy_id):
+		return
+	hud.hide_map()
+	_setup_battle(enemy_id)
+
+## Test/verification helper: jump straight to a battle's disclosure,
+## optionally granting skills as if stolen earlier in the run.
+func debug_start_battle(enemy_id: String, grants: Array = []) -> void:
+	for g in grants:
+		player.unlock_skill(g)
+	_setup_battle(enemy_id)
+
+## After a battle's result: either back to the map for the next
+## branch, or to the run summary after the final battle.
+func advance_run() -> void:
+	if phase != Phase.WON and phase != Phase.MISSED:
+		return
+	hud.hide_result()
+	if _dummy:
+		_dummy.visible = false
+		_dummy.remove_from_group("hostile")
+	if run_stage >= RUN_STAGES - 1:
+		_show_run_summary()
+	else:
+		run_stage += 1
+		battle_index = run_stage
+		_show_map()
+
+## Death is not a run reset (proposal ch.09): the stage restarts
+## from its head — road included — with stolen skills kept.
+func retry_stage() -> void:
+	if phase != Phase.DEAD or current_enemy_id == "":
+		return
+	hud.hide_result()
+	_setup_battle(current_enemy_id)
+
+# ---------------------------------------------------------------- codex
+
+func _load_codex() -> void:
+	codex = {}
+	if not FileAccess.file_exists(CODEX_PATH):
+		return
+	var f := FileAccess.open(CODEX_PATH, FileAccess.READ)
+	if f == null:
+		return
+	var parsed = JSON.parse_string(f.get_as_text())
+	if typeof(parsed) == TYPE_DICTIONARY:
+		codex = parsed
+
+func _save_codex() -> void:
+	var f := FileAccess.open(CODEX_PATH, FileAccess.WRITE)
+	if f != null:
+		f.store_string(JSON.stringify(codex))
+
+func _codex_record(spec: Dictionary, stolen: bool) -> void:
+	var sid := String(spec.get("skill_id", ""))
+	if sid == "":
+		return
+	var e: Dictionary = codex.get(sid, {"name": spec["skill_name"], "stolen": 0, "seen": false})
+	e["name"] = spec["skill_name"]
+	e["seen"] = true
+	if stolen:
+		e["stolen"] = int(e.get("stolen", 0)) + 1
+	codex[sid] = e
+	_save_codex()
 
 func _process(delta: float) -> void:
 	if _ts_until > 0 and Time.get_ticks_msec() >= _ts_until:
@@ -543,8 +696,10 @@ func _build_arena() -> void:
 
 # ---------------------------------------------------------------- battle setup
 
-func _setup_battle(idx: int) -> void:
-	battle_index = idx
+func _setup_battle(enemy_id: String) -> void:
+	current_enemy_id = enemy_id
+	hud.set_combat_hud_visible(true)
+	battle_index = run_stage
 	for mob in _mobs:
 		if is_instance_valid(mob):
 			mob.queue_free()
@@ -555,8 +710,9 @@ func _setup_battle(idx: int) -> void:
 		boss.cleanup_visuals()
 		remove_child(boss)
 		boss.queue_free()
-	spec = EnemyData.enemy_spec(battles[idx])
+	spec = EnemyData.enemy_spec(enemy_id)
 	layers = EnemyData.condition_layers(spec)
+	_codex_record(spec, false)
 	counter_count = 0
 	steal_ready = false
 	phase = Phase.INTRO
@@ -575,6 +731,7 @@ func _setup_battle(idx: int) -> void:
 	boss.melee_struck.connect(_on_boss_melee_struck)
 	boss.charge_started.connect(_on_charge_started)
 	boss.charge_stopped.connect(_on_charge_stopped)
+	boss.rubble_reflected.connect(_on_rubble_reflected)
 
 	player.global_position = Vector3(0, 0.1, 8)
 	player.reset_hp()
@@ -600,7 +757,8 @@ func _setup_battle(idx: int) -> void:
 	hud.set_boss_fill(spec["bar_color"])
 	hud.set_boss_hp(boss.hp, boss.max_hp)
 	_refresh_condition_hud(false)
-	hud.show_disclosure("第%d戦" % (idx + 1), _disclosure_text())
+	var stage_title := "最終戦" if run_stage >= RUN_STAGES - 1 else "第%d戦" % (run_stage + 1)
+	hud.show_disclosure("%s — %s" % [stage_title, spec["place"]], _disclosure_text())
 
 func _disclosure_text() -> String:
 	var lines := PackedStringArray()
@@ -621,7 +779,8 @@ func _disclosure_text() -> String:
 		lines.append(spec["note"])
 	lines.append("")
 	lines.append("操作：WASD 移動 ／ J・クリック 攻撃（3段コンボ）／ Space・右クリック 回避")
-	lines.append("スキル：Q = 奪った技1つ目 ／ E = 2つ目（タッチは最新）")
+	lines.append("攻撃は入力方向へ向き直って振る。無入力なら正面の敵へ軽く照準が合う。")
+	lines.append("スキル：Q = 奪った技1つ目 ／ E = 2つ目 ／ R = 3つ目")
 	return "\n".join(lines)
 
 func _refresh_condition_hud(pop: bool) -> void:
@@ -635,13 +794,15 @@ func _refresh_condition_hud(pop: bool) -> void:
 		hud.pop_condition()
 
 func start_battle() -> void:
+	if phase == Phase.MAP and not current_options.is_empty():
+		choose_branch(current_options[0])  # convenience: first branch
 	if phase != Phase.INTRO:
 		return
 	hud.hide_intro()
 	player.input_enabled = true
 	# Each stage is road first, boss second: the road mobs rehearse
 	# the boss's tricks at small scale.
-	if road_enabled and not EnemyData.road_waves(battles[battle_index]).is_empty():
+	if road_enabled and not EnemyData.road_waves(current_enemy_id).is_empty():
 		_start_road()
 	else:
 		_begin_boss_fight()
@@ -659,9 +820,9 @@ func _begin_boss_fight() -> void:
 
 func _start_road() -> void:
 	phase = Phase.ROAD
-	_road_waves = EnemyData.road_waves(battles[battle_index])
+	_road_waves = EnemyData.road_waves(current_enemy_id)
 	_wave_index = 0
-	hud.set_conditions("道中【ボスの予習】", EnemyData.road_hint(battles[battle_index]), false)
+	hud.set_conditions("道中【ボスの予習】", EnemyData.road_hint(current_enemy_id), false)
 	_spawn_wave(0)
 
 func _spawn_wave(i: int) -> void:
@@ -727,12 +888,6 @@ func _on_mob_charge_stopped(_mob: Mob) -> void:
 	if not _counter_taught:
 		_counter_taught = true
 		hud.banner("突進を止めた！ ボスにも通用する")
-
-func next_battle() -> void:
-	if battle_index + 1 >= battles.size():
-		return
-	hud.hide_result()
-	_setup_battle(battle_index + 1)
 
 # ---------------------------------------------------------------- condition events
 
@@ -801,6 +956,20 @@ func _on_boss_melee_struck(at: Vector3) -> void:
 			if not steal_ready:
 				hud.banner("JUST! 振り下ろしをかわした！")
 
+## A reflected rubble hit Gravia: her signature condition layer.
+func _on_rubble_reflected() -> void:
+	if phase != Phase.BATTLE:
+		return
+	sfx.play("counter", -1.0)
+	_add_shake(0.3)
+	_time_warp(0.3, 200)
+	_burst(_burst_sparks, boss.global_position + Vector3(0, 2.0, 0))
+	if _advance_layers("rubble") and not steal_ready:
+		for l in layers:
+			if l["source"] == "rubble":
+				hud.banner("弾き返した！ %s %d / %d" % [l["text"], int(l["count"]), int(l["needed"])])
+				break
+
 func _on_charge_started() -> void:
 	sfx.play("zap", -3.0)
 	_add_shake(0.12)
@@ -826,37 +995,93 @@ func _progress_summary() -> String:
 func _on_boss_died() -> void:
 	sfx.play("die", -1.0)
 	_add_shake(0.45)
-	var last := battle_index + 1 >= battles.size()
+	var last := run_stage >= RUN_STAGES - 1
+	var base := String(spec.get("base_id", current_enemy_id))
+	if not fought.has(base):
+		fought.append(base)
 	if steal_ready:
 		phase = Phase.WON
 		player.unlock_skill(spec["skill_id"])
+		_codex_record(spec, true)
+		run_results.append({"name": spec["name"], "skill_name": spec["skill_name"],
+			"outcome": "stolen", "reason": ""})
 		_start_steal_fx(boss.core_world_position())
 		sfx.play("steal", -1.0)
 		hud.banner("スキル奪取！", Color(0.5, 1.0, 0.6))
 		_spawn_dummy()
 		var text := "スキル奪取成功！\n\n%s（ランク%s）を奪った。\n" % [spec["skill_name"], EnemyData.rank_label(spec["skill_rank"])]
 		if last:
-			text += "\n全ての戦いを終えた！ 奪った技で試し斬りしてみよう。"
+			text += "\n全ての戦いを終えた！ 周回の結果を見よう。"
 		else:
 			text += "練習用ゴーレムで試すか、次の戦いへ進もう。"
-		hud.show_result(text, true, not last)
+		hud.show_result(text, true, true, "周回の結果へ" if last else "次の戦いへ")
 	else:
 		phase = Phase.MISSED
 		boss.extinguish_core()  # the unclaimed core shatters dark
 		player.input_enabled = false
+		run_results.append({"name": spec["name"], "skill_name": spec["skill_name"],
+			"outcome": "missed",
+			"reason": "条件未達のまま撃破（%s）" % _progress_summary()})
 		var text := "取り逃がし…\n\n条件未達（%s）のまま倒したため、\n%sは失われた。\nアーケード式：この周回では二度と奪えない。\n" % [_progress_summary(), spec["skill_name"]]
 		if last:
-			text += "\n全ての戦いを終えた。（リスタート＝新しい周回）"
+			text += "\n全ての戦いを終えた。周回の結果を見よう。"
 		else:
 			text += "次の戦いへ進むことはできる。"
-		hud.show_result(text, false, not last)
+		hud.show_result(text, false, true, "周回の結果へ" if last else "次の戦いへ")
 
 func _on_player_died() -> void:
 	if phase == Phase.WON:
 		return
 	phase = Phase.DEAD
 	player.input_enabled = false
-	hud.show_result("倒れてしまった…\n\n条件の進捗は %s だった。\n%sの動きを思い出して、もう一度挑もう。" % [_progress_summary(), spec["name"]], false)
+	hud.show_result("倒れてしまった…\n\n条件の進捗は %s だった。\n周回は没収されない（アーケード式なのは技だけ）。\n%sのいるステージ頭から再挑戦できる。" % [_progress_summary(), spec["name"]], false, false, "次の戦いへ", true)
+
+## Run summary (proposal ch.05): what was stolen, what was missed
+## and why, and which roads were never taken — nothing is lost
+## silently. The codex keeps the record beyond this run.
+func _show_run_summary() -> void:
+	phase = Phase.RUN_END
+	hud.set_combat_hud_visible(false)
+	hud.hide_map()
+	player.input_enabled = false
+	var lines := PackedStringArray()
+	lines.append("周回結果 — %d戦を終えた" % run_results.size())
+	lines.append("")
+	var stolen_lines := PackedStringArray()
+	var missed_lines := PackedStringArray()
+	for r in run_results:
+		if r["outcome"] == "stolen":
+			stolen_lines.append("・%s（%s）" % [r["skill_name"], r["name"]])
+		else:
+			missed_lines.append("・%s（%s）" % [r["skill_name"], r["name"]])
+			missed_lines.append("　理由：%s" % r["reason"])
+	lines.append("奪った技（%d）" % stolen_lines.size())
+	if stolen_lines.is_empty():
+		lines.append("・なし")
+	else:
+		lines.append_array(stolen_lines)
+	lines.append("")
+	lines.append("取り逃がした技（%d）" % run_results.filter(func(r: Dictionary) -> bool: return r["outcome"] == "missed").size())
+	if missed_lines.is_empty():
+		lines.append("・なし")
+	else:
+		lines.append_array(missed_lines)
+	var untaken := PackedStringArray()
+	for base in EnemyData.BASE_BOSSES:
+		if not fought.has(base):
+			var sp := EnemyData.enemy_spec(base)
+			untaken.append("・%s（%s／%s）" % [sp["skill_name"], sp["name"], sp["place"]])
+	if not untaken.is_empty():
+		lines.append("")
+		lines.append("行かなかった道")
+		lines.append_array(untaken)
+	var kinds := 0
+	for sid in codex:
+		if int(codex[sid].get("stolen", 0)) > 0:
+			kinds += 1
+	lines.append("")
+	lines.append("図鑑に記録された技は通算 %d 種。次の周回は素の状態から始まる。" % kinds)
+	hud.show_result("\n".join(lines), false, false)
 
 func _spawn_dummy() -> void:
 	if not _dummy:

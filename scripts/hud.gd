@@ -7,8 +7,9 @@ extends CanvasLayer
 signal start_pressed
 signal restart_pressed
 signal close_pressed
-signal route_chosen(route: String)
+signal map_chosen(enemy_id: String)
 signal next_pressed
+signal retry_pressed
 
 var player_ref: Player
 
@@ -20,7 +21,11 @@ var _condition_label: Label
 var _condition_panel: PanelContainer
 var _banner: Label
 var _banner_alpha := 0.0
-var _route_panel: CenterContainer
+var _map_panel: CenterContainer
+var _map_title: Label
+var _map_intro: Label
+var _map_options: VBoxContainer
+var _map_footer: Label
 var _intro_panel: CenterContainer
 var _disc_title: Label
 var _disc_body: Label
@@ -28,6 +33,7 @@ var _result_panel: CenterContainer
 var _result_label: Label
 var _close_btn: Button
 var _next_btn: Button
+var _retry_btn: Button
 var _font: Font
 
 # Touch controls
@@ -50,7 +56,7 @@ func _ready() -> void:
 	_font = _load_font()
 	_build_top_bar()
 	_build_banner()
-	_build_route()
+	_build_map()
 	_build_intro()
 	_build_result()
 	_build_touch()
@@ -182,22 +188,64 @@ func _panel_button(text: String, min_size := Vector2(220, 52)) -> Button:
 	btn.add_theme_font_size_override("font_size", 20)
 	return btn
 
-func _build_route() -> void:
-	var vb := _panel_box("STEALBOUND — プロトタイプ", Color(1.0, 0.85, 0.4))
-	_route_panel = vb.get_parent().get_parent() as CenterContainer
-	var desc := _label("条件を満たしてボスを倒し、技を奪う3Dアクション。\nこのプロトタイプでは2戦を続けて戦える。\n\n第1戦：炎の巨像（炎）　→　第2戦：嵐の騎士 ヴォルト（雷）\n\nルートを選んで出撃しよう。\n・通常ルート：第1戦はランクIのイグニス\n・上位ルート：第1戦はランクIIの上位個体（条件2層・上位スキル）\n\nどちらのルートでも、条件未達で倒した技はその周回では二度と奪えない。", 17)
-	vb.add_child(desc)
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 12)
-	row.alignment = BoxContainer.ALIGNMENT_CENTER
-	vb.add_child(row)
-	var b1 := _panel_button("通常ルートで出撃")
-	b1.pressed.connect(func() -> void: emit_signal("route_chosen", "normal"))
-	row.add_child(b1)
-	var b2 := _panel_button("上位ルートで出撃")
-	b2.pressed.connect(func() -> void: emit_signal("route_chosen", "elite"))
-	row.add_child(b2)
-	_route_panel.visible = true
+## The skill-hunting map (proposal ch.07): shown at run start and
+## between stages. Each node states up front who waits there, what
+## can be stolen, and under which conditions — the map IS the build
+## choice. Options are rebuilt per stage by show_map().
+func _build_map() -> void:
+	var cc := CenterContainer.new()
+	cc.set_anchors_preset(Control.PRESET_FULL_RECT)
+	add_child(cc)
+	var pc := PanelContainer.new()
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.06, 0.07, 0.1, 0.95)
+	sb.set_corner_radius_all(12)
+	sb.set_content_margin_all(26)
+	sb.set_border_width_all(1)
+	sb.border_color = Color(1, 1, 1, 0.2)
+	pc.add_theme_stylebox_override("panel", sb)
+	cc.add_child(pc)
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 12)
+	pc.add_child(vb)
+	_map_title = _label("技の狩猟マップ", 30, Color(1.0, 0.85, 0.4))
+	_map_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(_map_title)
+	_map_intro = _label("", 16)
+	vb.add_child(_map_intro)
+	_map_options = VBoxContainer.new()
+	_map_options.add_theme_constant_override("separation", 10)
+	vb.add_child(_map_options)
+	_map_footer = _label("", 15, Color(0.8, 0.85, 0.95))
+	vb.add_child(_map_footer)
+	_map_panel = cc
+	_map_panel.visible = false
+
+## options: [{id, place, boss, skill_line, cond_line}] — one button
+## per branch. footer: skills held so far + codex line.
+func show_map(stage_title: String, intro: String, options: Array, footer: String) -> void:
+	_map_title.text = stage_title
+	_map_intro.text = intro
+	_map_footer.text = footer
+	for c in _map_options.get_children():
+		c.queue_free()
+	for opt in options:
+		var o: Dictionary = opt
+		var btn := Button.new()
+		btn.text = "【%s】%s\n%s\n条件：%s" % [o["place"], o["boss"], o["skill_line"], o["cond_line"]]
+		btn.custom_minimum_size = Vector2(560, 92)
+		btn.add_theme_font_override("font", _font)
+		btn.add_theme_font_size_override("font_size", 17)
+		btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		var id := String(o["id"])
+		btn.pressed.connect(func() -> void: emit_signal("map_chosen", id))
+		_map_options.add_child(btn)
+	_intro_panel.visible = false
+	_result_panel.visible = false
+	_map_panel.visible = true
+
+func hide_map() -> void:
+	_map_panel.visible = false
 
 func _build_intro() -> void:
 	# Per-battle disclosure: title/body are filled by show_disclosure().
@@ -227,12 +275,8 @@ func _build_intro() -> void:
 	_intro_panel = cc
 	_intro_panel.visible = false
 
-func show_route() -> void:
-	_route_panel.visible = true
-	_intro_panel.visible = false
-
 func show_disclosure(title: String, body: String) -> void:
-	_route_panel.visible = false
+	_map_panel.visible = false
 	_disc_title.text = title
 	_disc_body.text = body
 	_intro_panel.visible = true
@@ -253,6 +297,13 @@ func _build_result() -> void:
 	_next_btn.add_theme_font_size_override("font_size", 18)
 	_next_btn.pressed.connect(func() -> void: emit_signal("next_pressed"))
 	row.add_child(_next_btn)
+	_retry_btn = Button.new()
+	_retry_btn.text = "ステージ頭から再挑戦"
+	_retry_btn.custom_minimum_size = Vector2(220, 48)
+	_retry_btn.add_theme_font_override("font", _font)
+	_retry_btn.add_theme_font_size_override("font_size", 18)
+	_retry_btn.pressed.connect(func() -> void: emit_signal("retry_pressed"))
+	row.add_child(_retry_btn)
 	var restart := Button.new()
 	restart.text = "リスタート"
 	restart.custom_minimum_size = Vector2(180, 48)
@@ -291,7 +342,9 @@ func _build_touch() -> void:
 
 	_make_touch_button("攻撃", Vector2(-96, -116), _on_touch_attack)
 	_make_touch_button("回避", Vector2(-196, -96), _on_touch_dodge)
-	_make_touch_button("スキル", Vector2(-106, -216), _on_touch_skill)
+	_make_touch_button("技1", Vector2(-106, -216), _on_touch_skill)
+	_make_touch_button("技2", Vector2(-216, -216), func() -> void: _on_touch_skill_slot(1))
+	_make_touch_button("技3", Vector2(-316, -116), func() -> void: _on_touch_skill_slot(2))
 
 	var show := DisplayServer.is_touchscreen_available() or OS.has_feature("android") or OS.has_feature("ios")
 	_touch_root.visible = show
@@ -306,7 +359,11 @@ func _on_touch_dodge() -> void:
 
 func _on_touch_skill() -> void:
 	if player_ref:
-		player_ref.try_skill()
+		player_ref.try_skill_slot(0)
+
+func _on_touch_skill_slot(idx: int) -> void:
+	if player_ref:
+		player_ref.try_skill_slot(idx)
 
 func _make_touch_button(text: String, offset: Vector2, on_press: Callable) -> void:
 	var b := Button.new()
@@ -372,6 +429,13 @@ func set_boss_hp(cur: float, maximum: float) -> void:
 	_boss_bar.max_value = maximum
 	_boss_bar.value = cur
 
+## Boss bar + condition panel only belong to a battle; the branch
+## map and the run summary hide them so no stale boss leaks through.
+func set_combat_hud_visible(v: bool) -> void:
+	_boss_name_label.visible = v
+	_boss_bar.visible = v
+	_condition_panel.visible = v
+
 func set_condition(count: int, needed: int, ready: bool) -> void:
 	if ready:
 		_condition_label.text = "奪取条件【ランクI】達成！\n★ 奪取可能 — コアが露出している\nとどめを刺せ！"
@@ -412,10 +476,12 @@ func banner(text: String, color := Color(1.0, 0.85, 0.3)) -> void:
 	_banner.add_theme_color_override("font_color", color)
 	_banner_alpha = 1.0
 
-func show_result(text: String, can_close: bool, can_next := false) -> void:
+func show_result(text: String, can_close: bool, can_next := false, next_text := "次の戦いへ", can_retry := false) -> void:
 	_result_label.text = text
 	_close_btn.visible = can_close
 	_next_btn.visible = can_next
+	_next_btn.text = next_text
+	_retry_btn.visible = can_retry
 	_result_panel.visible = true
 
 func hide_result() -> void:
@@ -423,7 +489,7 @@ func hide_result() -> void:
 
 func hide_intro() -> void:
 	_intro_panel.visible = false
-	_route_panel.visible = false
+	_map_panel.visible = false
 
 func _process(delta: float) -> void:
 	if _banner_alpha > 0.0:

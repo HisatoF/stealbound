@@ -40,6 +40,15 @@ const FRAMES := {
 		"melee_range": 1.8, "melee_damage": 7.0,
 		"melee_windup": 0.38, "melee_windup_chain": 0.3, "melee_cooldown": 0.9,
 	},
+	"float": {
+		"label": "浮遊型",
+		"scale": 0.9, "bulk": 0.7, "hover": true,
+		"body_color": Color(0.27, 0.21, 0.36),
+		"trim_color": Color(0.155, 0.115, 0.225),
+		"hp": 250.0, "speed": 2.8, "speed_enraged": 3.4,
+		"melee_range": 2.7, "melee_damage": 9.0,
+		"melee_windup": 0.44, "melee_windup_chain": 0.3, "melee_cooldown": 0.95,
+	},
 }
 
 const CORES := {
@@ -66,6 +75,18 @@ const CORES := {
 		"tele_color": Color(0.35, 0.85, 1.0),
 		"bar_color": Color(0.35, 0.75, 1.0),
 		"charge_damage": 18.0, "charge_speed": 15.0,
+	},
+	"gravity": {
+		"label": "重力",
+		"area_tag": "rubble",
+		"area_damage": 24.0, "area_radius": 2.3,
+		"telegraph": 1.1, "telegraph_enraged": 0.9, "telegraph_chain": 0.75,
+		"core_color": Color(0.78, 0.32, 1.0),
+		"light_color": Color(0.72, 0.38, 1.0),
+		"eye_color": Color(0.88, 0.55, 1.0),
+		"tele_color": Color(0.74, 0.32, 0.98),
+		"bar_color": Color(0.65, 0.32, 0.92),
+		"charge_damage": 0.0, "charge_speed": 0.0,
 	},
 	"none": {
 		"label": "灰",
@@ -98,6 +119,14 @@ const PATTERNS := {
 		"seq": 1, "seq_enraged": 2,
 		"has_charge": true,
 	},
+	"orbit": {
+		"label": "旋回",
+		"speed_mult": 1.05,
+		"melee_chain": 2, "melee_chain_enraged": 2,
+		"skill_interval": 3.2, "skill_interval_enraged": 2.5,
+		"seq": 2, "seq_enraged": 3,
+		"has_charge": false,
+	},
 }
 
 ## Rank = "complexity added by fixed steps": stats scale up, and the
@@ -115,12 +144,29 @@ const SKILLS := {
 	"flame_dash": {"name": "フレイムダッシュ", "rank": 1},
 	"flame_dash_2": {"name": "残り火ダッシュ", "rank": 2},
 	"lightning_dash": {"name": "ライトニングダッシュ", "rank": 2},
+	"gravity_orb": {"name": "グラビティオーブ", "rank": 1},
+	"gravity_orb_2": {"name": "反重力オーブ", "rank": 2},
 }
 
-const ROUTES := {
-	"normal": ["ignis", "volt"],
-	"elite": ["ignis_ii", "volt"],
-}
+## The three base bosses a run is built from. A run fights each base
+## at most once: stage 1 picks one of two, stage 2 offers the third
+## base (Gravia) or the elite of the unchosen one, and the final
+## stage is the elite of whichever base is still unfought.
+const BASE_BOSSES := ["ignis", "volt", "gravia"]
+const ELITE_OF := {"ignis": "ignis_iii", "volt": "volt_ii", "gravia": "gravia_ii"}
+
+## Branch options for the skill-hunting map, given the base ids
+## already fought this run (in order). Pure data: main.gd drives it.
+static func branch_options(fought: Array) -> Array:
+	if fought.is_empty():
+		return ["ignis", "volt"]
+	if fought.size() == 1:
+		var alt := "volt_ii" if String(fought[0]) == "ignis" else "ignis_ii"
+		return ["gravia", alt]
+	for base in BASE_BOSSES:
+		if not fought.has(base):
+			return [ELITE_OF[base]]
+	return []
 
 # ------------------------------------------------------------------ compose
 
@@ -130,7 +176,7 @@ static func rank_label(rank: int) -> String:
 static func compose(frame_id: String, core_id: String, pattern_id: String, rank: int,
 		enemy_id := "", display_name := "", skill_id := "",
 		conditions: Array = [], enrage_banner := "", note := "",
-		model_id := "") -> Dictionary:
+		model_id := "", place := "", base_id := "") -> Dictionary:
 	var f: Dictionary = FRAMES[frame_id]
 	var c: Dictionary = CORES[core_id]
 	var p: Dictionary = PATTERNS[pattern_id]
@@ -140,6 +186,9 @@ static func compose(frame_id: String, core_id: String, pattern_id: String, rank:
 	var spec := {
 		"id": enemy_id,
 		"name": display_name,
+		"place": place,
+		"base_id": base_id if base_id != "" else enemy_id,
+		"hover": bool(f.get("hover", false)),
 		"frame_id": frame_id, "core_id": core_id, "pattern_id": pattern_id,
 		"rank": rank, "rank_label": rank_label(rank),
 		"scale": f["scale"], "bulk": f["bulk"],
@@ -184,7 +233,7 @@ static func enemy_spec(enemy_id: String) -> Dictionary:
 				[{"source": "pillar", "needed": 3, "text": "炎柱の瞬間、範囲内でジャスト回避"}],
 				"イグニスが怒りに燃える！",
 				"HPが半分を切ると激化する。炎柱と連撃が苛烈になるぞ。",
-				"ignis")
+				"ignis", "炎の工廠", "ignis")
 		"ignis_ii":
 			return compose("colossus", "flame", "siege", 2, "ignis_ii",
 				"紅蓮の巨像 イグニス", "flame_dash_2",
@@ -192,7 +241,15 @@ static func enemy_spec(enemy_id: String) -> Dictionary:
 				 {"source": "melee", "needed": 2, "text": "近接の振り下ろしをジャスト回避"}],
 				"紅蓮のイグニスが怒りに燃える！",
 				"上位個体：条件が2層になっている。近接の振り下ろしも回避で読め。",
-				"ignis_elite")
+				"ignis_elite", "炎の工廠", "ignis")
+		"ignis_iii":
+			return compose("colossus", "flame", "siege", 3, "ignis_iii",
+				"真紅蓮の巨像 イグニス", "flame_dash_2",
+				[{"source": "pillar", "needed": 3, "text": "炎柱の瞬間、範囲内でジャスト回避"},
+				 {"source": "melee", "needed": 3, "text": "近接の振り下ろしをジャスト回避"}],
+				"真紅蓮のイグニスが怒りに燃える！",
+				"最終戦の上位個体：ランクIII。炎柱と振り下ろし、両方の読みが試される。",
+				"ignis_elite", "炎の工廠", "ignis")
 		"volt":
 			return compose("colossus", "lightning", "storm", 2, "volt",
 				"嵐の騎士 ヴォルト", "lightning_dash",
@@ -200,7 +257,30 @@ static func enemy_spec(enemy_id: String) -> Dictionary:
 				 {"source": "charge", "needed": 1, "text": "雷の突進を攻撃で迎え撃ち、止めろ"}],
 				"ヴォルトの雷が荒れ狂う！",
 				"巨像の素体に雷核を積んだ騎士。落雷と突進で間合いを詰めてくる。突進は攻撃で迎え撃つと止められる。",
-				"volt")
+				"volt", "嵐の尖塔", "volt")
+		"volt_ii":
+			return compose("colossus", "lightning", "storm", 3, "volt_ii",
+				"蒼嵐の騎士 ヴォルト", "lightning_dash",
+				[{"source": "strike", "needed": 3, "text": "落雷の瞬間、範囲内でジャスト回避"},
+				 {"source": "charge", "needed": 1, "text": "雷の突進を攻撃で迎え撃ち、止めろ"}],
+				"蒼嵐のヴォルトの雷が荒れ狂う！",
+				"上位個体：ランクIII。落雷の要求回数が増え、予告も速い。",
+				"volt", "嵐の尖塔", "volt")
+		"gravia":
+			return compose("float", "gravity", "orbit", 1, "gravia",
+				"重力の魔女 グラヴィア", "gravity_orb",
+				[{"source": "rubble", "needed": 3, "text": "投げられた瓦礫を攻撃で弾き返し、命中させろ"}],
+				"グラヴィアの重力が乱れる！",
+				"浮遊する魔女。瓦礫は空中で攻撃すると弾き返せる——当たれば彼女の弱点になる。",
+				"gravia", "重力の庭園", "gravia")
+		"gravia_ii":
+			return compose("float", "gravity", "orbit", 2, "gravia_ii",
+				"真重力の魔女 グラヴィア", "gravity_orb_2",
+				[{"source": "rubble", "needed": 3, "text": "投げられた瓦礫を攻撃で弾き返し、命中させろ"},
+				 {"source": "melee", "needed": 2, "text": "近接の振り下ろしをジャスト回避"}],
+				"真重力のグラヴィアの重力が乱れる！",
+				"上位個体：条件が2層。瓦礫の弾き返しに加えて、接近戦の読みも要る。",
+				"gravia", "重力の庭園", "gravia")
 	return compose("colossus", "flame", "siege", 1, enemy_id)
 
 ## Fresh, mutable copy of the spec's condition layers with counters.
@@ -271,13 +351,19 @@ static func mob_spec(frame_id: String, core_id: String, pattern_id: String) -> D
 ## tricks are small versions of that stage's boss.
 static func road_waves(enemy_id: String) -> Array:
 	match enemy_id:
-		"volt":
+		"volt", "volt_ii":
 			return [
 				[{"frame": "imp", "core": "lightning", "pattern": "cast"}],
 				[{"frame": "imp", "core": "lightning", "pattern": "charge"},
 				 {"frame": "imp", "core": "lightning", "pattern": "chase"}],
 			]
-		"ignis_ii":
+		"gravia", "gravia_ii":
+			return [
+				[{"frame": "imp", "core": "gravity", "pattern": "cast"}],
+				[{"frame": "imp", "core": "gravity", "pattern": "chase"},
+				 {"frame": "imp", "core": "gravity", "pattern": "cast"}],
+			]
+		"ignis_ii", "ignis_iii":
 			return [
 				[{"frame": "imp", "core": "flame", "pattern": "chase"},
 				 {"frame": "imp", "core": "none", "pattern": "chase"}],
@@ -295,11 +381,17 @@ static func road_waves(enemy_id: String) -> Array:
 ## maps onto the boss waiting at the end of the stage.
 static func road_hint(enemy_id: String) -> PackedStringArray:
 	match enemy_id:
-		"volt":
+		"volt", "volt_ii":
 			return PackedStringArray([
 				"雷の小鬼：落雷の小型版と雷の突進を使う",
 				"突進は攻撃で迎え撃つと止められる（ボスも同じ）",
 				"落雷は発動の瞬間に回避で抜ける練習を",
+			])
+		"gravia", "gravia_ii":
+			return PackedStringArray([
+				"重力の小鬼：瓦礫落下の小型版を放つ",
+				"落下は発動の瞬間に回避で抜ける練習を",
+				"ボスの瓦礫は空中で攻撃すると弾き返せる",
 			])
 		_:  # flame stages
 			return PackedStringArray([

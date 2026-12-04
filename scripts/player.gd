@@ -29,12 +29,18 @@ const SKILL_COOLDOWN := 1.1
 ## = same dash, but the trail stays as damaging fire zones;
 ## lightning = much faster, shorter cooldown, hits everything passed.
 const SKILL_SPECS := {
-	"flame_dash": {"speed": 21.0, "time": 0.30, "damage": 26.0, "cooldown": 1.1,
+	"flame_dash": {"kind": "dash", "speed": 21.0, "time": 0.30, "damage": 26.0, "cooldown": 1.1,
 		"color": Color(1.0, 0.45, 0.1), "trail": "fire", "multi": false},
-	"flame_dash_2": {"speed": 21.0, "time": 0.30, "damage": 26.0, "cooldown": 1.1,
+	"flame_dash_2": {"kind": "dash", "speed": 21.0, "time": 0.30, "damage": 26.0, "cooldown": 1.1,
 		"color": Color(1.0, 0.55, 0.15), "trail": "fire_zone", "multi": false},
-	"lightning_dash": {"speed": 36.0, "time": 0.17, "damage": 20.0, "cooldown": 0.65,
+	"lightning_dash": {"kind": "dash", "speed": 36.0, "time": 0.17, "damage": 20.0, "cooldown": 0.65,
 		"color": Color(0.45, 0.9, 1.0), "trail": "spark", "multi": true},
+	# Gravity skills are NOT dashes: the player stays put and looses
+	# an orb that drags enemies in, then bursts and throws them back.
+	"gravity_orb": {"kind": "orb", "speed": 13.0, "time": 1.1, "damage": 30.0, "cooldown": 1.6,
+		"color": Color(0.74, 0.36, 1.0), "radius": 3.2, "pull": 5.5},
+	"gravity_orb_2": {"kind": "orb", "speed": 14.0, "time": 1.35, "damage": 42.0, "cooldown": 1.5,
+		"color": Color(0.86, 0.48, 1.0), "radius": 3.9, "pull": 7.5},
 }
 const ARENA_RADIUS := 15.5
 const HURT_TIME := 0.22
@@ -62,6 +68,7 @@ var _dash_color := Color(1.0, 0.45, 0.1)
 var _dash_multi := false
 var _dash_hit_set: Dictionary = {}
 var _zones: Array = []  ## lingering fire zones {node, life, tick}
+var _orbs: Array = []  ## gravity orbs in flight {node, t, dir, spec}
 
 var _dodge_timer := 0.0
 var _dodge_cooldown := 0.0
@@ -300,9 +307,7 @@ func _physics_process(delta: float) -> void:
 
 	var input_dir := Vector2.ZERO
 	if input_enabled:
-		input_dir = Input.get_vector("move_left", "move_right", "move_forward", "move_back")
-		if touch_move.length() > 0.12:
-			input_dir = touch_move
+		input_dir = _read_input_dir()
 		if Input.is_action_just_pressed("attack"):
 			try_attack()
 		if Input.is_action_just_pressed("dodge"):
@@ -311,6 +316,8 @@ func _physics_process(delta: float) -> void:
 			try_skill_slot(0)
 		if Input.is_action_just_pressed("skill2"):
 			try_skill_slot(1)
+		if Input.is_action_just_pressed("skill3"):
+			try_skill_slot(2)
 
 	var move_dir := Vector3(input_dir.x, 0.0, input_dir.y)
 	if move_dir.length() > 1.0:
@@ -346,6 +353,7 @@ func _physics_process(delta: float) -> void:
 	_clamp_to_arena()
 	_update_trail(delta)
 	_update_zones(delta)
+	_update_orbs(delta)
 	_update_ghosts(delta)
 
 func _clamp_to_arena() -> void:
@@ -354,6 +362,49 @@ func _clamp_to_arena() -> void:
 	if p.length() > ARENA_RADIUS:
 		p = p.normalized() * ARENA_RADIUS
 		global_position = Vector3(arena_center.x + p.x, global_position.y, arena_center.z + p.z)
+
+# ---------------------------------------------------------------- aiming
+
+## The player's current directional input (keys / arrows / touch
+## stick), as a 2D vector in world XZ terms. Zero when neutral.
+func _read_input_dir() -> Vector2:
+	var v := Input.get_vector("move_left", "move_right", "move_forward", "move_back")
+	if touch_move.length() > 0.12:
+		v = touch_move
+	return v
+
+func _face_towards(world_dir: Vector3) -> void:
+	if world_dir.length() < 0.01:
+		return
+	_facing = atan2(world_dir.x, world_dir.z) + PI
+	rotation.y = _facing
+
+## Called at the start of EVERY swing (each combo stage re-aims):
+## a held direction turns the player that way before the blade
+## moves, so a strafing enemy can be tracked swing by swing. With
+## no direction held, a soft assist turns toward the nearest enemy
+## inside the front cone — deliberately capped by the cone, so it
+## never snaps the player around to something behind them.
+func _aim_for_swing() -> void:
+	var dir := _read_input_dir()
+	if dir.length() > 0.12:
+		_face_towards(Vector3(dir.x, 0.0, dir.y))
+		return
+	var forward := -global_transform.basis.z
+	forward.y = 0.0
+	forward = forward.normalized()
+	var best: Node3D = null
+	var best_d := ATTACK_RANGE + 0.6
+	for node in get_tree().get_nodes_in_group("hostile"):
+		if not is_instance_valid(node):
+			continue
+		var to: Vector3 = (node as Node3D).global_position - global_position
+		to.y = 0.0
+		if to.length() <= best_d and to.length() > 0.05 and forward.dot(to.normalized()) > 0.2:
+			best = node as Node3D
+			best_d = to.length()
+	if best != null:
+		_face_towards(best.global_position - global_position)
 
 # ---------------------------------------------------------------- combo
 
@@ -368,6 +419,7 @@ func try_attack() -> void:
 	_start_swing(1)
 
 func _start_swing(stage: int) -> void:
+	_aim_for_swing()  # every stage re-aims: input direction wins
 	_combo_stage = stage
 	_combo_t = 0.0
 	_combo_hit_done = false
@@ -405,12 +457,29 @@ func _apply_combo_hit(st: int) -> void:
 			if not hit_any:
 				hit_any = true
 				emit_signal("hit_connected", (node as Node3D).global_position + Vector3(0, 1.4, 0), st == 2)
+	# Reflectables (Gravia's thrown rubble): a swing that reaches one
+	# bats it back at the thrower. Wider reach and a looser cone than
+	# a body hit — the rubble is fast and mid-air.
+	for node in get_tree().get_nodes_in_group("reflectable"):
+		if not is_instance_valid(node):
+			continue
+		var to: Vector3 = (node as Node3D).global_position - global_position
+		to.y = 0.0
+		if to.length() <= ATTACK_RANGE + 0.6 and to.length() > 0.05 and forward.dot(to.normalized()) > 0.0:
+			if node.has_method("reflect"):
+				node.reflect()
+				emit_signal("hit_connected", (node as Node3D).global_position, st == 2)
 
 # ---------------------------------------------------------------- actions
 
 func try_dodge() -> void:
 	if not input_enabled or _dodge_cooldown > 0.0 or _skill_timer > 0.0 or hp <= 0.0:
 		return
+	# The roll goes where the input points, and the player FACES that
+	# way too, so attack -> dodge -> attack never breaks facing.
+	var dir := _read_input_dir()
+	if dir.length() > 0.12:
+		_face_towards(Vector3(dir.x, 0.0, dir.y))
 	_dodge_timer = DODGE_TIME
 	_dodge_cooldown = DODGE_COOLDOWN
 	_combo_stage = 0  # dodge cancels the swing
@@ -446,6 +515,12 @@ func _start_dash(skill_id: String) -> void:
 		return
 	var sp: Dictionary = SKILL_SPECS.get(skill_id, SKILL_SPECS["flame_dash"])
 	current_skill = skill_id
+	if String(sp.get("kind", "dash")) == "orb":
+		_skill_cooldown = float(sp["cooldown"])
+		_combo_stage = 0
+		_spawn_orb(sp)
+		emit_signal("skill_used")
+		return
 	_dash_speed = float(sp["speed"])
 	_dash_damage = float(sp["damage"])
 	_dash_trail = sp["trail"]
@@ -458,6 +533,89 @@ func _start_dash(skill_id: String) -> void:
 	_trail_timer = 0.0
 	_combo_stage = 0
 	emit_signal("skill_used")
+
+# ---------------------------------------------------------------- gravity orb
+
+## Gravity Orb: a slow sphere of bent space that travels forward,
+## dragging every enemy toward itself, then bursts — damage plus a
+## knockback shove. Deliberately NOT a dash: it rewards placement
+## and timing instead of movement.
+func _spawn_orb(sp: Dictionary) -> void:
+	var col: Color = sp["color"]
+	var node := Node3D.new()
+	var core := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 0.34
+	sm.height = 0.68
+	core.mesh = sm
+	var cm := StandardMaterial3D.new()
+	cm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	cm.albedo_color = col
+	cm.emission_enabled = true
+	cm.emission = col
+	cm.emission_energy_multiplier = 3.2
+	core.material_override = cm
+	node.add_child(core)
+	var shell := MeshInstance3D.new()
+	var shm := SphereMesh.new()
+	shm.radius = 0.62
+	shm.height = 1.24
+	shell.mesh = shm
+	var shmat := StandardMaterial3D.new()
+	shmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	shmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	shmat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	shmat.albedo_color = Color(col.r, col.g, col.b, 0.3)
+	shell.material_override = shmat
+	node.add_child(shell)
+	var light := OmniLight3D.new()
+	light.light_color = col
+	light.light_energy = 1.6
+	light.omni_range = 5.0
+	node.add_child(light)
+	get_parent().add_child(node)
+	var fwd := -global_transform.basis.z
+	fwd.y = 0.0
+	node.global_position = global_position + fwd.normalized() * 1.2 + Vector3(0, 1.2, 0)
+	_orbs.append({"node": node, "t": float(sp["time"]), "dir": fwd.normalized(), "spec": sp})
+
+func _update_orbs(delta: float) -> void:
+	for i in range(_orbs.size() - 1, -1, -1):
+		var e: Dictionary = _orbs[i]
+		var sp: Dictionary = e["spec"]
+		var n := e["node"] as Node3D
+		e["t"] = float(e["t"]) - delta
+		n.global_position += (e["dir"] as Vector3) * float(sp["speed"]) * delta
+		n.global_position.y = 1.2 + 0.15 * sin(Time.get_ticks_msec() * 0.006)
+		var radius := float(sp["radius"])
+		# Drag: everything hostile inside the radius slides toward
+		# the orb's centre (bosses included — mass is theatre here).
+		for node in get_tree().get_nodes_in_group("hostile"):
+			if not is_instance_valid(node):
+				continue
+			var nd := node as Node3D
+			var to: Vector3 = n.global_position - nd.global_position
+			to.y = 0.0
+			if to.length() <= radius and to.length() > 0.4:
+				nd.global_position += to.normalized() * float(sp["pull"]) * delta
+		if float(e["t"]) <= 0.0:
+			# Burst: damage and a shove away from the orb.
+			for node in get_tree().get_nodes_in_group("hostile"):
+				if not is_instance_valid(node):
+					continue
+				var nd := node as Node3D
+				var away: Vector3 = nd.global_position - n.global_position
+				away.y = 0.0
+				if away.length() <= radius + 0.4:
+					if nd.has_method("take_damage"):
+						nd.take_damage(float(sp["damage"]))
+					if away.length() > 0.05:
+						nd.global_position += away.normalized() * 1.3
+					emit_signal("hit_connected", nd.global_position + Vector3(0, 1.2, 0), true)
+			n.queue_free()
+			_orbs.remove_at(i)
+			continue
+		_orbs[i] = e
 
 func _update_skill_dash(delta: float) -> void:
 	# Damage hostiles touched during the dash. Single-hit skills stop

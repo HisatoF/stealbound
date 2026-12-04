@@ -18,6 +18,7 @@ signal phase_changed
 signal melee_struck(at: Vector3)
 signal charge_started
 signal charge_stopped
+signal rubble_reflected
 
 ## Ignis defaults, kept for compatibility with older callers/tests.
 const MAX_HP := 300.0
@@ -64,6 +65,8 @@ var _seq_e := 3
 var _has_charge := false
 var _charge_damage := 0.0
 var _charge_speed := 0.0
+var _hover := false  ## float frame: glides and bobs instead of stepping
+var _active_rubbles: Array = []
 
 var _state: int = State.INACTIVE
 var _skill_timer := 2.0  ## first skill comes a bit early so the loop is seen fast
@@ -169,6 +172,7 @@ func _apply_spec() -> void:
 	_has_charge = bool(spec.get("has_charge", false))
 	_charge_damage = float(spec.get("charge_damage", 0.0))
 	_charge_speed = float(spec.get("charge_speed", 0.0))
+	_hover = bool(spec.get("hover", false))
 	_body_color = spec.get("body_color", _body_color)
 
 func get_area_damage() -> float:
@@ -302,6 +306,15 @@ func _build_body_primitives(bulk: float, trim_mat: Material, eye_col: Color) -> 
 		tip_mat.emission_energy_multiplier = 3.2
 		_box(_head_p, Vector3(0.14, 0.14, 0.14), Vector3(0.37, 1.25, 0), tip_mat)
 		_box(_head_p, Vector3(0.14, 0.14, 0.14), Vector3(-0.37, 1.25, 0), tip_mat)
+	elif spec.get("core_id", "flame") == "gravity":
+		# A floating crystal shard above the brow (primitive fallback).
+		var cry_mat := StandardMaterial3D.new()
+		cry_mat.albedo_color = core_col
+		cry_mat.emission_enabled = true
+		cry_mat.emission = core_col
+		cry_mat.emission_energy_multiplier = 2.8
+		var cry := _box(_head_p, Vector3(0.2, 0.42, 0.2), Vector3(0, 0.95, 0), cry_mat)
+		cry.rotation = Vector3(0.3, 0.4, 0.3)
 	else:
 		_box(_head_p, Vector3(0.16, 0.5, 0.16), Vector3(0.3, 0.75, 0), trim_mat)  # horn
 
@@ -734,6 +747,7 @@ func _hide_skill_visuals() -> void:
 ## Called by main before this boss is freed on a battle change: the
 ## skill visuals are parented to the arena, not to the boss.
 func cleanup_visuals() -> void:
+	_dismiss_rubbles()
 	for n in [_telegraph_ring, _telegraph_inner, _telegraph_edge, _pillar, _bolt, _lane]:
 		if is_instance_valid(n) and (n as Node).get_parent() != null:
 			(n as Node).get_parent().remove_child(n)
@@ -981,18 +995,24 @@ func _fire_skill() -> void:
 	_telegraph_ring.visible = false
 	_telegraph_inner.visible = false
 	_telegraph_edge.visible = false
-	if _area_tag == "strike":
+	if _area_tag == "rubble":
+		# Gravity core: the telegraph marks where the thrown rubble
+		# will land. The damage (and its just-dodge judgement) happens
+		# at landing, via the rubble's own signal.
+		_spawn_rubble()
+	elif _area_tag == "strike":
 		_bolt.global_position = _telegraph_center + Vector3(0, 5.0, 0)
 		_bolt.visible = true
 		_bolt_timer = 0.22
 		if _arc_core != null:
 			_arc_core.restart()
+		emit_signal("skill_fired", _telegraph_center, _area_radius, _area_tag)
 	else:
 		_pillar.global_position = _telegraph_center + Vector3(0, 3.5, 0)
 		_pillar.visible = true
 		_pillar_timer = 0.35
+		emit_signal("skill_fired", _telegraph_center, _area_radius, _area_tag)
 	_state = State.CHASE
-	emit_signal("skill_fired", _telegraph_center, _area_radius, _area_tag)
 	if _seq_left > 1:
 		_seq_left -= 1
 		_seq_continue = true
@@ -1000,6 +1020,40 @@ func _fire_skill() -> void:
 	else:
 		_seq_left = 0
 		_skill_timer = _skill_interval_e if enraged else _skill_interval
+
+# ---------------------------------------------------------------- rubble (gravity core)
+
+## Gravia throws a chunk of the ruins themselves. It arcs to the
+## telegraphed point; the player can bat it back mid-flight.
+func _spawn_rubble() -> void:
+	var r := Rubble.new()
+	get_parent().add_child(r)
+	var from := global_position + Vector3(0, 3.1, 0) + -global_transform.basis.z * 0.6
+	r.setup(self, from, _telegraph_center)
+	r.landed.connect(_on_rubble_landed)
+	r.hit_boss.connect(_on_rubble_hit_boss)
+	_active_rubbles.append(r)
+
+func _on_rubble_landed(r: Rubble) -> void:
+	_active_rubbles.erase(r)
+	emit_signal("ground_slam", r.target_point)
+	emit_signal("skill_fired", r.target_point, _area_radius, "rubble_land")
+
+func _on_rubble_hit_boss(r: Rubble) -> void:
+	_active_rubbles.erase(r)
+	emit_signal("rubble_reflected")
+
+func get_active_rubble() -> Rubble:
+	for r in _active_rubbles:
+		if is_instance_valid(r):
+			return r
+	return null
+
+func _dismiss_rubbles() -> void:
+	for r in _active_rubbles:
+		if is_instance_valid(r):
+			(r as Rubble).dismiss()
+	_active_rubbles.clear()
 
 # ---------------------------------------------------------------- charge
 
@@ -1047,6 +1101,10 @@ func _process(delta: float) -> void:
 	var t_arm_r := Vector3(0.06 * sin(_time * 0.6), 0, -0.05)
 	var t_arm_l := Vector3(-0.06 * sin(_time * 0.6), 0, 0.05)
 	var t_rig_y := 0.05 * sin(_time * 0.9)
+	if _hover:
+		# Floating frame: the whole rig rides a slow gravity swell,
+		# in every state, instead of standing on the ground.
+		t_rig_y = 0.24 + 0.09 * sin(_time * 1.35)
 	var blend := 8.0
 	if not _core_exposed and hp > 0.0:
 		if _state == State.STAGGER:
@@ -1068,8 +1126,10 @@ func _process(delta: float) -> void:
 			t_arm_l.x = -s * 0.16
 			t_head.x = 0.04
 			blend = 12.0
+			if _hover:
+				t_rig_y = 0.24 + 0.07 * sin(_time * 1.35)  # glide, no footfalls
 			var down := s < -0.85
-			if down and not _was_step_down:
+			if down and not _was_step_down and not _hover:
 				emit_signal("stepped")
 			_was_step_down = down
 		"cast":
@@ -1192,6 +1252,7 @@ func take_damage(amount: float) -> void:
 	if hp <= 0.0:
 		active = false
 		_hide_skill_visuals()
+		_dismiss_rubbles()
 		_core_light.light_energy = 0.4
 		emit_signal("died")
 		# Collapse: fall over and sink.
