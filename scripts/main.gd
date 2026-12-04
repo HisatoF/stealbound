@@ -1,9 +1,14 @@
 class_name StealMain
 extends Node3D
-## STEALBOUND STEP1 prototype: the steal loop.
+## STEALBOUND prototype: the steal loop.
 ## One mid-boss (Ignis). Fulfill the disclosed condition (just-dodge the
 ## fire pillar inside its area x3) and finish him to steal Flame Dash.
 ## Kill him without the condition and the skill is lost for this run.
+##
+## Presentation follows the approved art direction: a dark navy night
+## ruin lit by a single strong attribute color (Ignis orange), a closer
+## combat camera, hitstop / shake / sparks, synthesized SFX, and the
+## steal moment played as light streaming from the core to the player.
 
 enum Phase { INTRO, BATTLE, WON, MISSED, DEAD }
 
@@ -12,6 +17,7 @@ const CONDITION_NEEDED := 3
 ## instant, or the dodge started within this window before it.
 const JUST_WINDOW_MSEC := 320
 const AREA_MARGIN := 0.4
+const CAMERA_OFFSET := Vector3(0, 11.0, 8.0)
 
 var phase: int = Phase.INTRO
 var counter_count := 0
@@ -20,12 +26,24 @@ var steal_ready := false
 var player: Player
 var boss: Boss
 var hud: HUD
+var sfx: SfxBank
 var _camera: Camera3D
 var _dummy: PracticeDummy
+
+var _trauma := 0.0
+var _ts_until := 0  ## msec until Engine.time_scale restores
+var _fire_light: OmniLight3D
+var _burst_sparks: GPUParticles3D
+var _burst_dust: GPUParticles3D
+var _burst_cyan: GPUParticles3D
+var _orbs: Array = []  ## steal light-stream orbs {node, t, from, ctrl}
 
 func _ready() -> void:
 	_build_environment()
 	_build_arena()
+	_build_fx()
+	sfx = SfxBank.new()
+	add_child(sfx)
 	player = Player.new()
 	player.position = Vector3(0, 0.1, 8)
 	add_child(player)
@@ -38,9 +56,9 @@ func _ready() -> void:
 	hud.player_ref = player
 
 	_camera = Camera3D.new()
-	_camera.fov = 50.0
+	_camera.fov = 52.0
 	add_child(_camera)
-	_camera.global_position = player.global_position + Vector3(0, 16, 10.5)
+	_camera.global_position = player.global_position + CAMERA_OFFSET
 	_camera.look_at(player.global_position + Vector3(0, 1, 0), Vector3.UP)
 
 	player.hp_changed.connect(func(c: float, m: float) -> void: hud.set_player_hp(c, m))
@@ -48,18 +66,130 @@ func _ready() -> void:
 	player.died.connect(_on_player_died)
 	boss.died.connect(_on_boss_died)
 	boss.skill_fired.connect(_on_boss_skill_fired)
+	boss.ground_slam.connect(_on_ground_slam)
+	boss.stepped.connect(_on_boss_stepped)
+	boss.phase_changed.connect(_on_boss_phase_changed)
+	player.swung.connect(func(stage: int) -> void: sfx.play(["swing", "swing2", "swing3"][stage - 1], -5.0))
+	player.hit_connected.connect(_on_player_hit_connected)
+	player.hurt.connect(func() -> void:
+		_add_shake(0.32)
+		sfx.play("hurt", -3.0))
+	player.skill_used.connect(func() -> void: sfx.play("dodge", -2.0, 1.35))
 	hud.start_pressed.connect(start_battle)
 	hud.restart_pressed.connect(func() -> void: get_tree().reload_current_scene())
 	hud.set_player_hp(player.hp, player.max_hp)
 	hud.set_boss_hp(boss.hp, Boss.MAX_HP)
 	hud.set_condition(0, CONDITION_NEEDED, false)
 
+func _exit_tree() -> void:
+	Engine.time_scale = 1.0
+
 func _process(delta: float) -> void:
+	if _ts_until > 0 and Time.get_ticks_msec() >= _ts_until:
+		_ts_until = 0
+		Engine.time_scale = 1.0
+	if _fire_light:
+		_fire_light.light_energy = maxf(0.0, _fire_light.light_energy - delta * 9.0)
+	_update_orbs(delta)
 	if _camera and player:
-		var target := player.global_position
-		var desired := target + Vector3(0, 16, 10.5)
+		var focus := player.global_position
+		if boss and boss.hp > 0.0 and phase != Phase.INTRO:
+			focus = player.global_position * 0.6 + boss.global_position * 0.4
+		focus.y = 0.0
+		var desired := focus + CAMERA_OFFSET
 		_camera.global_position = _camera.global_position.lerp(desired, 1.0 - pow(0.001, delta))
-		_camera.look_at(target + Vector3(0, 1, 0), Vector3.UP)
+		_trauma = maxf(0.0, _trauma - delta * 1.7)
+		if _trauma > 0.0:
+			var sh := _trauma * _trauma
+			_camera.global_position += Vector3(randf_range(-1, 1), randf_range(-0.7, 0.7), randf_range(-0.4, 0.4)) * sh * 0.55
+		_camera.look_at(focus + Vector3(0, 1.1, 0), Vector3.UP)
+
+# ---------------------------------------------------------------- juice
+
+func _add_shake(amount: float) -> void:
+	_trauma = minf(1.0, _trauma + amount)
+
+## Brief time warp (hitstop / slow motion), restored on real time.
+func _time_warp(scale: float, dur_ms: int) -> void:
+	var until := Time.get_ticks_msec() + dur_ms
+	if until >= _ts_until:
+		_ts_until = until
+		Engine.time_scale = scale
+
+func _build_fx() -> void:
+	_burst_sparks = _make_burst(Color(1.0, 0.62, 0.18), 26, 7.0, 0.09, -12.0)
+	_burst_dust = _make_burst(Color(0.45, 0.42, 0.5), 20, 4.0, 0.14, -3.0)
+	_burst_cyan = _make_burst(Color(0.3, 0.9, 1.0), 22, 5.5, 0.08, -6.0)
+	_fire_light = OmniLight3D.new()
+	_fire_light.light_color = Color(1.0, 0.45, 0.1)
+	_fire_light.light_energy = 0.0
+	_fire_light.omni_range = 11.0
+	add_child(_fire_light)
+
+func _make_burst(color: Color, count: int, speed: float, size: float, gravity: float) -> GPUParticles3D:
+	var p := GPUParticles3D.new()
+	p.amount = count
+	p.lifetime = 0.45
+	p.one_shot = true
+	p.explosiveness = 0.92
+	var pm := ParticleProcessMaterial.new()
+	pm.direction = Vector3(0, 1, 0)
+	pm.spread = 58.0
+	pm.initial_velocity_min = speed * 0.45
+	pm.initial_velocity_max = speed
+	pm.gravity = Vector3(0, gravity, 0)
+	pm.scale_min = 0.7
+	pm.scale_max = 1.3
+	pm.color = color
+	p.process_material = pm
+	var mesh := BoxMesh.new()
+	mesh.size = Vector3(size, size, size)
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.albedo_color = color
+	m.emission_enabled = true
+	m.emission = color
+	m.emission_energy_multiplier = 2.0
+	mesh.material = m
+	p.draw_pass_1 = mesh
+	p.emitting = false
+	add_child(p)
+	return p
+
+func _burst(p: GPUParticles3D, at: Vector3) -> void:
+	p.global_position = at
+	p.restart()
+
+func _flash_fire_light(at: Vector3, energy: float) -> void:
+	_fire_light.global_position = at
+	_fire_light.light_energy = energy
+
+func _on_player_hit_connected(at: Vector3, heavy: bool) -> void:
+	_burst(_burst_sparks, at)
+	if heavy:
+		_time_warp(0.03, 75)
+		_add_shake(0.2)
+		sfx.play("hit3", -2.0)
+	else:
+		_time_warp(0.05, 45)
+		_add_shake(0.07)
+		sfx.play("hit", -4.0)
+
+func _on_ground_slam(at: Vector3) -> void:
+	_burst(_burst_dust, at + Vector3(0, 0.3, 0))
+	_add_shake(0.2)
+	sfx.play("slam", -4.0)
+
+func _on_boss_stepped() -> void:
+	if player and boss and phase == Phase.BATTLE:
+		if player.global_position.distance_to(boss.global_position) < 11.0:
+			_add_shake(0.045)
+			sfx.play("step", -16.0)
+
+func _on_boss_phase_changed() -> void:
+	hud.banner("イグニスが怒りに燃える！", Color(1.0, 0.42, 0.25))
+	_add_shake(0.3)
+	sfx.play("enrage", -2.0)
 
 # ---------------------------------------------------------------- world
 
@@ -67,65 +197,179 @@ func _build_environment() -> void:
 	var we := WorldEnvironment.new()
 	var env := Environment.new()
 	env.background_mode = Environment.BG_COLOR
-	env.background_color = Color(0.05, 0.06, 0.09)
+	env.background_color = Color(0.012, 0.016, 0.04)
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color(0.55, 0.6, 0.7)
-	env.ambient_light_energy = 0.55
+	env.ambient_light_color = Color(0.32, 0.4, 0.62)
+	env.ambient_light_energy = 0.46
+	env.tonemap_mode = Environment.TONE_MAPPER_ACES
+	env.adjustment_enabled = true
+	env.adjustment_saturation = 1.12
+	env.adjustment_contrast = 1.06
+	env.fog_enabled = true
+	env.fog_light_color = Color(0.03, 0.04, 0.09)
+	env.fog_light_energy = 1.0
+	env.fog_density = 0.016
+	env.fog_sky_affect = 0.5
 	we.environment = env
 	add_child(we)
+	# Cold moonlight from above, warm rim from behind the boss.
 	var sun := DirectionalLight3D.new()
 	sun.rotation_degrees = Vector3(-52, -35, 0)
-	sun.light_energy = 1.15
+	sun.light_color = Color(0.55, 0.65, 1.0)
+	sun.light_energy = 0.7
 	sun.shadow_enabled = true
 	add_child(sun)
+	var rim := DirectionalLight3D.new()
+	rim.rotation_degrees = Vector3(-18, 145, 0)
+	rim.light_color = Color(1.0, 0.5, 0.2)
+	rim.light_energy = 0.35
+	rim.shadow_enabled = false
+	add_child(rim)
+
+func _stone_mat(color: Color, rough := 0.9) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.albedo_color = color
+	m.roughness = rough
+	return m
 
 func _build_arena() -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 20261204
 	var floor_body := StaticBody3D.new()
 	add_child(floor_body)
 	var floor_mesh := MeshInstance3D.new()
 	var fm := BoxMesh.new()
-	fm.size = Vector3(40, 1, 40)
+	fm.size = Vector3(46, 1, 46)
 	floor_mesh.mesh = fm
-	var floor_mat := StandardMaterial3D.new()
-	floor_mat.albedo_color = Color(0.16, 0.17, 0.2)
-	floor_mat.roughness = 0.95
-	floor_mesh.material_override = floor_mat
+	floor_mesh.material_override = _stone_mat(Color(0.045, 0.05, 0.075), 0.97)
 	floor_mesh.position.y = -0.5
 	floor_body.add_child(floor_mesh)
 	var floor_col := CollisionShape3D.new()
 	var fs := BoxShape3D.new()
-	fs.size = Vector3(40, 1, 40)
+	fs.size = Vector3(46, 1, 46)
 	floor_col.shape = fs
 	floor_col.position.y = -0.5
 	floor_body.add_child(floor_col)
 
-	# Arena disc.
+	# Arena disc: wet dark stone.
 	var disc := MeshInstance3D.new()
 	var dm := CylinderMesh.new()
 	dm.top_radius = 16.0
 	dm.bottom_radius = 16.0
 	dm.height = 0.06
 	disc.mesh = dm
-	var disc_mat := StandardMaterial3D.new()
-	disc_mat.albedo_color = Color(0.23, 0.2, 0.19)
-	disc_mat.roughness = 0.9
+	var disc_mat := _stone_mat(Color(0.085, 0.09, 0.12), 0.62)
+	disc_mat.metallic = 0.15
 	disc.material_override = disc_mat
 	disc.position.y = 0.03
 	add_child(disc)
 
-	# Pillars for depth perception.
-	var pillar_mat := StandardMaterial3D.new()
-	pillar_mat.albedo_color = Color(0.3, 0.29, 0.33)
-	pillar_mat.roughness = 0.85
+	# Glowing boundary ring: the sealed arena reads at a glance.
+	# (A squashed torus: a filled cylinder here would carpet the arena.)
+	var ring := MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = 15.3
+	tm.outer_radius = 15.9
+	tm.rings = 96
+	tm.ring_segments = 8
+	ring.mesh = tm
+	ring.scale.y = 0.1
+	var ring_mat := StandardMaterial3D.new()
+	ring_mat.albedo_color = Color(1.0, 0.42, 0.06)
+	ring_mat.emission_enabled = true
+	ring_mat.emission = Color(1.0, 0.38, 0.04)
+	ring_mat.emission_energy_multiplier = 0.55
+	ring.material_override = ring_mat
+	ring.position.y = 0.05
+	add_child(ring)
+
+	# Broken pillars at the corners, each ruined differently.
+	var pillar_mat := _stone_mat(Color(0.13, 0.14, 0.19), 0.88)
+	var pillar_mat2 := _stone_mat(Color(0.1, 0.11, 0.16), 0.92)
+	var heights := [5.5, 3.1, 6.4, 2.2]
+	var idx := 0
 	for sx in [-1.0, 1.0]:
 		for sz in [-1.0, 1.0]:
+			var h: float = heights[idx]
+			idx += 1
 			var p := MeshInstance3D.new()
 			var pm := BoxMesh.new()
-			pm.size = Vector3(1.4, 5.5, 1.4)
+			pm.size = Vector3(1.5, h, 1.5)
 			p.mesh = pm
-			p.material_override = pillar_mat
-			p.position = Vector3(sx * 12.5, 2.75, sz * 12.5)
+			p.material_override = pillar_mat if idx % 2 == 0 else pillar_mat2
+			p.position = Vector3(sx * 12.5, h * 0.5, sz * 12.5)
+			p.rotation.z = 0.05 * sx
+			p.rotation.y = rng.randf_range(-0.2, 0.2)
 			add_child(p)
+			# Capital / base rubble block.
+			var cap_block := MeshInstance3D.new()
+			var cb := BoxMesh.new()
+			cb.size = Vector3(1.9, 0.5, 1.9)
+			cap_block.mesh = cb
+			cap_block.material_override = pillar_mat2
+			cap_block.position = Vector3(sx * 12.5 + rng.randf_range(-0.7, 0.7), 0.25, sz * 12.5 + rng.randf_range(-0.7, 0.7))
+			cap_block.rotation.y = rng.randf_range(0.0, TAU)
+			add_child(cap_block)
+	# Two fallen pillars lying across the outer floor.
+	for spec in [[8.5, 11.5, 0.7], [-10.5, -8.0, -0.4]]:
+		var fp := MeshInstance3D.new()
+		var fpm := BoxMesh.new()
+		fpm.size = Vector3(1.4, 5.6, 1.4)
+		fp.mesh = fpm
+		fp.material_override = pillar_mat
+		fp.position = Vector3(spec[0], 0.72, spec[1])
+		fp.rotation = Vector3(0, spec[2], deg_to_rad(84.0))
+		add_child(fp)
+
+	# Rubble and cracked slabs scattered toward the edges.
+	for i in 30:
+		var r := MeshInstance3D.new()
+		var bm := BoxMesh.new()
+		var flat := i >= 22
+		if flat:
+			bm.size = Vector3(rng.randf_range(1.4, 2.4), 0.14, rng.randf_range(1.0, 1.8))
+		else:
+			var s := rng.randf_range(0.3, 1.3)
+			bm.size = Vector3(s, s * rng.randf_range(0.5, 0.9), s)
+		r.mesh = bm
+		r.material_override = pillar_mat if i % 2 == 0 else pillar_mat2
+		var ang := rng.randf_range(0.0, TAU)
+		var rad := rng.randf_range(9.5, 15.2) if flat else rng.randf_range(13.0, 20.0)
+		r.position = Vector3(cos(ang) * rad, bm.size.y * 0.5 + 0.02, sin(ang) * rad)
+		r.rotation.y = rng.randf_range(0.0, TAU)
+		if not flat:
+			r.rotation.z = rng.randf_range(-0.25, 0.25)
+		add_child(r)
+
+	# Drifting embers over the whole arena.
+	var embers := GPUParticles3D.new()
+	embers.amount = 90
+	embers.lifetime = 7.0
+	embers.preprocess = 7.0
+	var epm := ParticleProcessMaterial.new()
+	epm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+	epm.emission_box_extents = Vector3(17, 1.5, 17)
+	epm.direction = Vector3(0, 1, 0)
+	epm.spread = 22.0
+	epm.initial_velocity_min = 0.25
+	epm.initial_velocity_max = 0.6
+	epm.gravity = Vector3(0.12, 0.32, 0.05)
+	epm.scale_min = 0.6
+	epm.scale_max = 1.4
+	epm.color = Color(1.0, 0.5, 0.12)
+	embers.process_material = epm
+	var em := BoxMesh.new()
+	em.size = Vector3(0.05, 0.05, 0.05)
+	var emat := StandardMaterial3D.new()
+	emat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	emat.albedo_color = Color(1.0, 0.5, 0.12)
+	emat.emission_enabled = true
+	emat.emission = Color(1.0, 0.45, 0.08)
+	emat.emission_energy_multiplier = 2.4
+	em.material = emat
+	embers.draw_pass_1 = em
+	embers.position = Vector3(0, 0.6, 0)
+	add_child(embers)
 
 # ---------------------------------------------------------------- flow
 
@@ -140,6 +384,9 @@ func start_battle() -> void:
 func _on_boss_skill_fired(center: Vector3, radius: float) -> void:
 	if phase != Phase.BATTLE:
 		return
+	_flash_fire_light(center + Vector3(0, 1.6, 0), 3.4)
+	_add_shake(0.1)
+	sfx.play("pillar", -3.0)
 	var to: Vector3 = player.global_position - center
 	to.y = 0.0
 	var inside := to.length() <= radius + AREA_MARGIN
@@ -147,23 +394,32 @@ func _on_boss_skill_fired(center: Vector3, radius: float) -> void:
 		return
 	if player.is_invincible() or player.msec_since_dodge_start() <= JUST_WINDOW_MSEC:
 		# Just dodge through the pillar: progress the steal condition.
+		sfx.play("just", -1.0)
+		_time_warp(0.3, 260)  # a breath of slow motion sells the JUST
+		_burst(_burst_cyan, player.global_position + Vector3(0, 1.0, 0))
 		if not steal_ready:
 			counter_count = mini(counter_count + 1, CONDITION_NEEDED)
 			hud.set_condition(counter_count, CONDITION_NEEDED, steal_ready)
+			hud.pop_condition()
 			if counter_count >= CONDITION_NEEDED:
 				steal_ready = true
 				boss.set_core_exposed(true)
 				hud.set_condition(counter_count, CONDITION_NEEDED, true)
 				hud.banner("奪取可能！ コアが露出している！")
+				_flash_fire_light(boss.core_world_position(), 5.0)
 			else:
 				hud.banner("JUST! カウンター %d / %d" % [counter_count, CONDITION_NEEDED])
 	else:
 		player.take_damage(Boss.SKILL_DAMAGE)
 
 func _on_boss_died() -> void:
+	sfx.play("die", -1.0)
+	_add_shake(0.45)
 	if steal_ready:
 		phase = Phase.WON
 		player.unlock_skill()
+		_start_steal_fx(boss.core_world_position())
+		sfx.play("steal", -1.0)
 		hud.banner("スキル奪取！", Color(0.5, 1.0, 0.6))
 		_spawn_dummy()
 		hud.show_result("スキル奪取成功！\n\nフレイムダッシュ（ランクI）を奪った。\nQ キー／スキルボタンで発動できる。\n練習用ゴーレムを用意したので、試し斬りしてみよう。", true)
@@ -185,3 +441,49 @@ func _spawn_dummy() -> void:
 	_dummy = PracticeDummy.new()
 	_dummy.position = Vector3(5, 0, 2)
 	add_child(_dummy)
+
+# ---------------------------------------------------------------- steal FX
+
+## The key visual: light streams from the boss's core into the player.
+func _start_steal_fx(from: Vector3) -> void:
+	_flash_fire_light(from, 6.0)
+	for i in 16:
+		var orb := MeshInstance3D.new()
+		var sm := SphereMesh.new()
+		sm.radius = 0.09
+		sm.height = 0.18
+		orb.mesh = sm
+		var m := StandardMaterial3D.new()
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.albedo_color = Color(1.0, 0.55, 0.12)
+		m.emission_enabled = true
+		m.emission = Color(1.0, 0.45, 0.06)
+		m.emission_energy_multiplier = 3.5
+		orb.material_override = m
+		add_child(orb)
+		var start := from + Vector3(randf_range(-0.5, 0.5), randf_range(-0.5, 0.5), randf_range(-0.5, 0.5))
+		orb.global_position = start
+		_orbs.append({
+			"node": orb, "t": -0.05 * i, "from": start,
+			"ctrl": from + Vector3(randf_range(-2.5, 2.5), randf_range(1.0, 3.0), randf_range(-2.5, 2.5)),
+		})
+
+func _update_orbs(delta: float) -> void:
+	for i in range(_orbs.size() - 1, -1, -1):
+		var e: Dictionary = _orbs[i]
+		e["t"] = float(e["t"]) + delta / 0.55
+		var t := float(e["t"])
+		var n: MeshInstance3D = e["node"]
+		if t >= 1.0:
+			_burst(_burst_sparks, player.global_position + Vector3(0, 1.3, 0))
+			n.queue_free()
+			_orbs.remove_at(i)
+			continue
+		if t > 0.0:
+			var a: Vector3 = e["from"]
+			var b: Vector3 = e["ctrl"]
+			var c := player.global_position + Vector3(0, 1.3, 0)
+			n.global_position = a.lerp(b, t).lerp(b.lerp(c, t), t)
+			var s := 1.0 - 0.4 * t
+			n.scale = Vector3(s, s, s)
+		_orbs[i] = e

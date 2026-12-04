@@ -159,7 +159,7 @@ func _panel_box(title: String, title_color: Color) -> VBoxContainer:
 func _build_intro() -> void:
 	var vb := _panel_box("STEALBOUND — STEP1 プロトタイプ", Color(1.0, 0.85, 0.4))
 	_intro_panel = vb.get_parent().get_parent() as CenterContainer
-	var desc := _label("中ボス：炎の巨像 イグニス\n\n奪えるスキル：フレイムダッシュ（ランクI）\n奪取条件：炎柱の発動の瞬間、範囲の中でジャスト回避を決めろ ×3回\n\n条件を満たしてから倒せばスキルを奪える。\n満たさずに倒すと、その周回では二度と奪えない。\n\n操作：WASD 移動 ／ J・クリック 攻撃 ／ Space・右クリック 回避 ／ Q スキル（奪取後）", 17)
+	var desc := _label("中ボス：炎の巨像 イグニス\n\n奪えるスキル：フレイムダッシュ（ランクI）\n奪取条件：炎柱の発動の瞬間、範囲の中でジャスト回避を決めろ ×3回\n\n条件を満たしてから倒せばスキルを奪える。\n満たさずに倒すと、その周回では二度と奪えない。\nイグニスはHPが半分を切ると激化する。炎柱と連撃が苛烈になるぞ。\n\n操作：WASD 移動 ／ J・クリック 攻撃（連打で3段コンボ）／ Space・右クリック 回避 ／ Q スキル（奪取後）", 17)
 	vb.add_child(desc)
 	var btn := Button.new()
 	btn.text = "戦闘開始"
@@ -303,6 +303,17 @@ func set_condition(count: int, needed: int, ready: bool) -> void:
 		_condition_label.text = "奪取条件【ランクI】達成！\n★ 奪取可能 — コアが露出している\nとどめを刺せ！"
 	else:
 		_condition_label.text = "奪取条件【ランクI】\nフレイムダッシュ\n炎柱の瞬間、範囲内でジャスト回避\n進捗 %d / %d" % [count, needed]
+
+## Punchy feedback when the steal counter advances: the condition
+## panel pops and flashes so progress is felt, not just read.
+func pop_condition() -> void:
+	_condition_panel.pivot_offset = _condition_panel.size * 0.5
+	_condition_panel.scale = Vector2(1.16, 1.16)
+	_condition_panel.modulate = Color(1.7, 1.45, 0.8)
+	var tw := create_tween()
+	tw.set_parallel(true)
+	tw.tween_property(_condition_panel, "scale", Vector2.ONE, 0.26).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+	tw.tween_property(_condition_panel, "modulate", Color.WHITE, 0.3)
 
 func banner(text: String, color := Color(1.0, 0.85, 0.3)) -> void:
 	_banner.text = text

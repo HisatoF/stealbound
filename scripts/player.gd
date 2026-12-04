@@ -1,24 +1,36 @@
 class_name Player
 extends CharacterBody3D
-## Player character: move / melee attack / dodge (i-frames) / stolen skill.
-## Builds its own primitive meshes so the prototype needs no external assets.
+## Player character: move / 3-stage combo / dodge roll (i-frames) /
+## stolen skill. The body is a small node rig (hips, torso, head, arm
+## pivots, leg pivots, cape) posed procedurally every frame with
+## smoothed blending, so motion quality can be judged before real
+## model assets exist.
 
 signal hp_changed(current: float, maximum: float)
 signal died
 signal skill_used
+signal swung(stage: int)                 ## a combo swing started
+signal hit_connected(at: Vector3, heavy: bool)
+signal hurt
 
 const SPEED := 6.0
 const DODGE_SPEED := 17.0
 const DODGE_TIME := 0.22
 const DODGE_COOLDOWN := 0.55
-const ATTACK_DAMAGE := 12.0
-const ATTACK_RANGE := 2.4
-const ATTACK_COOLDOWN := 0.35
+const ATTACK_DAMAGE := 12.0  ## legacy single value; combo table below rules
+const ATTACK_RANGE := 2.5
 const SKILL_DAMAGE := 26.0
 const SKILL_SPEED := 21.0
 const SKILL_TIME := 0.30
 const SKILL_COOLDOWN := 1.1
 const ARENA_RADIUS := 15.5
+const HURT_TIME := 0.22
+
+## Combo table: duration / hit moment / damage / lunge speed per stage.
+const COMBO_DUR := [0.34, 0.34, 0.52]
+const COMBO_HIT_AT := [0.16, 0.16, 0.27]
+const COMBO_DMG := [10.0, 12.0, 20.0]
+const COMBO_LUNGE := [2.6, 2.6, 5.4]
 
 var max_hp := 100.0
 var hp := 100.0
@@ -29,23 +41,76 @@ var arena_center := Vector3.ZERO
 
 var _dodge_timer := 0.0
 var _dodge_cooldown := 0.0
-var _attack_cooldown := 0.0
-var _attack_flash := 0.0
 var _skill_timer := 0.0
 var _skill_cooldown := 0.0
 var _trail_timer := 0.0
 var _facing := 0.0  ## yaw radians
 var last_dodge_start_msec := -100000
 var _skill_hit_done := false
+var _hurt_t := 0.0
+var _planar_speed := 0.0
 
-var _body_mat: StandardMaterial3D
-var _sword: MeshInstance3D
+# Combo state.
+var _combo_stage := 0  ## 0 = not attacking, 1..3 = swing stage
+var _combo_t := 0.0
+var _combo_queued := false
+var _combo_hit_done := false
+var _attack_end_cooldown := 0.0
+
+# Rig nodes.
+var _rig: Node3D
+var _hips: Node3D
+var _torso: Node3D
+var _head: Node3D
+var _arm_r: Node3D
+var _arm_l: Node3D
+var _leg_l: Node3D
+var _leg_r: Node3D
+var _cape: MeshInstance3D
+var _torso_mat: StandardMaterial3D
+
+# Smoothed pose values.
+var _p_torso := Vector3.ZERO
+var _p_head := Vector3.ZERO
+var _p_arm_r := Vector3(0.15, 0, -0.12)
+var _p_arm_l := Vector3(0.15, 0, 0.12)
+var _p_leg_l := 0.0
+var _p_leg_r := 0.0
+var _p_hips_y := 0.92
+var _p_cape := 0.35
+
+var _run_phase := 0.0
+var _time := 0.0
+var _ghost_timer := 0.0
+var _ghosts: Array = []  ## [{node, life}]
 var _trail_parts: Array = []  ## [{node, life}]
 
 func _ready() -> void:
 	add_to_group("player")
 	_build_body()
 	hp = max_hp
+
+# ---------------------------------------------------------------- rig build
+
+func _mat(color: Color, rough := 0.6, emission := Color.BLACK, e_energy := 0.0) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.albedo_color = color
+	m.roughness = rough
+	if e_energy > 0.0:
+		m.emission_enabled = true
+		m.emission = emission
+		m.emission_energy_multiplier = e_energy
+	return m
+
+func _box(parent: Node, size: Vector3, pos: Vector3, mat: Material) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	var bm := BoxMesh.new()
+	bm.size = size
+	mi.mesh = bm
+	mi.material_override = mat
+	mi.position = pos
+	parent.add_child(mi)
+	return mi
 
 func _build_body() -> void:
 	var col := CollisionShape3D.new()
@@ -56,51 +121,95 @@ func _build_body() -> void:
 	col.position.y = 0.75
 	add_child(col)
 
-	_body_mat = StandardMaterial3D.new()
-	_body_mat.albedo_color = Color(0.25, 0.55, 0.95)
-	_body_mat.roughness = 0.5
-	var body := MeshInstance3D.new()
+	_rig = Node3D.new()
+	add_child(_rig)
+	_hips = Node3D.new()
+	_hips.position.y = 0.92
+	_rig.add_child(_hips)
+
+	var armor := _mat(Color(0.13, 0.17, 0.27), 0.45)
+	var armor_dark := _mat(Color(0.08, 0.1, 0.17), 0.6)
+	var cyan := _mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 2.6)
+
+	# Legs on hip pivots.
+	for side in [-1.0, 1.0]:
+		var pivot := Node3D.new()
+		pivot.position = Vector3(0.17 * side, 0.02, 0)
+		_hips.add_child(pivot)
+		_box(pivot, Vector3(0.22, 0.9, 0.24), Vector3(0, -0.45, 0), armor_dark)
+		_box(pivot, Vector3(0.24, 0.14, 0.34), Vector3(0, -0.88, -0.04), armor)
+		if side < 0.0:
+			_leg_l = pivot
+		else:
+			_leg_r = pivot
+
+	# Torso on its pivot.
+	_torso = Node3D.new()
+	_torso.position.y = 0.06
+	_hips.add_child(_torso)
+	_torso_mat = _mat(Color(0.16, 0.21, 0.33), 0.42)
+	var torso_mesh := MeshInstance3D.new()
 	var cap_mesh := CapsuleMesh.new()
-	cap_mesh.radius = 0.42
-	cap_mesh.height = 1.5
-	body.mesh = cap_mesh
-	body.material_override = _body_mat
-	body.position.y = 0.75
-	add_child(body)
+	cap_mesh.radius = 0.34
+	cap_mesh.height = 0.98
+	torso_mesh.mesh = cap_mesh
+	torso_mesh.material_override = _torso_mat
+	torso_mesh.position.y = 0.48
+	_torso.add_child(torso_mesh)
+	# Glowing chest slit (the hero's cyan accent).
+	_box(_torso, Vector3(0.3, 0.07, 0.05), Vector3(0, 0.62, -0.31), cyan)
+	# Cape behind the back.
+	_cape = _box(_torso, Vector3(0.66, 1.05, 0.07), Vector3(0, 0.28, 0.3), _mat(Color(0.04, 0.05, 0.09), 0.9))
+	_cape.rotation.x = 0.35
 
-	var head := MeshInstance3D.new()
+	# Head on its pivot.
+	_head = Node3D.new()
+	_head.position.y = 1.04
+	_torso.add_child(_head)
+	var head_mesh := MeshInstance3D.new()
 	var sphere := SphereMesh.new()
-	sphere.radius = 0.26
-	sphere.height = 0.52
-	head.mesh = sphere
-	var head_mat := StandardMaterial3D.new()
-	head_mat.albedo_color = Color(0.95, 0.85, 0.7)
-	head.material_override = head_mat
-	head.position.y = 1.72
-	add_child(head)
+	sphere.radius = 0.24
+	sphere.height = 0.48
+	head_mesh.mesh = sphere
+	head_mesh.material_override = armor_dark
+	head_mesh.position.y = 0.14
+	_head.add_child(head_mesh)
+	_box(_head, Vector3(0.3, 0.06, 0.05), Vector3(0, 0.16, -0.21), cyan)  # visor
 
-	# Sword: shown briefly on attack.
-	_sword = MeshInstance3D.new()
-	var sword_mesh := BoxMesh.new()
-	sword_mesh.size = Vector3(0.09, 0.09, 1.1)
-	_sword.mesh = sword_mesh
-	var sword_mat := StandardMaterial3D.new()
-	sword_mat.albedo_color = Color(0.9, 0.92, 0.95)
-	sword_mat.metallic = 0.7
-	sword_mat.roughness = 0.25
-	_sword.material_override = sword_mat
-	_sword.position = Vector3(0.45, 1.05, -0.7)
-	_sword.visible = false
-	add_child(_sword)
+	# Arms on shoulder pivots.
+	for side in [-1.0, 1.0]:
+		var pivot := Node3D.new()
+		pivot.position = Vector3(0.47 * side, 0.84, 0)
+		_torso.add_child(pivot)
+		_box(pivot, Vector3(0.19, 0.62, 0.19), Vector3(0, -0.28, 0), armor)
+		_box(pivot, Vector3(0.21, 0.16, 0.21), Vector3(0, 0.02, 0), armor_dark)  # pauldron
+		if side < 0.0:
+			_arm_l = pivot
+		else:
+			_arm_r = pivot
+
+	# Sword in the right hand.
+	var hand := Node3D.new()
+	hand.position = Vector3(0, -0.58, 0)
+	_arm_r.add_child(hand)
+	var sword_mat := _mat(Color(0.85, 0.9, 0.95), 0.22)
+	sword_mat.metallic = 0.75
+	var sword := MeshInstance3D.new()
+	var sm := BoxMesh.new()
+	sm.size = Vector3(0.07, 0.07, 1.05)
+	sword.mesh = sm
+	sword.material_override = sword_mat
+	sword.position = Vector3(0, 0, -0.5)
+	hand.add_child(sword)
+	_box(hand, Vector3(0.2, 0.05, 0.05), Vector3(0, 0, 0.04), cyan)  # guard glow
 
 # ---------------------------------------------------------------- movement
 
 func _physics_process(delta: float) -> void:
 	_dodge_cooldown = maxf(0.0, _dodge_cooldown - delta)
-	_attack_cooldown = maxf(0.0, _attack_cooldown - delta)
 	_skill_cooldown = maxf(0.0, _skill_cooldown - delta)
-	_attack_flash = maxf(0.0, _attack_flash - delta)
-	_sword.visible = _attack_flash > 0.0
+	_attack_end_cooldown = maxf(0.0, _attack_end_cooldown - delta)
+	_hurt_t = maxf(0.0, _hurt_t - delta)
 
 	var input_dir := Vector2.ZERO
 	if input_enabled:
@@ -117,9 +226,11 @@ func _physics_process(delta: float) -> void:
 	var move_dir := Vector3(input_dir.x, 0.0, input_dir.y)
 	if move_dir.length() > 1.0:
 		move_dir = move_dir.normalized()
-	if move_dir.length() > 0.05 and _skill_timer <= 0.0:
+	if move_dir.length() > 0.05 and _skill_timer <= 0.0 and _dodge_timer <= 0.0:
 		_facing = lerp_angle(_facing, atan2(move_dir.x, move_dir.z) + PI, 1.0 - pow(0.0001, delta))
 	rotation.y = _facing
+
+	_update_combo(delta)
 
 	var planar := Vector3.ZERO
 	if _skill_timer > 0.0:
@@ -131,13 +242,21 @@ func _physics_process(delta: float) -> void:
 		planar = -global_transform.basis.z * DODGE_SPEED
 		if move_dir.length() > 0.05:
 			planar = move_dir * DODGE_SPEED
+	elif _combo_stage > 0:
+		# Root motion: a step-in during the strike window.
+		var st := _combo_stage - 1
+		var tw: float = COMBO_HIT_AT[st]
+		if _combo_t >= tw - 0.05 and _combo_t <= tw + 0.13:
+			planar = -global_transform.basis.z * COMBO_LUNGE[st]
 	else:
 		planar = move_dir * SPEED
+	_planar_speed = planar.length()
 
 	velocity = Vector3(planar.x, -9.8 if not is_on_floor() else 0.0, planar.z)
 	move_and_slide()
 	_clamp_to_arena()
 	_update_trail(delta)
+	_update_ghosts(delta)
 
 func _clamp_to_arena() -> void:
 	var p := global_position - arena_center
@@ -146,29 +265,67 @@ func _clamp_to_arena() -> void:
 		p = p.normalized() * ARENA_RADIUS
 		global_position = Vector3(arena_center.x + p.x, global_position.y, arena_center.z + p.z)
 
-# ---------------------------------------------------------------- actions
+# ---------------------------------------------------------------- combo
 
 func try_attack() -> void:
-	if not input_enabled or _attack_cooldown > 0.0 or _dodge_timer > 0.0 or _skill_timer > 0.0:
+	if not input_enabled or _dodge_timer > 0.0 or _skill_timer > 0.0 or hp <= 0.0:
 		return
-	_attack_cooldown = ATTACK_COOLDOWN
-	_attack_flash = 0.15
-	# Hit everything hostile in front within range (distance-based, prototype).
+	if _combo_stage > 0:
+		_combo_queued = true  # buffered: chain into the next stage
+		return
+	if _attack_end_cooldown > 0.0:
+		return
+	_start_swing(1)
+
+func _start_swing(stage: int) -> void:
+	_combo_stage = stage
+	_combo_t = 0.0
+	_combo_hit_done = false
+	_combo_queued = false
+	emit_signal("swung", stage)
+
+func _update_combo(delta: float) -> void:
+	if _combo_stage <= 0:
+		return
+	_combo_t += delta
+	var st := _combo_stage - 1
+	if not _combo_hit_done and _combo_t >= COMBO_HIT_AT[st]:
+		_combo_hit_done = true
+		_apply_combo_hit(st)
+	if _combo_t >= COMBO_DUR[st]:
+		if _combo_queued and _combo_stage < 3:
+			_start_swing(_combo_stage + 1)
+		else:
+			_combo_stage = 0
+			_combo_t = 0.0
+			_combo_queued = false
+			_attack_end_cooldown = 0.14
+
+func _apply_combo_hit(st: int) -> void:
 	var forward := -global_transform.basis.z
+	var hit_any := false
 	for node in get_tree().get_nodes_in_group("hostile"):
 		if not is_instance_valid(node):
 			continue
 		var to: Vector3 = (node as Node3D).global_position - global_position
 		to.y = 0.0
-		if to.length() <= ATTACK_RANGE and forward.dot(to.normalized()) > 0.35:
+		if to.length() <= ATTACK_RANGE and forward.dot(to.normalized()) > 0.2:
 			if node.has_method("take_damage"):
-				node.take_damage(ATTACK_DAMAGE)
+				node.take_damage(COMBO_DMG[st])
+			if not hit_any:
+				hit_any = true
+				emit_signal("hit_connected", (node as Node3D).global_position + Vector3(0, 1.4, 0), st == 2)
+
+# ---------------------------------------------------------------- actions
 
 func try_dodge() -> void:
-	if not input_enabled or _dodge_cooldown > 0.0 or _skill_timer > 0.0:
+	if not input_enabled or _dodge_cooldown > 0.0 or _skill_timer > 0.0 or hp <= 0.0:
 		return
 	_dodge_timer = DODGE_TIME
 	_dodge_cooldown = DODGE_COOLDOWN
+	_combo_stage = 0  # dodge cancels the swing
+	_combo_queued = false
+	_ghost_timer = 0.0
 	last_dodge_start_msec = Time.get_ticks_msec()
 
 func is_invincible() -> bool:
@@ -187,6 +344,7 @@ func try_skill() -> void:
 	_skill_cooldown = SKILL_COOLDOWN
 	_skill_hit_done = false
 	_trail_timer = 0.0
+	_combo_stage = 0
 	emit_signal("skill_used")
 
 func _update_skill_dash(delta: float) -> void:
@@ -200,6 +358,7 @@ func _update_skill_dash(delta: float) -> void:
 			if to.length() <= 1.9:
 				if node.has_method("take_damage"):
 					node.take_damage(SKILL_DAMAGE)
+				emit_signal("hit_connected", (node as Node3D).global_position + Vector3(0, 1.2, 0), true)
 				_skill_hit_done = true
 	# Spawn fire trail pieces.
 	_trail_timer -= delta
@@ -233,6 +392,186 @@ func _update_trail(delta: float) -> void:
 			n.scale = Vector3(s, s, s)
 			_trail_parts[i] = e
 
+# ---------------------------------------------------------------- ghosts (dodge afterimages)
+
+func _spawn_ghost() -> void:
+	var g := MeshInstance3D.new()
+	var cm := CapsuleMesh.new()
+	cm.radius = 0.36
+	cm.height = 1.3
+	g.mesh = cm
+	var m := StandardMaterial3D.new()
+	m.albedo_color = Color(0.35, 0.75, 1.0, 0.4)
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	g.material_override = m
+	get_parent().add_child(g)
+	g.global_position = global_position + Vector3(0, 0.85, 0)
+	g.rotation.y = _facing
+	_ghosts.append({"node": g, "life": 0.3})
+
+func _update_ghosts(delta: float) -> void:
+	if _dodge_timer > 0.0:
+		_ghost_timer -= delta
+		if _ghost_timer <= 0.0:
+			_ghost_timer = 0.055
+			_spawn_ghost()
+	for i in range(_ghosts.size() - 1, -1, -1):
+		var e: Dictionary = _ghosts[i]
+		e["life"] = float(e["life"]) - delta
+		var n: MeshInstance3D = e["node"]
+		if float(e["life"]) <= 0.0:
+			n.queue_free()
+			_ghosts.remove_at(i)
+		else:
+			var m := n.material_override as StandardMaterial3D
+			var c := m.albedo_color
+			c.a = 0.4 * clampf(float(e["life"]) / 0.3, 0.0, 1.0)
+			m.albedo_color = c
+			_ghosts[i] = e
+
+# ---------------------------------------------------------------- motion
+
+func motion_state() -> String:
+	if hp <= 0.0:
+		return "dead"
+	if _skill_timer > 0.0:
+		return "skill"
+	if _dodge_timer > 0.0:
+		return "dodge"
+	if _combo_stage > 0:
+		return "attack"
+	if _hurt_t > 0.0:
+		return "hurt"
+	if _planar_speed > 0.6:
+		return "run"
+	return "idle"
+
+func _process(delta: float) -> void:
+	_time += delta
+	# Targets start at the neutral pose each frame.
+	var t_torso := Vector3(0.03 * sin(_time * 1.8), 0.0, 0.0)
+	var t_head := Vector3.ZERO
+	var t_arm_r := Vector3(0.15 + 0.04 * sin(_time * 1.8), 0, -0.12)
+	var t_arm_l := Vector3(0.15 - 0.04 * sin(_time * 1.8), 0, 0.12)
+	var t_leg_l := 0.0
+	var t_leg_r := 0.0
+	var t_hips_y := 0.92 + 0.015 * sin(_time * 1.8)
+	var t_cape := 0.35
+	var rig_rot_x := 0.0
+	var rig_y := 0.0
+	var blend := 14.0
+
+	var state := motion_state()
+	match state:
+		"run":
+			_run_phase += delta * _planar_speed * 1.55
+			var s := sin(_run_phase)
+			t_leg_l = s * 0.68
+			t_leg_r = -s * 0.68
+			t_arm_l.x = 0.15 + s * 0.5
+			t_arm_r.x = 0.15 - s * 0.32
+			t_torso.x = 0.17
+			t_hips_y = 0.9 + absf(cos(_run_phase)) * 0.05
+			t_cape = 0.55 + 0.12 * sin(_run_phase * 2.0)
+			blend = 18.0
+		"attack":
+			var pose := _combo_pose()
+			t_arm_r = pose["arm_r"]
+			t_torso = pose["torso"]
+			t_arm_l = pose["arm_l"]
+			t_cape = 0.5
+			blend = 34.0
+		"dodge":
+			var q := 1.0 - clampf(_dodge_timer / DODGE_TIME, 0.0, 1.0)
+			var e := q * q * (3.0 - 2.0 * q)  # smoothstep tumble
+			rig_rot_x = -TAU * e
+			rig_y = -0.3 * sin(PI * q)
+			t_arm_r.x = 0.9
+			t_arm_l.x = 0.9
+			t_leg_l = 0.5
+			t_leg_r = 0.3
+			blend = 30.0
+		"skill":
+			t_torso.x = 0.52
+			t_arm_r = Vector3(1.55, 0, -0.1)
+			t_arm_l = Vector3(-0.7, 0, 0.5)
+			t_leg_l = 0.55
+			t_leg_r = -0.4
+			t_cape = 1.0
+			blend = 26.0
+		"hurt":
+			var f := clampf(_hurt_t / HURT_TIME, 0.0, 1.0)
+			rig_rot_x = 0.3 * f
+			t_head.x = 0.42 * f
+			t_arm_r.x = 0.15 - 0.5 * f
+			t_arm_l.x = 0.15 - 0.5 * f
+			blend = 30.0
+		"dead":
+			rig_rot_x = 0.0
+			t_torso.x = 0.25
+			blend = 6.0
+
+	_rig.rotation.x = rig_rot_x
+	_rig.position.y = rig_y
+	var w := clampf(delta * blend, 0.0, 1.0)
+	_p_torso = Vector3(lerp_angle(_p_torso.x, t_torso.x, w), lerp_angle(_p_torso.y, t_torso.y, w), lerp_angle(_p_torso.z, t_torso.z, w))
+	_p_head = Vector3(lerp_angle(_p_head.x, t_head.x, w), lerp_angle(_p_head.y, t_head.y, w), lerp_angle(_p_head.z, t_head.z, w))
+	_p_arm_r = Vector3(lerp_angle(_p_arm_r.x, t_arm_r.x, w), lerp_angle(_p_arm_r.y, t_arm_r.y, w), lerp_angle(_p_arm_r.z, t_arm_r.z, w))
+	_p_arm_l = Vector3(lerp_angle(_p_arm_l.x, t_arm_l.x, w), lerp_angle(_p_arm_l.y, t_arm_l.y, w), lerp_angle(_p_arm_l.z, t_arm_l.z, w))
+	_p_leg_l = lerp_angle(_p_leg_l, t_leg_l, w)
+	_p_leg_r = lerp_angle(_p_leg_r, t_leg_r, w)
+	_p_hips_y = lerpf(_p_hips_y, t_hips_y, w)
+	_p_cape = lerpf(_p_cape, t_cape, w)
+	_torso.rotation = _p_torso
+	_head.rotation = _p_head
+	_arm_r.rotation = _p_arm_r
+	_arm_l.rotation = _p_arm_l
+	_leg_l.rotation.x = _p_leg_l
+	_leg_r.rotation.x = _p_leg_r
+	_hips.position.y = _p_hips_y
+	_cape.rotation.x = _p_cape
+
+## Keyframed poses per combo stage: windup -> strike, eased by phase.
+func _combo_pose() -> Dictionary:
+	var st := _combo_stage - 1
+	var dur: float = COMBO_DUR[st]
+	var p := clampf(_combo_t / dur, 0.0, 1.0)
+	# (arm_r, torso) at windup and at strike for each stage.
+	var windup := [
+		{"arm_r": Vector3(1.1, 0, -1.05), "torso": Vector3(0.05, -0.55, 0)},
+		{"arm_r": Vector3(1.5, 0, 0.6), "torso": Vector3(0.12, 0.5, 0)},
+		{"arm_r": Vector3(2.95, 0, -0.15), "torso": Vector3(-0.3, -0.2, 0)},
+	]
+	var strike := [
+		{"arm_r": Vector3(1.5, 0, 0.55), "torso": Vector3(0.12, 0.5, 0)},
+		{"arm_r": Vector3(1.0, 0, -1.05), "torso": Vector3(0.05, -0.55, 0)},
+		{"arm_r": Vector3(0.15, 0, 0.0), "torso": Vector3(0.55, 0.1, 0)},
+	]
+	var wu: Dictionary = windup[st]
+	var sk: Dictionary = strike[st]
+	var neutral_arm := Vector3(0.15, 0, -0.12)
+	var neutral_torso := Vector3.ZERO
+	var arm: Vector3
+	var torso: Vector3
+	var w_frac := 0.45 if st == 2 else 0.38
+	if p < w_frac:
+		var k := 1.0 - pow(1.0 - p / w_frac, 3.0)  # ease-out into anticipation
+		arm = neutral_arm.lerp(wu["arm_r"], k)
+		torso = neutral_torso.lerp(wu["torso"], k)
+	elif p < w_frac + 0.27:
+		var k := (p - w_frac) / 0.27
+		k = k * k  # accelerating strike
+		arm = (wu["arm_r"] as Vector3).lerp(sk["arm_r"], k)
+		torso = (wu["torso"] as Vector3).lerp(sk["torso"], k)
+	else:
+		var k := clampf((p - w_frac - 0.27) / (1.0 - w_frac - 0.27), 0.0, 1.0)
+		k = 1.0 - pow(1.0 - k, 2.0)
+		arm = (sk["arm_r"] as Vector3).lerp(neutral_arm, k)
+		torso = (sk["torso"] as Vector3).lerp(neutral_torso, k)
+	var arm_l := Vector3(0.3, 0, 0.35).lerp(Vector3(-0.4, 0, 0.6), sin(PI * p))
+	return {"arm_r": arm, "torso": torso, "arm_l": arm_l}
+
 # ---------------------------------------------------------------- damage
 
 func take_damage(amount: float) -> void:
@@ -240,10 +579,12 @@ func take_damage(amount: float) -> void:
 		return
 	hp = maxf(0.0, hp - amount)
 	emit_signal("hp_changed", hp, max_hp)
-	_body_mat.albedo_color = Color(0.95, 0.35, 0.3)
+	_hurt_t = HURT_TIME
+	emit_signal("hurt")
+	_torso_mat.albedo_color = Color(0.9, 0.35, 0.3)
 	var tw := create_tween()
 	tw.tween_interval(0.09)
-	tw.tween_callback(func() -> void: _body_mat.albedo_color = Color(0.25, 0.55, 0.95))
+	tw.tween_callback(func() -> void: _torso_mat.albedo_color = Color(0.16, 0.21, 0.33))
 	if hp <= 0.0:
 		emit_signal("died")
 
