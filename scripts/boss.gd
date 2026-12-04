@@ -110,9 +110,13 @@ var _telegraph_ring: MeshInstance3D
 var _telegraph_inner: MeshInstance3D
 var _telegraph_edge: MeshInstance3D
 var _pillar: MeshInstance3D
+var _pillar_mat: ShaderMaterial
 var _pillar_timer := 0.0
 var _bolt: Node3D
 var _bolt_timer := 0.0
+var _bolt_core_mat: StandardMaterial3D
+var _bolt_glow_mat: StandardMaterial3D
+var _shards: Array = []  ## core-shatter debris {node, vel, spin, t}
 var _lane: MeshInstance3D
 var _core_exposed := false
 var _core_dead := false  ## missed-steal death: the core went dark
@@ -494,17 +498,16 @@ func _attach_model(model_id: String, trim_col: Color, core_col: Color, eye_col: 
 		n.transform = Transform3D.IDENTITY
 	root.free()
 
-	# Stone is the shared body material (so the hit flash still
-	# works); it just gains the procedural grain on this path.
-	_ensure_noise()
-	_body_mat.albedo_texture = _noise_albedo
-	_body_mat.normal_enabled = true
-	_body_mat.normal_texture = _noise_normal
-	_body_mat.normal_scale = 0.55
-	_body_mat.roughness = 0.94
+	# Baked PBR sets (v8, TexLib): Blender-baked stone / metal /
+	# cloth / leather replace the runtime noise grain. The body
+	# material stays a private duplicate so the hit flash can keep
+	# driving its albedo colour.
+	_body_mat = TexLib.pbr("stone", _body_color, 0.0, 1.0, 0.9).duplicate() as StandardMaterial3D
 
-	var dark_mat := _textured_mat(trim_col, 0.95)
-	var metal_mat := _textured_mat(trim_col.lerp(Color(0.5, 0.53, 0.62), 0.55), 0.42, 0.85, 0.3)
+	var dark_mat := TexLib.pbr("stone", trim_col, 0.0, 1.0, 0.8).duplicate() as StandardMaterial3D
+	var metal_mat := TexLib.pbr("metal", trim_col.lerp(Color(0.62, 0.66, 0.75), 0.6)).duplicate() as StandardMaterial3D
+	var cloth_mat := TexLib.pbr("cloth", trim_col.lerp(Color(0.30, 0.36, 0.58), 0.45)).duplicate() as StandardMaterial3D
+	var leather_mat := TexLib.pbr("leather", Color(0.92, 0.74, 0.55)).duplicate() as StandardMaterial3D
 	var eye_mat := StandardMaterial3D.new()
 	eye_mat.albedo_color = eye_col
 	eye_mat.emission_enabled = true
@@ -515,11 +518,11 @@ func _attach_model(model_id: String, trim_col: Color, core_col: Color, eye_col: 
 	glow_mat.emission_enabled = true
 	glow_mat.emission = core_col
 	glow_mat.emission_energy_multiplier = 2.2
-	# Red-hot metal (flame core heating its armour from inside): dark
-	# iron whose emission is broken into patches by the heat noise.
+	# Red-hot metal (flame core heating its armour from inside):
+	# the baked metal set underneath, its emission broken into
+	# mottled hot patches by the heat-noise texture.
 	_ensure_heat()
-	var hot_mat := _textured_mat(Color(0.30, 0.075, 0.025), 0.55, 0.25, 0.35)
-	hot_mat.albedo_texture = _heat_tex
+	var hot_mat := TexLib.pbr("metal", Color(0.62, 0.20, 0.08)).duplicate() as StandardMaterial3D
 	hot_mat.emission_enabled = true
 	hot_mat.emission = Color(1.0, 0.24, 0.02)
 	hot_mat.emission_energy_multiplier = 1.6
@@ -528,11 +531,13 @@ func _attach_model(model_id: String, trim_col: Color, core_col: Color, eye_col: 
 		{"mat": dark_mat, "base": dark_mat.albedo_color},
 		{"mat": metal_mat, "base": metal_mat.albedo_color},
 		{"mat": hot_mat, "base": hot_mat.albedo_color},
+		{"mat": cloth_mat, "base": cloth_mat.albedo_color},
+		{"mat": leather_mat, "base": leather_mat.albedo_color},
 	]
 	var mats := {
 		"stone": _body_mat, "dark": dark_mat, "metal": metal_mat,
 		"core": _core_mat, "eye": eye_mat, "glow": glow_mat,
-		"hot": hot_mat,
+		"hot": hot_mat, "cloth": cloth_mat, "leather": leather_mat,
 	}
 	_body_p.add_child(parts["Body"])
 	_head_p.add_child(parts["Head"])
@@ -579,6 +584,10 @@ func _map_model_materials(node: Node, mats: Dictionary) -> void:
 					repl = mats["hot"]
 				elif key.begins_with("Metal"):
 					repl = mats["metal"]
+				elif key.begins_with("Cloth"):
+					repl = mats["cloth"]
+				elif key.begins_with("Leather"):
+					repl = mats["leather"]
 				elif key.begins_with("StoneDark"):
 					repl = mats["dark"]
 				elif key.begins_with("Stone"):
@@ -660,56 +669,44 @@ func _build_skill_visuals() -> void:
 	_telegraph_edge.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_telegraph_edge.visible = false
 
-	# Fire pillar shown at the moment of firing (flame core).
-	var pillar_mat := StandardMaterial3D.new()
-	pillar_mat.albedo_color = Color(1, 0.5, 0.08, 0.8)
-	pillar_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	pillar_mat.emission_enabled = true
-	pillar_mat.emission = Color(1, 0.4, 0.04)
-	pillar_mat.emission_energy_multiplier = 3.0
+	# Fire pillar shown at the moment of firing (flame core):
+	# a shader column of rising, churning flame with a white-hot
+	# heart (v8) instead of the old flat emissive cylinder.
+	_pillar_mat = ShaderMaterial.new()
+	_pillar_mat.shader = _flame_shader()
 	_pillar = MeshInstance3D.new()
 	var pm := CylinderMesh.new()
-	pm.top_radius = _area_radius
+	pm.top_radius = _area_radius * 0.92
 	pm.bottom_radius = _area_radius
 	pm.height = 7.0
+	pm.cap_top = false
+	pm.cap_bottom = false
+	pm.radial_segments = 24
 	_pillar.mesh = pm
-	_pillar.material_override = pillar_mat
+	_pillar.material_override = _pillar_mat
+	_pillar.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_pillar.visible = false
 
-	# Lightning bolt (lightning core): a white-hot thin bolt inside a
-	# wider cyan sheath, shown for a blink at the firing instant.
+	# Lightning bolt (lightning core): jagged ribbon arcs with
+	# branches, regenerated at every strike (v8) -- the smooth
+	# cylinder "sheath" of the old build never read as lightning.
 	_bolt = Node3D.new()
 	_bolt.visible = false
-	var bolt_core_mat := StandardMaterial3D.new()
-	bolt_core_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	bolt_core_mat.albedo_color = Color(0.95, 1.0, 1.0, 0.95)
-	bolt_core_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	bolt_core_mat.emission_enabled = true
-	bolt_core_mat.emission = Color(0.9, 0.98, 1.0)
-	bolt_core_mat.emission_energy_multiplier = 4.0
-	var bolt_core := MeshInstance3D.new()
-	var bcm := CylinderMesh.new()
-	bcm.top_radius = 0.32
-	bcm.bottom_radius = 0.5
-	bcm.height = 10.0
-	bolt_core.mesh = bcm
-	bolt_core.material_override = bolt_core_mat
-	bolt_core.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_bolt.add_child(bolt_core)
-	var bolt_glow_mat := StandardMaterial3D.new()
-	bolt_glow_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	bolt_glow_mat.albedo_color = Color(0.4, 0.85, 1.0, 0.3)
-	bolt_glow_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	bolt_glow_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
-	var bolt_glow := MeshInstance3D.new()
-	var bgm := CylinderMesh.new()
-	bgm.top_radius = 1.05
-	bgm.bottom_radius = 1.3
-	bgm.height = 10.0
-	bolt_glow.mesh = bgm
-	bolt_glow.material_override = bolt_glow_mat
-	bolt_glow.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	_bolt.add_child(bolt_glow)
+	_bolt_core_mat = StandardMaterial3D.new()
+	_bolt_core_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_bolt_core_mat.albedo_color = Color(0.95, 1.0, 1.0, 0.95)
+	_bolt_core_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_bolt_core_mat.emission_enabled = true
+	_bolt_core_mat.emission = Color(0.9, 0.98, 1.0)
+	_bolt_core_mat.emission_energy_multiplier = 4.0
+	_bolt_core_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	_bolt_glow_mat = StandardMaterial3D.new()
+	_bolt_glow_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_bolt_glow_mat.albedo_color = Color(0.4, 0.85, 1.0, 0.3)
+	_bolt_glow_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_bolt_glow_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	_bolt_glow_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	_regenerate_bolt()
 
 	# Charge lane: a glowing strip on the ground during the windup, so
 	# the charge line can be read and sidestepped (or intercepted).
@@ -744,10 +741,160 @@ func _hide_skill_visuals() -> void:
 	_bolt.visible = false
 	_lane.visible = false
 
+## The flame-pillar shader: two octaves of value noise scrolling
+## upward make the column churn and rise; the heart of the column
+## (high noise, low height) burns near-white. Alpha comes from the
+## noise body, so the silhouette flickers instead of ending at a
+## hard cylinder wall. Heat shimmer on the air around it would need
+## a screen-space refraction pass the Compatibility renderer does
+## not offer; the churning silhouette is the approximation.
+func _flame_shader() -> Shader:
+	var sh := Shader.new()
+	sh.code = """
+shader_type spatial;
+render_mode unshaded, blend_add, depth_draw_never, cull_disabled;
+uniform vec4 hot : source_color = vec4(1.0, 0.40, 0.05, 1.0);
+uniform vec4 heart : source_color = vec4(1.0, 0.86, 0.50, 1.0);
+uniform float intensity = 1.0;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vnoise(vec2 p) {
+	vec2 i = floor(p);
+	vec2 f = fract(p);
+	f = f * f * (3.0 - 2.0 * f);
+	return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+		mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+void fragment() {
+	float rise = TIME * 1.9;
+	float n = vnoise(vec2(UV.x * 9.0, UV.y * 3.5 - rise)) * 0.62
+		+ vnoise(vec2(UV.x * 23.0 + 7.0, UV.y * 8.0 - rise * 1.9)) * 0.38;
+	float body = smoothstep(0.24, 0.80, n + 0.22);
+	float vert = smoothstep(0.0, 0.16, UV.y) * smoothstep(1.0, 0.80, UV.y);
+	float a = body * vert * intensity;
+	vec3 col = mix(hot.rgb, heart.rgb, pow(body, 3.5));
+	ALBEDO = col * (0.85 + body * 1.25);
+	ALPHA = a * 0.8;
+}
+"""
+	return sh
+
+## One ribbon strip along `pts`: a triangle strip whose width runs
+## along `side_axis`, so two crossed strips (+X and +Z) read as a
+## volumetric arc from any gameplay angle.
+func _bolt_ribbon(pts: Array, width: float, mat: Material, side_axis: Vector3) -> MeshInstance3D:
+	var im := ImmediateMesh.new()
+	im.surface_begin(Mesh.PRIMITIVE_TRIANGLE_STRIP)
+	for i in pts.size():
+		var p: Vector3 = pts[i]
+		var dir := Vector3.DOWN
+		if i + 1 < pts.size():
+			dir = (pts[i + 1] as Vector3) - p
+		elif i > 0:
+			dir = p - (pts[i - 1] as Vector3)
+		var side := side_axis - dir.normalized() * side_axis.dot(dir.normalized())
+		if side.length() < 0.01:
+			side = Vector3.RIGHT
+		side = side.normalized() * width * 0.5
+		im.surface_add_vertex(p - side)
+		im.surface_add_vertex(p + side)
+	im.surface_end()
+	var mi := MeshInstance3D.new()
+	mi.mesh = im
+	mi.material_override = mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	return mi
+
+## Rebuild the lightning bolt: a jagged main channel from the sky
+## to the telegraph centre (mid-displacement random walk) plus two
+## shorter branches. Called at build time and at every strike, so
+## no two bolts share a silhouette.
+func _regenerate_bolt() -> void:
+	for c in _bolt.get_children():
+		(c as Node).queue_free()
+	var pts: Array = []
+	var n := 8
+	var pos := Vector3(0, 5.0, 0)
+	pts.append(pos)
+	for i in range(1, n):
+		var t := float(i) / float(n - 1)
+		var spread := sin(t * PI) * 0.55
+		pos = Vector3(randf_range(-spread, spread), 5.0 - 10.0 * t, randf_range(-spread, spread))
+		pts.append(pos)
+	pts[pts.size() - 1] = Vector3(0, -5.0, 0)
+	for axis in [Vector3.RIGHT, Vector3.FORWARD]:
+		_bolt.add_child(_bolt_ribbon(pts, 0.16, _bolt_core_mat, axis))
+		_bolt.add_child(_bolt_ribbon(pts, 0.62, _bolt_glow_mat, axis))
+	for b in 2:
+		var start_i := 2 + b * 2
+		var bp: Array = [pts[start_i]]
+		var bp_pos: Vector3 = pts[start_i]
+		var bdir := Vector3(randf_range(-1.0, 1.0), -0.7, randf_range(-1.0, 1.0)).normalized()
+		for k in 3:
+			bp_pos += bdir * randf_range(0.7, 1.2) + Vector3(randf_range(-0.2, 0.2), 0, randf_range(-0.2, 0.2))
+			bp.append(bp_pos)
+		for axis in [Vector3.RIGHT, Vector3.FORWARD]:
+			_bolt.add_child(_bolt_ribbon(bp, 0.07, _bolt_core_mat, axis))
+
+## The missed steal, staged (v8): the core does not just go dark --
+## it SHATTERS. Bright shards burst out of the housing, tumble,
+## fall and die, and only then does the light fail.
+func _spawn_core_shards() -> void:
+	var at := core_world_position()
+	var col: Color = spec.get("core_color", Color(1.0, 0.35, 0.03))
+	for i in 12:
+		var mi := MeshInstance3D.new()
+		var bm := BoxMesh.new()
+		var s := randf_range(0.07, 0.17)
+		bm.size = Vector3(s, s * 1.6, s * 0.6)
+		mi.mesh = bm
+		var m := StandardMaterial3D.new()
+		m.albedo_color = col * 0.7
+		m.emission_enabled = true
+		m.emission = col
+		m.emission_energy_multiplier = 2.6
+		mi.material_override = m
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		get_parent().add_child(mi)
+		mi.global_position = at + Vector3(randf_range(-0.2, 0.2), randf_range(-0.2, 0.2), randf_range(-0.2, 0.2))
+		var vel := Vector3(randf_range(-2.6, 2.6), randf_range(1.5, 4.5), randf_range(-2.6, 2.6))
+		_shards.append({"node": mi, "vel": vel,
+			"spin": Vector3(randf_range(-9, 9), randf_range(-9, 9), randf_range(-9, 9)), "t": 0.0})
+
+func _update_shards(delta: float) -> void:
+	for i in range(_shards.size() - 1, -1, -1):
+		var e: Dictionary = _shards[i]
+		e["t"] = float(e["t"]) + delta
+		var t := float(e["t"])
+		var mi := e["node"] as MeshInstance3D
+		var vel := e["vel"] as Vector3
+		vel.y -= 12.0 * delta
+		e["vel"] = vel
+		mi.global_position += vel * delta
+		if mi.global_position.y < 0.1:
+			mi.global_position.y = 0.1
+			vel.y = absf(vel.y) * 0.35
+			vel.x *= 0.7
+			vel.z *= 0.7
+			e["vel"] = vel
+		var spin := e["spin"] as Vector3
+		mi.rotation += spin * delta
+		var k := clampf(1.0 - t / 0.9, 0.0, 1.0)
+		mi.scale = Vector3.ONE * (0.3 + 0.7 * k)
+		((mi.material_override) as StandardMaterial3D).emission_energy_multiplier = 2.6 * k
+		if t >= 0.9:
+			mi.queue_free()
+			_shards.remove_at(i)
+			continue
+		_shards[i] = e
+
 ## Called by main before this boss is freed on a battle change: the
 ## skill visuals are parented to the arena, not to the boss.
 func cleanup_visuals() -> void:
 	_dismiss_rubbles()
+	for e in _shards:
+		if is_instance_valid(e["node"]):
+			(e["node"] as Node).queue_free()
+	_shards.clear()
 	for n in [_telegraph_ring, _telegraph_inner, _telegraph_edge, _pillar, _bolt, _lane]:
 		if is_instance_valid(n) and (n as Node).get_parent() != null:
 			(n as Node).get_parent().remove_child(n)
@@ -794,18 +941,20 @@ func _animate_covers(open: bool, dur := 0.45) -> void:
 	if open and _core != null:
 		_cover_tween.tween_property(_core, "position:z", _core_home_z - 0.14, dur)
 
-## Missed-steal death: the core goes dark -- shutters slam shut, the
-## light dies, the core shrinks. (A full shatter-into-shards FX is a
-## later polish step; this is its foundation.)
+## Missed-steal death (v8 staging): the core SHATTERS -- shards
+## burst out and scatter -- the light flares once and dies, the
+## shutters slam shut over the empty housing.
 func extinguish_core() -> void:
 	_core_dead = true
+	_spawn_core_shards()
+	_core_light.light_energy = 5.0  # one last flare before the dark
 	_animate_covers(false, 0.22)
 	var tw := create_tween()
 	tw.set_parallel(true)
 	tw.tween_property(_core_mat, "emission_energy_multiplier", 0.0, 0.45)
-	tw.tween_property(_core_light, "light_energy", 0.0, 0.45)
+	tw.tween_property(_core_light, "light_energy", 0.0, 0.5)
 	if _core != null:
-		tw.tween_property(_core, "scale", Vector3.ONE * 0.5, 0.45)
+		tw.tween_property(_core, "scale", Vector3.ONE * 0.3, 0.4)
 
 func motion_state() -> String:
 	if hp <= 0.0:
@@ -837,8 +986,13 @@ func _physics_process(delta: float) -> void:
 	_melee_cooldown = maxf(0.0, _melee_cooldown - delta)
 	if _pillar_timer > 0.0:
 		_pillar_timer -= delta
+		if _pillar_mat != null:
+			# Eruption curve: full force instantly, dying over the
+			# last third of the burn.
+			_pillar_mat.set_shader_parameter("intensity", clampf(_pillar_timer / 0.14, 0.0, 1.0))
 		if _pillar_timer <= 0.0:
 			_pillar.visible = false
+	_update_shards(delta)
 	if _bolt_timer > 0.0:
 		_bolt_timer -= delta
 		_bolt.scale = Vector3(randf_range(0.8, 1.25), 1.0, randf_range(0.8, 1.25))
@@ -1001,6 +1155,7 @@ func _fire_skill() -> void:
 		# at landing, via the rubble's own signal.
 		_spawn_rubble()
 	elif _area_tag == "strike":
+		_regenerate_bolt()
 		_bolt.global_position = _telegraph_center + Vector3(0, 5.0, 0)
 		_bolt.visible = true
 		_bolt_timer = 0.22

@@ -378,14 +378,31 @@ func _attach_model(body_mat: StandardMaterial3D, trim_mat: StandardMaterial3D) -
 		root.remove_child(n)
 		n.transform = Transform3D.IDENTITY
 	root.free()
-	_ensure_noise()
-	body_mat.albedo_texture = _noise_albedo
-	body_mat.normal_enabled = true
-	body_mat.normal_texture = _noise_normal
-	body_mat.normal_scale = 0.55
-	body_mat.roughness = 0.94
+	# Baked PBR sets (v8, TexLib): the 1K stone/metal/cloth/leather
+	# sets replace the runtime noise grain. body/trim keep their
+	# material objects (the hit flash drives their emission), only
+	# their maps are swapped; the extra sets get flash-ready clones.
+	var stone_src := TexLib.pbr("stone1k", Color.WHITE, 0.0, 1.0, 0.85)
+	for bm in [body_mat, trim_mat]:
+		bm.albedo_texture = stone_src.albedo_texture
+		bm.normal_enabled = true
+		bm.normal_texture = stone_src.normal_texture
+		bm.normal_scale = 0.85
+		bm.roughness_texture = stone_src.roughness_texture
+		bm.roughness_texture_channel = BaseMaterial3D.TEXTURE_CHANNEL_GREEN
+		bm.roughness = 1.0
+	var trim_col: Color = spec["trim_color"]
+	var metal_mat := TexLib.pbr("metal1k", trim_col.lerp(Color(0.62, 0.66, 0.75), 0.55)).duplicate() as StandardMaterial3D
+	var cloth_mat := TexLib.pbr("cloth", trim_col.lerp(Color(0.30, 0.36, 0.58), 0.45)).duplicate() as StandardMaterial3D
+	var leather_mat := TexLib.pbr("leather", Color(0.92, 0.74, 0.55)).duplicate() as StandardMaterial3D
+	for extra in [metal_mat, cloth_mat, leather_mat]:
+		extra.emission_enabled = true
+		extra.emission = Color(1.0, 0.3, 0.2)
+		extra.emission_energy_multiplier = 0.0
+		_body_mats.append(extra)
 	var mats := {
-		"stone": body_mat, "dark": trim_mat, "metal": trim_mat,
+		"stone": body_mat, "dark": trim_mat, "metal": metal_mat,
+		"cloth": cloth_mat, "leather": leather_mat,
 		"core": _mat(spec["core_color"], 2.6, 0.4),
 		"eye": _mat(spec["eye_color"], 3.0, 0.4),
 		"glow": _mat(spec["core_color"], 2.2, 0.4),
@@ -419,6 +436,10 @@ func _map_model_materials(node: Node, mats: Dictionary) -> void:
 					repl = mats["glow"]
 				elif key.begins_with("Metal"):
 					repl = mats["metal"]
+				elif key.begins_with("Cloth"):
+					repl = mats["cloth"]
+				elif key.begins_with("Leather"):
+					repl = mats["leather"]
 				elif key.begins_with("StoneDark"):
 					repl = mats["dark"]
 				elif key.begins_with("Stone"):

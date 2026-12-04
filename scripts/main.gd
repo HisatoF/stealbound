@@ -57,6 +57,9 @@ var _trauma := 0.0
 var _ts_until := 0  ## msec until Engine.time_scale restores
 var _debug_charge := false  ## ?charge=1: force boss charges for screenshots
 var _debug_charge_t := 0.0
+var _debug_stealfx := false  ## ?stealfx=1: loop the steal stream for screenshots
+var _debug_stealfx_t := 0.0
+var _debug_closeup := false  ## ?closeup=1: park the camera on the hero
 var _skill_light: OmniLight3D
 var _burst_sparks: GPUParticles3D
 var _burst_dust: GPUParticles3D
@@ -66,6 +69,14 @@ var _embers_mat: StandardMaterial3D
 var _ring_mat: StandardMaterial3D
 var _accent := Color(1.0, 0.45, 0.1)  ## current boss's attribute color
 var _orbs: Array = []  ## steal light-stream orbs {node, t, from, ctrl}
+var _burst_debris: GPUParticles3D  ## dark stone chips on hits (v8)
+var _rings: Array = []  ## shockwave ring pool {node, mat, t, dur, max_r}
+var _ring_tex: Texture2D
+var _scorches: Array = []  ## ground scorch decals {node, mat, age}
+var _scorch_tex: Texture2D
+var _steal_beam: MeshInstance3D
+var _steal_from := Vector3.ZERO
+var _steal_ignited := false
 
 func _ready() -> void:
 	_build_environment()
@@ -153,6 +164,10 @@ func _apply_debug_params() -> void:
 			counter_count += int(l["needed"])
 		_refresh_condition_hud(false)
 		_check_steal_ready()
+	if qs.contains("stealfx=1"):
+		_debug_stealfx = true
+	if qs.contains("closeup=1"):
+		_debug_closeup = true
 
 func _debug_show_summary() -> void:
 	fought = ["ignis", "gravia", "volt"]
@@ -302,15 +317,26 @@ func _process(delta: float) -> void:
 		if _debug_charge_t > 2.2 and boss.motion_state() in ["walk", "idle"]:
 			_debug_charge_t = 0.0
 			boss._begin_charge()
+	if _debug_stealfx and phase == Phase.BATTLE and boss:
+		_debug_stealfx_t += delta
+		if _debug_stealfx_t > 1.6:
+			_debug_stealfx_t = 0.0
+			_start_steal_fx(boss.core_world_position())
 	if _skill_light:
 		_skill_light.light_energy = maxf(0.0, _skill_light.light_energy - delta * 9.0)
 	_update_orbs(delta)
+	_update_rings(delta)
+	_update_scorches(delta)
 	if _camera and player:
 		var focus := player.global_position
 		if boss and boss.hp > 0.0 and phase == Phase.BATTLE:
 			focus = player.global_position * 0.6 + boss.global_position * 0.4
 		focus.y = 0.0
 		var desired := focus + CAMERA_OFFSET
+		if _debug_closeup:
+			# Screenshot framing: tight on the hero, front three-quarter.
+			focus = player.global_position
+			desired = player.global_position + Vector3(2.3, 1.5, -3.1)
 		_camera.global_position = _camera.global_position.lerp(desired, 1.0 - pow(0.001, delta))
 		_trauma = maxf(0.0, _trauma - delta * 1.7)
 		if _trauma > 0.0:
@@ -335,11 +361,185 @@ func _build_fx() -> void:
 	_sparks_mat = _burst_sparks.draw_pass_1.surface_get_material(0) as StandardMaterial3D
 	_burst_dust = _make_burst(Color(0.45, 0.42, 0.5), 20, 4.0, 0.14, -3.0)
 	_burst_cyan = _make_burst(Color(0.3, 0.9, 1.0), 22, 5.5, 0.08, -6.0)
+	# Stone debris (v8): bigger, darker, barely-glowing chips that
+	# bounce the hit into the physical world alongside the sparks.
+	_burst_debris = _make_burst(Color(0.32, 0.30, 0.36), 14, 5.0, 0.13, -16.0)
+	var deb_mat := _burst_debris.draw_pass_1.surface_get_material(0) as StandardMaterial3D
+	deb_mat.emission_energy_multiplier = 0.25
 	_skill_light = OmniLight3D.new()
 	_skill_light.light_color = Color(1.0, 0.45, 0.1)
 	_skill_light.light_energy = 0.0
 	_skill_light.omni_range = 11.0
 	add_child(_skill_light)
+	_build_ring_pool()
+	_build_scorch_pool()
+	_build_steal_beam()
+
+# ------------------------------------------------------------- v8 FX pools
+
+## Annulus texture for the shockwave rings.
+func _make_ring_texture() -> Texture2D:
+	var img := Image.create(128, 128, false, Image.FORMAT_RGBA8)
+	for y in 128:
+		for x in 128:
+			var d := Vector2(x - 64, y - 64).length() / 64.0
+			var a := clampf(1.0 - absf(d - 0.78) / 0.20, 0.0, 1.0)
+			img.set_pixel(x, y, Color(1, 1, 1, a * a))
+	return ImageTexture.create_from_image(img)
+
+## Blotchy dark radial for scorch marks.
+func _make_scorch_texture() -> Texture2D:
+	var noise := FastNoiseLite.new()
+	noise.seed = 5150
+	noise.frequency = 0.09
+	noise.fractal_octaves = 3
+	var img := Image.create(128, 128, false, Image.FORMAT_RGBA8)
+	for y in 128:
+		for x in 128:
+			var d := Vector2(x - 64, y - 64).length() / 64.0
+			var n := noise.get_noise_2d(float(x), float(y)) * 0.5 + 0.5
+			var a := clampf((1.0 - d) * (0.55 + n * 0.6), 0.0, 1.0)
+			img.set_pixel(x, y, Color(0.02, 0.015, 0.02, a))
+	return ImageTexture.create_from_image(img)
+
+func _build_ring_pool() -> void:
+	_ring_tex = _make_ring_texture()
+	for i in 6:
+		var mi := MeshInstance3D.new()
+		var qm := QuadMesh.new()
+		qm.size = Vector2(2, 2)
+		mi.mesh = qm
+		var m := StandardMaterial3D.new()
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+		m.albedo_texture = _ring_tex
+		m.albedo_color = Color(1, 1, 1, 0)
+		m.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+		mi.material_override = m
+		mi.rotation_degrees.x = -90.0
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mi.visible = false
+		add_child(mi)
+		_rings.append({"node": mi, "mat": m, "t": 1.0, "dur": 0.4, "max_r": 3.0})
+
+## An expanding ground shockwave: fast out, quick fade.
+func _spawn_ring(at: Vector3, color: Color, max_r: float, dur := 0.4) -> void:
+	for e in _rings:
+		if float(e["t"]) >= float(e["dur"]):
+			e["t"] = 0.0
+			e["dur"] = dur
+			e["max_r"] = max_r
+			var mi := e["node"] as MeshInstance3D
+			mi.global_position = Vector3(at.x, 0.14, at.z)
+			mi.visible = true
+			(e["mat"] as StandardMaterial3D).albedo_color = Color(color.r, color.g, color.b, 0.85)
+			return
+
+func _update_rings(delta: float) -> void:
+	for e in _rings:
+		if float(e["t"]) >= float(e["dur"]):
+			continue
+		e["t"] = float(e["t"]) + delta
+		var k := clampf(float(e["t"]) / float(e["dur"]), 0.0, 1.0)
+		var mi := e["node"] as MeshInstance3D
+		var r := lerpf(0.4, float(e["max_r"]), 1.0 - pow(1.0 - k, 2.2))
+		mi.scale = Vector3(r, r, r)
+		(e["mat"] as StandardMaterial3D).albedo_color.a = 0.85 * (1.0 - k)
+		if k >= 1.0:
+			mi.visible = false
+
+func _build_scorch_pool() -> void:
+	_scorch_tex = _make_scorch_texture()
+	for i in 10:
+		var mi := MeshInstance3D.new()
+		var qm := QuadMesh.new()
+		qm.size = Vector2(2, 2)
+		mi.mesh = qm
+		var m := StandardMaterial3D.new()
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.albedo_texture = _scorch_tex
+		m.albedo_color = Color(1, 1, 1, 0)
+		m.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+		mi.material_override = m
+		mi.rotation_degrees.x = -90.0
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mi.visible = false
+		add_child(mi)
+		_scorches.append({"node": mi, "mat": m, "age": 999.0})
+
+## A burn/scar mark burned into the paving where a big attack
+## landed. Fades over ~25 s; the pool recycles the oldest.
+func _spawn_scorch(at: Vector3, radius: float) -> void:
+	var best: Dictionary = _scorches[0]
+	for e in _scorches:
+		if float(e["age"]) > float(best["age"]):
+			best = e
+	best["age"] = 0.0
+	var mi := best["node"] as MeshInstance3D
+	mi.global_position = Vector3(at.x, 0.10 + randf() * 0.02, at.z)
+	mi.rotation_degrees.y = randf() * 360.0
+	mi.scale = Vector3(radius, radius, radius)
+	mi.visible = true
+	(best["mat"] as StandardMaterial3D).albedo_color = Color(1, 1, 1, 0.62)
+
+func _update_scorches(delta: float) -> void:
+	for e in _scorches:
+		if float(e["age"]) > 30.0:
+			continue
+		e["age"] = float(e["age"]) + delta
+		var a := clampf(1.0 - float(e["age"]) / 25.0, 0.0, 1.0)
+		(e["mat"] as StandardMaterial3D).albedo_color.a = 0.62 * a
+		if a <= 0.0:
+			(e["node"] as MeshInstance3D).visible = false
+
+## The steal beam: a live cylinder of light strung between the
+## core and the hero's chest while the stream orbs fly.
+func _build_steal_beam() -> void:
+	_steal_beam = MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.top_radius = 0.10
+	cm.bottom_radius = 0.16
+	cm.height = 1.0
+	cm.radial_segments = 10
+	_steal_beam.mesh = cm
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	m.albedo_color = Color(1, 1, 1, 0.0)
+	m.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	_steal_beam.material_override = m
+	_steal_beam.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_steal_beam.visible = false
+	add_child(_steal_beam)
+
+func _update_steal_beam() -> void:
+	if _steal_beam == null:
+		return
+	if _orbs.is_empty() or player == null:
+		_steal_beam.visible = false
+		return
+	var to := player.global_position + Vector3(0, 1.3, 0)
+	var mid := (_steal_from + to) * 0.5
+	var dir := to - _steal_from
+	var len := dir.length()
+	if len <= 0.05:
+		_steal_beam.visible = false
+		return
+	_steal_beam.visible = true
+	# Cylinder axis is +Y: build a basis whose Y is the beam dir.
+	var y := dir.normalized()
+	var x := Vector3.UP.cross(y)
+	if x.length() < 0.01:
+		x = Vector3.RIGHT
+	x = x.normalized()
+	var z := x.cross(y).normalized()
+	var basis := Basis(x, y, z).scaled(Vector3(1.0, len, 1.0))
+	_steal_beam.global_transform = Transform3D(basis, mid)
+	var bm := _steal_beam.material_override as StandardMaterial3D
+	bm.albedo_color = Color(_accent.r, _accent.g, _accent.b, 0.4)
 
 func _make_burst(color: Color, count: int, speed: float, size: float, gravity: float) -> GPUParticles3D:
 	var p := GPUParticles3D.new()
@@ -381,7 +581,10 @@ func _flash_skill_light(at: Vector3, energy: float) -> void:
 
 func _on_player_hit_connected(at: Vector3, heavy: bool) -> void:
 	_burst(_burst_sparks, at)
+	_burst(_burst_debris, at)
+	_flash_skill_light(at, 2.6 if heavy else 1.4)
 	if heavy:
+		_spawn_ring(at, Color(1.0, 0.75, 0.45), 2.6, 0.35)
 		_time_warp(0.03, 75)
 		_add_shake(0.2)
 		sfx.play("hit3", -2.0)
@@ -392,6 +595,9 @@ func _on_player_hit_connected(at: Vector3, heavy: bool) -> void:
 
 func _on_ground_slam(at: Vector3) -> void:
 	_burst(_burst_dust, at + Vector3(0, 0.3, 0))
+	_burst(_burst_debris, at + Vector3(0, 0.3, 0))
+	_spawn_ring(at, Color(0.75, 0.68, 0.6), 4.2, 0.5)
+	_spawn_scorch(at, 2.4)
 	_add_shake(0.2)
 	sfx.play("slam", -4.0)
 
@@ -430,6 +636,24 @@ func _build_environment() -> void:
 	env.fog_light_energy = 1.0
 	env.fog_density = 0.0075
 	env.fog_sky_affect = 0.35
+	# Post (v8). The project master is the PC build on Forward+;
+	# the Web build is the smartphone check mirror and falls back
+	# to Compatibility, where glow still applies but SSAO and
+	# volumetric fog are silently skipped -- the scene is graded
+	# so nothing depends on them for readability.
+	env.glow_enabled = true
+	env.glow_intensity = 0.45
+	env.glow_strength = 1.15
+	env.glow_bloom = 0.08
+	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SOFTLIGHT
+	env.ssao_enabled = true
+	env.ssao_radius = 1.4
+	env.ssao_intensity = 1.2
+	env.ssao_power = 1.6
+	env.volumetric_fog_enabled = true
+	env.volumetric_fog_density = 0.006
+	env.volumetric_fog_albedo = Color(0.10, 0.13, 0.22)
+	env.volumetric_fog_length = 48.0
 	we.environment = env
 	add_child(we)
 	# Cold moonlight from above, warm rim from behind the boss.
@@ -447,48 +671,16 @@ func _build_environment() -> void:
 	add_child(rim)
 
 func _stone_mat(color: Color, rough := 0.9) -> StandardMaterial3D:
-	var m := StandardMaterial3D.new()
-	m.albedo_color = color
-	m.roughness = rough
+	# Baked stone set (v8) under the caller's tint.
+	var m := TexLib.pbr("stone", color, 0.0, rough, 0.85).duplicate() as StandardMaterial3D
 	return m
 
-var _pave_albedo: Texture2D
-var _pave_normal: Texture2D
-
-## Procedural stone paving: large slabs with per-slab value shifts
-## and dark grout lines, plus a normal map from the same pattern.
-## Grayscale -- the material colour does the tinting.
-func _ensure_paving() -> void:
-	if _pave_albedo != null:
-		return
-	var noise := FastNoiseLite.new()
-	noise.seed = 90210
-	noise.frequency = 0.06
-	noise.fractal_type = FastNoiseLite.FRACTAL_FBM
-	noise.fractal_octaves = 4
-	var img := Image.create(256, 256, false, Image.FORMAT_RGB8)
-	for y in 256:
-		for x in 256:
-			var v := noise.get_noise_2d(float(x), float(y)) * 0.5 + 0.5
-			var tile := (x / 128) * 7 + (y / 128) * 13
-			var shade := 0.86 + float(tile % 5) * 0.045
-			var grout := 0.42 if (x % 128) < 3 or (y % 128) < 3 else 1.0
-			var g := clampf((0.52 + v * 0.55) * shade * grout, 0.0, 1.0)
-			img.set_pixel(x, y, Color(g, g, g))
-	_pave_albedo = ImageTexture.create_from_image(img)
-	var nimg := img.duplicate() as Image
-	nimg.bump_map_to_normal_map(1.5)
-	_pave_normal = ImageTexture.create_from_image(nimg)
-
+## The arena's stone paving: the Blender-baked paving set (v8) --
+## big weathered slabs, thin grout, micro-cracks -- under the
+## caller's tint, tiled `repeat` times across the surface. (The
+## runtime-noise paving of earlier iterations is gone.)
 func _paved_mat(color: Color, rough: float, repeat: float) -> StandardMaterial3D:
-	_ensure_paving()
-	var m := StandardMaterial3D.new()
-	m.albedo_color = color
-	m.albedo_texture = _pave_albedo
-	m.normal_enabled = true
-	m.normal_texture = _pave_normal
-	m.normal_scale = 0.7
-	m.roughness = rough
+	var m := TexLib.pbr("paving", color, 0.0, rough, 0.9).duplicate() as StandardMaterial3D
 	m.uv1_scale = Vector3(repeat, repeat, repeat)
 	return m
 
@@ -722,6 +914,14 @@ func _setup_battle(enemy_id: String) -> void:
 	boss.position = Vector3(0, 0.1, -6)
 	add_child(boss)
 	boss.look_at(Vector3(0, 0.1, 8), Vector3.UP)
+	# Entrance spectacle (v8): the colossus lands -- dust and
+	# debris burst outward, a shock ring rolls across the paving,
+	# and the attribute light flares at its position.
+	_burst(_burst_dust, boss.position + Vector3(0, 0.6, 0))
+	_burst(_burst_debris, boss.position + Vector3(0, 0.6, 0))
+	_spawn_ring(boss.position, Color(0.8, 0.75, 0.7), 5.5, 0.6)
+	_flash_skill_light(boss.position + Vector3(0, 2.0, 0), 4.5)
+	_add_shake(0.25)
 	boss.hp_changed.connect(func(c: float, m: float) -> void: hud.set_boss_hp(c, m))
 	boss.died.connect(_on_boss_died)
 	boss.skill_fired.connect(_on_boss_skill_fired)
@@ -923,6 +1123,13 @@ func _on_boss_skill_fired(center: Vector3, radius: float, tag: String) -> void:
 	_flash_skill_light(center + Vector3(0, 1.6, 0), 3.4)
 	_add_shake(0.1)
 	sfx.play("thunder" if tag == "strike" else "pillar", -3.0)
+	if tag == "pillar" or tag == "strike":
+		# The impact burns itself into the paving and throws a
+		# ring of debris and dust across the stone.
+		_spawn_scorch(center, radius * 0.95)
+		_spawn_ring(center, _accent, radius + 0.6, 0.45)
+		_burst(_burst_debris, center + Vector3(0, 0.4, 0))
+		_burst(_burst_dust, center + Vector3(0, 0.4, 0))
 	var to: Vector3 = player.global_position - center
 	to.y = 0.0
 	var inside := to.length() <= radius + AREA_MARGIN
@@ -995,6 +1202,13 @@ func _progress_summary() -> String:
 func _on_boss_died() -> void:
 	sfx.play("die", -1.0)
 	_add_shake(0.45)
+	# Death spectacle (v8): a double shockwave, debris and dust at
+	# the falling colossus, and a hard flash of its own light.
+	_spawn_ring(boss.global_position, _accent, 6.0, 0.6)
+	_spawn_ring(boss.global_position, Color(0.9, 0.88, 0.85), 3.6, 0.45)
+	_burst(_burst_debris, boss.global_position + Vector3(0, 1.4, 0))
+	_burst(_burst_dust, boss.global_position + Vector3(0, 0.8, 0))
+	_flash_skill_light(boss.global_position + Vector3(0, 2.0, 0), 6.5)
 	var last := run_stage >= RUN_STAGES - 1
 	var base := String(spec.get("base_id", current_enemy_id))
 	if not fought.has(base):
@@ -1096,7 +1310,10 @@ func _spawn_dummy() -> void:
 ## The key visual: light streams from the boss's core into the player.
 func _start_steal_fx(from: Vector3) -> void:
 	_flash_skill_light(from, 6.0)
-	for i in 16:
+	_steal_from = from
+	_steal_ignited = false
+	_spawn_ring(from, _accent, 3.2, 0.5)
+	for i in 26:
 		var orb := MeshInstance3D.new()
 		var sm := SphereMesh.new()
 		sm.radius = 0.09
@@ -1118,6 +1335,7 @@ func _start_steal_fx(from: Vector3) -> void:
 		})
 
 func _update_orbs(delta: float) -> void:
+	_update_steal_beam()
 	for i in range(_orbs.size() - 1, -1, -1):
 		var e: Dictionary = _orbs[i]
 		e["t"] = float(e["t"]) + delta / 0.55
@@ -1125,6 +1343,13 @@ func _update_orbs(delta: float) -> void:
 		var n: MeshInstance3D = e["node"]
 		if t >= 1.0:
 			_burst(_burst_sparks, player.global_position + Vector3(0, 1.3, 0))
+			if not _steal_ignited:
+				# The first light arrives: the hero ignites in the
+				# stolen attribute's colour (the key visual).
+				_steal_ignited = true
+				player.ignite(_accent)
+				_spawn_ring(player.global_position, _accent, 2.8, 0.45)
+				_flash_skill_light(player.global_position + Vector3(0, 1.4, 0), 4.0)
 			n.queue_free()
 			_orbs.remove_at(i)
 			continue

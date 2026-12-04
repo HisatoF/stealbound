@@ -97,8 +97,18 @@ var _arm_r: Node3D
 var _arm_l: Node3D
 var _leg_l: Node3D
 var _leg_r: Node3D
-var _cape: MeshInstance3D
+var _cape: Node3D
 var _torso_mat: StandardMaterial3D
+var _hand: Node3D  ## primitive-path sword anchor (trail fallback)
+var _sword_base: Node3D  ## model-path trail markers (in ArmR)
+var _sword_tip: Node3D
+var _glow_mats: Array = []  ## [{mat, emission, albedo, energy}] cyan accents
+var _accent_light: OmniLight3D
+var _ignite_col := Color(0.05, 0.8, 0.95)
+var _ignite_t := 0.0  ## seconds of steal-ignition left
+var _trail_mi: MeshInstance3D
+var _trail_pts: Array = []  ## sword-trail samples {base, tip, age}
+const TRAIL_LIFE := 0.20
 
 # Smoothed pose values.
 var _p_torso := Vector3.ZERO
@@ -185,12 +195,12 @@ func _build_body() -> void:
 	edge.position.y = 0.09
 	add_child(edge)
 	# A gentle personal light lifts the hero and the stone around him.
-	var glow := OmniLight3D.new()
-	glow.light_color = Color(0.7, 0.85, 1.0)
-	glow.light_energy = 0.55
-	glow.omni_range = 6.5
-	glow.position.y = 2.3
-	add_child(glow)
+	_accent_light = OmniLight3D.new()
+	_accent_light.light_color = Color(0.7, 0.85, 1.0)
+	_accent_light.light_energy = 0.75
+	_accent_light.omni_range = 6.5
+	_accent_light.position.y = 2.3
+	add_child(_accent_light)
 
 	_rig = Node3D.new()
 	add_child(_rig)
@@ -198,26 +208,50 @@ func _build_body() -> void:
 	_hips.position.y = 0.92
 	_rig.add_child(_hips)
 
-	var armor := _mat(Color(0.24, 0.31, 0.47), 0.45)
-	var armor_dark := _mat(Color(0.15, 0.19, 0.30), 0.6)
-	var cyan := _mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 3.4)
-
-	# Legs on hip pivots.
+	# Rig pivots first; the visible body is then either the
+	# Blender-built model (models/player.glb, v8) hung on these
+	# pivots, or the primitive build as a fallback.
 	for side in [-1.0, 1.0]:
 		var pivot := Node3D.new()
 		pivot.position = Vector3(0.17 * side, 0.02, 0)
 		_hips.add_child(pivot)
-		_box(pivot, Vector3(0.22, 0.9, 0.24), Vector3(0, -0.45, 0), armor_dark)
-		_box(pivot, Vector3(0.24, 0.14, 0.34), Vector3(0, -0.88, -0.04), armor)
 		if side < 0.0:
 			_leg_l = pivot
 		else:
 			_leg_r = pivot
-
-	# Torso on its pivot.
 	_torso = Node3D.new()
 	_torso.position.y = 0.06
 	_hips.add_child(_torso)
+	_head = Node3D.new()
+	_head.position.y = 1.04
+	_torso.add_child(_head)
+	for side in [-1.0, 1.0]:
+		var pivot := Node3D.new()
+		pivot.position = Vector3(0.47 * side, 0.84, 0)
+		_torso.add_child(pivot)
+		if side < 0.0:
+			_arm_l = pivot
+		else:
+			_arm_r = pivot
+	if not _attach_model():
+		_build_primitives()
+	_build_sword_trail()
+
+## The pre-v8 primitive body, kept as the fallback when the model
+## file is missing. Poses identically -- same pivots, same cape.
+func _build_primitives() -> void:
+	var armor := _mat(Color(0.24, 0.31, 0.47), 0.45)
+	var armor_dark := _mat(Color(0.15, 0.19, 0.30), 0.6)
+	var cyan := _mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 3.4)
+	_glow_mats = [{"mat": cyan, "emission": cyan.emission, "albedo": cyan.albedo_color,
+		"energy": cyan.emission_energy_multiplier}]
+
+	# Legs on hip pivots.
+	for pair in [[_leg_l, -1.0], [_leg_r, 1.0]]:
+		var pivot := pair[0] as Node3D
+		_box(pivot, Vector3(0.22, 0.9, 0.24), Vector3(0, -0.45, 0), armor_dark)
+		_box(pivot, Vector3(0.24, 0.14, 0.34), Vector3(0, -0.88, -0.04), armor)
+
 	_torso_mat = _mat(Color(0.28, 0.35, 0.52), 0.42)
 	var torso_mesh := MeshInstance3D.new()
 	var cap_mesh := CapsuleMesh.new()
@@ -233,10 +267,7 @@ func _build_body() -> void:
 	_cape = _box(_torso, Vector3(0.78, 1.22, 0.07), Vector3(0, 0.22, 0.31), _mat(Color(0.11, 0.14, 0.24), 0.9))
 	_cape.rotation.x = 0.35
 
-	# Head on its pivot.
-	_head = Node3D.new()
-	_head.position.y = 1.04
-	_torso.add_child(_head)
+	# Head on its (pre-built) pivot.
 	var head_mesh := MeshInstance3D.new()
 	var sphere := SphereMesh.new()
 	sphere.radius = 0.24
@@ -270,22 +301,17 @@ func _build_body() -> void:
 	hood_tip.rotation.x = 0.45
 	_head.add_child(hood_tip)
 
-	# Arms on shoulder pivots.
-	for side in [-1.0, 1.0]:
-		var pivot := Node3D.new()
-		pivot.position = Vector3(0.47 * side, 0.84, 0)
-		_torso.add_child(pivot)
+	# Arms on their (pre-built) shoulder pivots.
+	for pair in [[_arm_l, -1.0], [_arm_r, 1.0]]:
+		var pivot := pair[0] as Node3D
 		_box(pivot, Vector3(0.19, 0.62, 0.19), Vector3(0, -0.28, 0), armor)
 		_box(pivot, Vector3(0.21, 0.16, 0.21), Vector3(0, 0.02, 0), armor_dark)  # pauldron
-		if side < 0.0:
-			_arm_l = pivot
-		else:
-			_arm_r = pivot
 
 	# Sword in the right hand.
 	var hand := Node3D.new()
 	hand.position = Vector3(0, -0.58, 0)
 	_arm_r.add_child(hand)
+	_hand = hand
 	var sword_mat := _mat(Color(0.85, 0.9, 0.95), 0.22)
 	sword_mat.metallic = 0.75
 	var sword := MeshInstance3D.new()
@@ -296,6 +322,167 @@ func _build_body() -> void:
 	sword.position = Vector3(0, 0, -0.5)
 	hand.add_child(sword)
 	_box(hand, Vector3(0.2, 0.05, 0.05), Vector3(0, 0, 0.04), cyan)  # guard glow
+
+## Loads models/player.glb (tools/blender/build_player.py) and
+## hangs its parts on the rig pivots, remapping Blender material
+## names onto the baked PBR sets. The hero of the key visual:
+## hooded, cloaked, cyan glow at visor / chest / sword guard.
+func _attach_model() -> bool:
+	var path := "res://models/player.glb"
+	if not ResourceLoader.exists(path):
+		return false
+	var packed := load(path) as PackedScene
+	if packed == null:
+		return false
+	var root := packed.instantiate()
+	var parts := {}
+	for pname in ["LegL", "LegR", "Torso", "Head", "ArmR", "ArmL"]:
+		var n := root.get_node_or_null(pname) as Node3D
+		if n == null:
+			root.free()
+			return false
+		parts[pname] = n
+	for pname in parts:
+		var n := parts[pname] as Node3D
+		root.remove_child(n)
+		n.transform = Transform3D.IDENTITY
+	root.free()
+	var armor_mat := TexLib.pbr("metal", Color(0.60, 0.66, 0.80)).duplicate() as StandardMaterial3D
+	_torso_mat = armor_mat  # the hurt flash tints the armour
+	var dark_mat := TexLib.pbr("stone", Color(0.40, 0.43, 0.53), 0.0, 1.0, 0.7).duplicate() as StandardMaterial3D
+	var stone_mat := TexLib.pbr("stone", Color(0.55, 0.57, 0.66), 0.0, 1.0, 0.8).duplicate() as StandardMaterial3D
+	var cloth_mat := TexLib.pbr("cloth", Color(0.40, 0.48, 0.85)).duplicate() as StandardMaterial3D
+	var leather_mat := TexLib.pbr("leather", Color(0.95, 0.78, 0.60)).duplicate() as StandardMaterial3D
+	var glow_mat := _mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 3.4)
+	var gem_mat := _mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 2.6)
+	_glow_mats = [
+		{"mat": glow_mat, "emission": glow_mat.emission, "albedo": glow_mat.albedo_color, "energy": 3.4},
+		{"mat": gem_mat, "emission": gem_mat.emission, "albedo": gem_mat.albedo_color, "energy": 2.6},
+	]
+	var mats := {"metal": armor_mat, "dark": dark_mat, "stone": stone_mat,
+		"cloth": cloth_mat, "leather": leather_mat, "glow": glow_mat, "core": gem_mat}
+	_leg_l.add_child(parts["LegL"])
+	_leg_r.add_child(parts["LegR"])
+	_torso.add_child(parts["Torso"])
+	_head.add_child(parts["Head"])
+	_arm_r.add_child(parts["ArmR"])
+	_arm_l.add_child(parts["ArmL"])
+	for pname in parts:
+		_map_model_materials(parts[pname], mats)
+	_cape = (parts["Torso"] as Node3D).get_node_or_null("Cape") as Node3D
+	if _cape == null:
+		_cape = Node3D.new()
+		_torso.add_child(_cape)
+	_sword_base = (parts["ArmR"] as Node3D).get_node_or_null("SwordBase") as Node3D
+	_sword_tip = (parts["ArmR"] as Node3D).get_node_or_null("SwordTip") as Node3D
+	return true
+
+func _map_model_materials(node: Node, mats: Dictionary) -> void:
+	if node is MeshInstance3D:
+		var mi := node as MeshInstance3D
+		if mi.mesh != null:
+			for i in mi.mesh.get_surface_count():
+				var sm := mi.mesh.surface_get_material(i)
+				var key := sm.resource_name if sm != null else ""
+				var repl: Material = null
+				if key.begins_with("Core"):
+					repl = mats["core"]
+				elif key.begins_with("Glow"):
+					repl = mats["glow"]
+				elif key.begins_with("Metal"):
+					repl = mats["metal"]
+				elif key.begins_with("Cloth"):
+					repl = mats["cloth"]
+				elif key.begins_with("Leather"):
+					repl = mats["leather"]
+				elif key.begins_with("StoneDark"):
+					repl = mats["dark"]
+				elif key.begins_with("Stone"):
+					repl = mats["stone"]
+				if repl != null:
+					mi.set_surface_override_material(i, repl)
+	for c in node.get_children():
+		_map_model_materials(c, mats)
+
+# ---------------------------------------------------------------- sword trail + ignite
+
+## The sword trail: a world-space ribbon swept between the blade's
+## base and tip markers during each swing's strike window, fading
+## over TRAIL_LIFE seconds. Cyan-white normally; while the hero is
+## steal-ignited it burns in the stolen attribute's colour.
+func _build_sword_trail() -> void:
+	_trail_mi = MeshInstance3D.new()
+	_trail_mi.mesh = ImmediateMesh.new()
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	m.vertex_color_use_as_albedo = true
+	m.cull_mode = BaseMaterial3D.CULL_DISABLED
+	m.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	_trail_mi.material_override = m
+	_trail_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_trail_mi.top_level = true
+	add_child(_trail_mi)
+
+func _update_sword_trail(delta: float) -> void:
+	var swinging := false
+	if _combo_stage > 0:
+		var st := _combo_stage - 1
+		swinging = _combo_t >= COMBO_HIT_AT[st] - 0.10 and _combo_t <= COMBO_HIT_AT[st] + 0.15
+	if swinging:
+		var b := Vector3.ZERO
+		var t := Vector3.ZERO
+		if _sword_base != null and _sword_tip != null:
+			b = _sword_base.global_position
+			t = _sword_tip.global_position
+		elif _hand != null:
+			b = _hand.global_position
+			t = _hand.global_transform * Vector3(0, 0, -1.1)
+		if b != Vector3.ZERO:
+			_trail_pts.push_front({"base": b, "tip": t, "age": 0.0})
+	for i in range(_trail_pts.size() - 1, -1, -1):
+		var e: Dictionary = _trail_pts[i]
+		e["age"] = float(e["age"]) + delta
+		if float(e["age"]) > TRAIL_LIFE:
+			_trail_pts.remove_at(i)
+		else:
+			_trail_pts[i] = e
+	var im := _trail_mi.mesh as ImmediateMesh
+	im.clear_surfaces()
+	if _trail_pts.size() >= 2:
+		var tint := Color(0.72, 0.93, 1.0)
+		if _ignite_t > 0.0:
+			tint = _ignite_col.lerp(Color(0.72, 0.93, 1.0), 0.3)
+		im.surface_begin(Mesh.PRIMITIVE_TRIANGLE_STRIP)
+		for e in _trail_pts:
+			var a := 1.0 - float(e["age"]) / TRAIL_LIFE
+			var col := Color(tint.r, tint.g, tint.b, a * a * 0.8)
+			im.surface_set_color(col)
+			im.surface_add_vertex(e["base"])
+			im.surface_set_color(col)
+			im.surface_add_vertex(e["tip"])
+		im.surface_end()
+
+## The steal, on the hero's side: the stolen attribute's colour
+## lights up in the visor, chest slit and sword guard, and the
+## personal light takes the colour too, for a few seconds.
+func ignite(color: Color) -> void:
+	_ignite_col = color
+	_ignite_t = 2.6
+
+func _update_ignite(delta: float) -> void:
+	if _ignite_t > 0.0:
+		_ignite_t = maxf(0.0, _ignite_t - delta)
+	var k := clampf(_ignite_t / 1.4, 0.0, 1.0)
+	for e in _glow_mats:
+		var m := e["mat"] as StandardMaterial3D
+		m.emission = (e["emission"] as Color).lerp(_ignite_col, k * 0.9)
+		m.albedo_color = (e["albedo"] as Color).lerp(_ignite_col, k * 0.55)
+		m.emission_energy_multiplier = float(e["energy"]) + 3.5 * k
+	if _accent_light != null:
+		_accent_light.light_color = Color(0.7, 0.85, 1.0).lerp(_ignite_col, k * 0.8)
+		_accent_light.light_energy = 0.75 + 1.7 * k
 
 # ---------------------------------------------------------------- movement
 
@@ -573,11 +760,44 @@ func _spawn_orb(sp: Dictionary) -> void:
 	light.light_energy = 1.6
 	light.omni_range = 5.0
 	node.add_child(light)
+	# The pull, made visible (v8): motes spiral inward and die at
+	# the shell, respawning at the pull radius; a flat ring keeps
+	# contracting into the orb and restarting.
+	var radius := float(sp["radius"])
+	var motes: Array = []
+	for i in 14:
+		var mote := MeshInstance3D.new()
+		var mm := BoxMesh.new()
+		mm.size = Vector3(0.055, 0.055, 0.055)
+		mote.mesh = mm
+		mote.material_override = shmat
+		mote.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		node.add_child(mote)
+		motes.append({"node": mote, "ang": randf() * TAU,
+			"rad": randf_range(0.6, radius), "h": randf_range(-0.55, 0.55),
+			"spd": randf_range(1.4, 2.8)})
+	var ring := MeshInstance3D.new()
+	var rm := TorusMesh.new()
+	rm.inner_radius = 0.93
+	rm.outer_radius = 1.0
+	rm.rings = 40
+	rm.ring_segments = 6
+	ring.mesh = rm
+	ring.scale.y = 0.12
+	var rmat := StandardMaterial3D.new()
+	rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	rmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	rmat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	rmat.albedo_color = Color(col.r, col.g, col.b, 0.5)
+	ring.material_override = rmat
+	ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	node.add_child(ring)
 	get_parent().add_child(node)
 	var fwd := -global_transform.basis.z
 	fwd.y = 0.0
 	node.global_position = global_position + fwd.normalized() * 1.2 + Vector3(0, 1.2, 0)
-	_orbs.append({"node": node, "t": float(sp["time"]), "dir": fwd.normalized(), "spec": sp})
+	_orbs.append({"node": node, "t": float(sp["time"]), "dir": fwd.normalized(), "spec": sp,
+		"motes": motes, "ring": ring, "ring_mat": rmat, "ring_t": randf()})
 
 func _update_orbs(delta: float) -> void:
 	for i in range(_orbs.size() - 1, -1, -1):
@@ -588,6 +808,23 @@ func _update_orbs(delta: float) -> void:
 		n.global_position += (e["dir"] as Vector3) * float(sp["speed"]) * delta
 		n.global_position.y = 1.2 + 0.15 * sin(Time.get_ticks_msec() * 0.006)
 		var radius := float(sp["radius"])
+		# Animate the infall: motes spiral in, the ring contracts.
+		for me in (e["motes"] as Array):
+			var md: Dictionary = me
+			md["rad"] = float(md["rad"]) - float(md["spd"]) * delta
+			md["ang"] = float(md["ang"]) + delta * 2.4
+			if float(md["rad"]) < 0.5:
+				md["rad"] = radius
+				md["h"] = randf_range(-0.55, 0.55)
+			var mn := md["node"] as MeshInstance3D
+			var rr := float(md["rad"])
+			mn.position = Vector3(cos(float(md["ang"])) * rr,
+				float(md["h"]) * clampf(rr / radius, 0.0, 1.0), sin(float(md["ang"])) * rr)
+		e["ring_t"] = float(e["ring_t"]) + delta * 0.9
+		var rp := fmod(float(e["ring_t"]), 1.0)
+		var rs := lerpf(radius, 0.8, rp)
+		(e["ring"] as MeshInstance3D).scale = Vector3(rs, 0.12, rs)
+		((e["ring_mat"]) as StandardMaterial3D).albedo_color.a = (1.0 - rp) * 0.55
 		# Drag: everything hostile inside the radius slides toward
 		# the orb's centre (bosses included — mass is theatre here).
 		for node in get_tree().get_nodes_in_group("hostile"):
@@ -854,6 +1091,8 @@ func _process(delta: float) -> void:
 	_leg_r.rotation.x = _p_leg_r
 	_hips.position.y = _p_hips_y
 	_cape.rotation.x = _p_cape
+	_update_sword_trail(delta)
+	_update_ignite(delta)
 
 ## Keyframed poses per combo stage: windup -> strike, eased by phase.
 func _combo_pose() -> Dictionary:

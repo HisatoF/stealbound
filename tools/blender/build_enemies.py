@@ -53,6 +53,8 @@ PLACEHOLDER = {
     "Eye": (1.0, 0.25, 0.02, 1.0),
     "Glow": (1.0, 0.45, 0.08, 1.0),
     "Hot": (0.35, 0.08, 0.02, 1.0),
+    "Cloth": (0.09, 0.10, 0.16, 1.0),
+    "Leather": (0.18, 0.12, 0.07, 1.0),
 }
 
 
@@ -212,7 +214,27 @@ def tri_count():
     return total
 
 
-def export_glb(filename):
+def apply_cube_uv(cube_size):
+    """World-consistent UV density for the baked PBR sets
+    (assets/textures): every mesh gets a cube projection so one
+    texture tile spans `cube_size` metres of authoring space,
+    whatever primitive the part was built from."""
+    for obj in list(bpy.context.scene.objects):
+        if obj.type != "MESH":
+            continue
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        bpy.ops.uv.cube_project(cube_size=cube_size, correct_aspect=False,
+                                clip_to_bounds=False, scale_to_bounds=False)
+        bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.ops.object.select_all(action="DESELECT")
+
+
+def export_glb(filename, uv_size=2.0):
+    apply_cube_uv(uv_size)
     path = os.path.join(OUT_DIR, filename)
     bpy.ops.export_scene.gltf(filepath=path, export_format="GLB",
                               export_apply=True, export_yup=True)
@@ -316,6 +338,31 @@ def build_ignis(elite=False):
         body.append(cone("BackSpike%d" % i, (x, -0.66, z), 0.15, 0.0, h, dark, verts=7,
                          rot=(math.radians(-24), 0, 0)))
     body.append(cyl("Neck", (0, 0, 2.98), 0.38, 0.46, 0.38, dark, verts=12))
+    # Iron chains draped across the chest: links sagging between
+    # the shoulders, a heavy ring hanging at the centre. Furnace
+    # hardware, and a second material rhythm against the rock.
+    for row, (y0, sag, n) in enumerate(((2.86, 0.30, 11), (2.52, 0.24, 9))):
+        for i in range(n):
+            t = i / float(n - 1)
+            x = -1.05 + 2.10 * t
+            z = y0 - sag * math.sin(math.pi * t)
+            body.append(torus("Chain%d_%d" % (row, i), (x, 0.80 - row * 0.06, z),
+                              0.075, 0.020, metal, seg=10, seg2=5,
+                              rot=(0, math.radians(90) if i % 2 == 0 else 0, t * 0.6)))
+    body.append(torus("ChestRing", (0, 0.86, 2.30), 0.17, 0.035, metal, seg=18, seg2=6))
+    # A skirt of hanging slag plates around the waist.
+    for i in range(6):
+        a = (i / 6.0) * math.tau + 0.26
+        if abs(math.sin(a)) < 0.25:
+            continue  # leave the front open for the furnace door
+        body.append(box("SlagSkirt%d" % i, (math.cos(a) * 0.78, math.sin(a) * 0.52, 1.02),
+                        (0.44, 0.30, 0.52), dark, rot=(math.sin(a) * 0.35, 0, -math.cos(a) * 0.2),
+                        bevel=0.03))
+    # Exhaust pipes running from the back stacks down to the arms.
+    for side in (1.0, -1.0):
+        body.append(cyl("ArmPipe", (0.95 * side, -0.52, 2.55), 0.07, 0.07, 0.85, metal, verts=10,
+                        rot=(0, 0, 0.65 * side)))
+        body.append(sphere("ArmPipeJoint", (1.22 * side, -0.52, 2.28), 0.10, dark, detail=2))
     if elite:
         # Second, smaller core set into the left shoulder + extra armour.
         body.append(torus("SubRing", (1.38, 0.40, 3.0), 0.19, 0.04, metal,
@@ -363,6 +410,12 @@ def build_ignis(elite=False):
         for i in range(3):  # knuckle ridges on the fist
             parts.append(box("Knuckle%d" % i, (x + (i - 1) * 0.22 * s, 0.20, 0.46),
                              (0.16, 0.3, 0.22), stone, bevel=0.02))
+        for i in range(3):  # segmented fingers curled under the fist
+            fx = x + (i - 1) * 0.24 * s
+            parts.append(box("FingerA%d" % i, (fx, 0.30, 0.52), (0.17, 0.20, 0.30), dark,
+                             rot=(math.radians(38), 0, 0), bevel=0.02))
+            parts.append(box("FingerB%d" % i, (fx, 0.40, 0.40), (0.15, 0.18, 0.24), stone,
+                             rot=(math.radians(95), 0, 0), bevel=0.02))
         if big:
             parts.append(box("ForeHot", (x, -0.44 * s, 1.30), (0.3, 0.05, 0.4), hot_m,
                              rot=(0, 0, 0.2), bevel=0.01))
@@ -384,6 +437,7 @@ def build_volt():
     stone, dark, metal = mat("Stone"), mat("StoneDark"), mat("Metal")
     core_m, eye_m, glow_m = mat("Core"), mat("Eye"), mat("Glow")
     hot_m = mat("Hot")
+    cloth_m, leather_m = mat("Cloth"), mat("Leather")
 
     base = []
     base.append(cyl("HoverDisc", (0, 0, 0.78), 0.95, 0.95, 0.18, metal, verts=24))
@@ -441,6 +495,23 @@ def build_volt():
     # Arc inlays glowing down the cuirass + a back fin.
     body.append(box("ArcStripL", (0.34, 0.40, 1.70), (0.06, 0.05, 0.55), glow_m, bevel=0.008))
     body.append(box("ArcStripR", (-0.34, 0.40, 1.70), (0.06, 0.05, 0.55), glow_m, bevel=0.008))
+    # Cloth tabard down the front, leather cross-straps over the
+    # cuirass, and a chainmail skirt under the faulds: cloth and
+    # leather layered under the plate, like real harness.
+    body.append(box("Tabard", (0, 0.50, 1.52), (0.52, 0.07, 0.95), cloth_m,
+                    rot=(math.radians(4), 0, 0), bevel=0.012))
+    body.append(box("TabardTip", (0, 0.47, 1.02), (0.40, 0.06, 0.22), cloth_m,
+                    rot=(math.radians(14), 0, 0), bevel=0.01))
+    body.append(box("StrapA", (0, 0.47, 2.16), (1.02, 0.045, 0.13), leather_m,
+                    rot=(0, 0, 0.62), bevel=0.008))
+    body.append(box("StrapB", (0, 0.47, 2.16), (1.02, 0.045, 0.13), leather_m,
+                    rot=(0, 0, -0.62), bevel=0.008))
+    body.append(sphere("StrapBuckle", (0, 0.52, 2.16), 0.055, metal, detail=1))
+    for i, z in enumerate((1.02, 0.90, 0.79)):
+        body.append(torus("MailSkirt%d" % i, (0, 0, z), 0.56 - i * 0.02, 0.028, metal,
+                          seg=22, seg2=5))
+    body.append(box("CapeCloth", (0, -0.60, 1.95), (0.66, 0.06, 1.05), cloth_m,
+                    rot=(math.radians(-14), 0, 0), bevel=0.012))
     body.append(box("BackFin", (0, -0.46, 2.45), (0.06, 0.5, 0.85), dark,
                     rot=(math.radians(-12), 0, 0), bevel=0.015))
     # A rigid cape of three overlapping plates down the back.
@@ -462,6 +533,9 @@ def build_volt():
                     rot=(math.radians(-12), 0, 0), bevel=0.015))
     head.append(box("CrestGlow", (0, -0.28, 4.02), (0.065, 0.05, 0.36), glow_m,
                     rot=(math.radians(-12), 0, 0), bevel=0.008))
+    for i, (z, tilt, w) in enumerate(((3.94, -18, 0.30), (3.80, -30, 0.24), (3.64, -42, 0.18))):
+        head.append(box("Plume%d" % i, (0, -0.16 - i * 0.07, z), (w, 0.045, 0.20), cloth_m,
+                        rot=(math.radians(tilt), 0, 0), bevel=0.01))
     for side in (1.0, -1.0):  # lightning rods with glowing tips
         head.append(cyl("Rod", (0.28 * side, -0.04, 4.0), 0.03, 0.03, 0.6, metal, verts=6,
                         rot=(0, -0.28 * side, 0)))
@@ -482,7 +556,12 @@ def build_volt():
         # aligned with the arm: butt spike above, blade below. When
         # the arm swings forward (charge), the blade leads.
         parts.append(cyl("SpearShaft", (x, 0.02, 1.28), 0.045, 0.045, 1.85, metal, verts=10))
-        parts.append(cyl("SpearGrip", (x, 0.02, 0.80), 0.068, 0.068, 0.30, dark, verts=10))
+        parts.append(cyl("SpearGrip", (x, 0.02, 0.80), 0.068, 0.068, 0.30, leather_m, verts=10))
+        for i, dz in enumerate((-0.09, 0.0, 0.09)):  # leather wrap rings on the grip
+            parts.append(torus("GripWrap%d" % i, (x, 0.02, 0.80 + dz), 0.070, 0.012, leather_m,
+                               seg=12, seg2=5))
+        parts.append(cone("SpearTassel", (x, 0.10, 0.94), 0.05, 0.0, 0.24, cloth_m, verts=7,
+                          rot=(math.radians(180), 0, 0)))
         parts.append(torus("SpearRing", (x, 0.02, 1.04), 0.062, 0.018, glow_m))
         blade = cone("SpearBlade", (x, 0.02, 0.19), 0.11, 0.0, 0.34, metal, verts=8,
                      rot=(math.radians(180), 0, 0), scale=(1.0, 0.38, 1.0))
@@ -527,30 +606,45 @@ def build_gravia():
     reset_scene(2027)
     stone, dark, metal = mat("Stone"), mat("StoneDark"), mat("Metal")
     core_m, eye_m, glow_m = mat("Core"), mat("Eye"), mat("Glow")
+    cloth_m, leather_m = mat("Cloth"), mat("Leather")
 
     # --- Base: levitating rubble ring + a gravity well glow disc.
     base = []
     base.append(torus("WellRing", (0, 0, 0.55), 0.72, 0.05, glow_m))
-    base.append(cyl("WellDisc", (0, 0, 0.5), 0.55, 0.55, 0.06, dark, verts=20))
-    for i in range(7):
-        a = i * (math.tau / 7.0) + 0.2
+    base.append(torus("WellRing2", (0, 0, 0.42), 0.50, 0.03, glow_m, seg=28, seg2=6))
+    base.append(cyl("WellDisc", (0, 0, 0.5), 0.55, 0.55, 0.06, dark, verts=24))
+    for i in range(10):
+        a = i * (math.tau / 10.0) + 0.2
         r = 1.05 + (0.18 if i % 2 == 0 else -0.08)
         z = 0.35 + (i % 3) * 0.22
         s = 0.16 + (i % 3) * 0.05
         base.append(rock("FloatRock%d" % i, (math.cos(a) * r, math.sin(a) * r, z),
-                         (s, s, s * 1.3), dark, detail=2, jitter=0.25))
-    base.append(cone("RobeTip", (0, 0, 0.78), 0.34, 0.05, 0.5, dark, verts=10,
+                         (s, s, s * 1.3), dark, detail=3 if i % 3 == 0 else 2, jitter=0.25))
+    base.append(cone("RobeTip", (0, 0, 0.78), 0.34, 0.05, 0.5, dark, verts=14,
                      rot=(math.radians(180), 0, 0)))
     make_part("Base", (0, 0, 0), base)
 
-    # --- Body (pivot z=1.00): robe skirt, slim torso, shawl, core.
+    # --- Body (pivot z=1.00): layered robe, corseted torso, core.
     body = []
-    robe = cone("Robe", (0, 0, 1.55), 0.78, 0.34, 1.15, dark, verts=14)
-    body.append(robe)
+    # Three layered skirt cones: cloth over dark over cloth, each
+    # hem a touch wider -- the robe reads as garments, not a cone.
+    body.append(cone("RobeSkirtA", (0, 0, 1.30), 0.88, 0.40, 0.85, cloth_m, verts=20))
+    body.append(cone("RobeSkirtB", (0, 0, 1.52), 0.80, 0.36, 0.95, dark, verts=18))
+    body.append(cone("Robe", (0, 0, 1.62), 0.74, 0.33, 1.10, cloth_m, verts=18))
     body.append(torus("RobeHem", (0, 0, 1.02), 0.72, 0.045, glow_m))
-    body.append(cyl("Torso", (0, 0, 2.1), 0.30, 0.42, 0.75, stone, verts=12))
-    body.append(box("Sash", (0, 0.30, 1.78), (0.62, 0.2, 0.16), metal,
+    body.append(torus("RobeHem2", (0, 0, 1.22), 0.83, 0.03, metal, seg=28, seg2=6))
+    body.append(cyl("Torso", (0, 0, 2.1), 0.30, 0.42, 0.75, stone, verts=16))
+    # Corset plates over the cloth torso: layered armour on fabric.
+    for i, (z, w) in enumerate(((1.86, 0.60), (2.02, 0.56), (2.18, 0.50))):
+        body.append(box("Corset%d" % i, (0, 0.30, z), (w, 0.14, 0.15), metal,
+                        rot=(math.radians(-6), 0, 0), bevel=0.02))
+    body.append(box("Sash", (0, 0.30, 1.78), (0.62, 0.2, 0.16), leather_m,
                     rot=(0, 0, 0.35), bevel=0.02))
+    # A belt with a hanging chain of gravity shards.
+    body.append(torus("BeltRing", (0, 0, 1.70), 0.44, 0.035, metal, seg=24, seg2=6))
+    for i, (x, z, s) in enumerate(((0.30, 1.52, 0.075), (0.16, 1.40, 0.06), (0.0, 1.34, 0.085),
+                                   (-0.17, 1.42, 0.06), (-0.30, 1.54, 0.07))):
+        body.append(rock("BeltShard%d" % i, (x, 0.42, z), (s, s, s * 1.6), glow_m, detail=2, jitter=0.18))
     # Core socket + ring + shutters, same contract as the colossi.
     body.append(cyl("CoreSocket", (0, 0.42, 2.18), 0.34, 0.34, 0.22, metal, verts=8,
                     rot=(math.radians(90), 0, 0)))
@@ -560,49 +654,99 @@ def build_gravia():
     set_origin(core_obj, (0, 0.5, 2.18))
     body.append(core_obj)
     body += core_covers("GraviaCover", 0.82, 2.18, 0.33, 0.08, 0.54, 0.34, dark)
-    # Shawl over the shoulders + a hanging amulet chain of shards.
-    body.append(cone("Shawl", (0, 0, 2.52), 0.52, 0.18, 0.42, dark, verts=12))
-    for i, (x, z, s) in enumerate(((0.3, 1.95, 0.09), (0.12, 1.82, 0.07), (-0.18, 1.9, 0.08))):
-        body.append(rock("Amulet%d" % i, (x, 0.48, z), (s, s, s * 1.4), glow_m, detail=1, jitter=0.2))
+    # Shawl over the shoulders: two layers + a hanging amulet chain.
+    body.append(cone("Shawl", (0, 0, 2.52), 0.52, 0.18, 0.42, dark, verts=16))
+    body.append(cone("ShawlCloth", (0, 0, 2.44), 0.58, 0.24, 0.36, cloth_m, verts=16))
+    for i, (x, z, s) in enumerate(((0.3, 1.95, 0.09), (0.12, 1.82, 0.07), (-0.18, 1.9, 0.08),
+                                   (0.42, 2.06, 0.06), (-0.36, 2.02, 0.065))):
+        body.append(rock("Amulet%d" % i, (x, 0.48, z), (s, s, s * 1.4), glow_m, detail=2, jitter=0.2))
     # Rubble orbiting at shoulder height: her weapons, at rest.
+    # More of them, denser rock, a few tipped with gravity crystal.
     for i, (x, y, z, s) in enumerate(((1.25, 0.3, 2.5, 0.20), (-1.3, -0.2, 2.3, 0.17),
                                      (0.9, -0.7, 2.75, 0.14), (-0.85, 0.65, 2.65, 0.15),
-                                     (1.5, -0.5, 2.1, 0.12))):
-        body.append(rock("OrbitRock%d" % i, (x, y, z), (s, s, s * 1.25), stone, detail=2, jitter=0.22))
-    body.append(cyl("Neck", (0, 0, 2.62), 0.16, 0.2, 0.25, dark, verts=10))
+                                     (1.5, -0.5, 2.1, 0.12), (-1.55, 0.45, 2.45, 0.13),
+                                     (0.4, 0.95, 2.35, 0.11), (-0.45, -0.95, 2.55, 0.12))):
+        body.append(rock("OrbitRock%d" % i, (x, y, z), (s, s, s * 1.25), stone,
+                         detail=3, jitter=0.22))
+        if i % 3 == 0:
+            body.append(rock("OrbitTip%d" % i, (x, y, z + s * 1.1), (s * 0.4, s * 0.4, s * 0.7),
+                             glow_m, detail=2, jitter=0.15))
+    # A second, wider orbit ring further out: the debris field she
+    # carries with her. This is what makes her silhouette read at
+    # gameplay distance.
+    for i, (x, y, z, s) in enumerate(((1.95, 0.75, 2.2, 0.16), (-1.9, 0.9, 2.6, 0.14),
+                                     (1.75, -1.05, 2.85, 0.13), (-1.8, -0.85, 2.0, 0.15),
+                                     (0.75, 1.85, 2.45, 0.12), (-0.7, -1.9, 2.7, 0.13))):
+        body.append(rock("FarRock%d" % i, (x, y, z), (s, s, s * 1.3), stone, detail=4, jitter=0.24))
+    # A slow ring of rune shards circling her waist -- her signature
+    # silhouette piece, visible from every gameplay angle.
+    for i in range(10):
+        a = i * (math.tau / 10.0) + 0.31
+        body.append(rock("RuneShard%d" % i, (math.cos(a) * 0.78, math.sin(a) * 0.78, 1.58),
+                         (0.075, 0.075, 0.16), glow_m if i % 3 == 0 else stone,
+                         detail=2, jitter=0.12))
+    body.append(cyl("Neck", (0, 0, 2.62), 0.16, 0.2, 0.25, dark, verts=12))
     make_part("Body", (0, 0, 1.0), body)
 
     # --- Head (pivot z=3.25): pale face, dark hair, wide-brim hat.
     head = []
-    head.append(sphere("Face", (0, 0, 3.42), 0.26, stone, detail=2))
+    head.append(sphere("Face", (0, 0, 3.42), 0.26, stone, detail=3))
     head.append(box("EyeL", (-0.1, 0.22, 3.46), (0.09, 0.03, 0.05), eye_m, bevel=0.004))
     head.append(box("EyeR", (0.1, 0.22, 3.46), (0.09, 0.03, 0.05), eye_m, bevel=0.004))
-    head.append(rock("HairBack", (0, -0.1, 3.4), (0.3, 0.24, 0.42), dark, detail=2, jitter=0.08))
-    for side in (1.0, -1.0):  # hair falls past both shoulders
+    head.append(rock("HairBack", (0, -0.1, 3.4), (0.3, 0.24, 0.42), dark, detail=3, jitter=0.08))
+    head.append(rock("HairBun", (0, -0.22, 3.62), (0.16, 0.16, 0.16), dark, detail=2, jitter=0.1))
+    for side in (1.0, -1.0):  # hair falls past both shoulders, in strands
         head.append(box("HairLock", (0.26 * side, -0.02, 3.12), (0.12, 0.2, 0.55), dark,
                         rot=(0, 0, -0.1 * side), bevel=0.02))
-    head.append(cyl("HatBrim", (0, 0, 3.62), 0.62, 0.62, 0.07, dark, verts=18))
-    head.append(cone("HatCone", (0, -0.06, 3.95), 0.34, 0.02, 0.62, dark, verts=12,
+        head.append(box("HairLockB", (0.20 * side, 0.10, 3.06), (0.09, 0.14, 0.44), dark,
+                        rot=(0, 0, -0.16 * side), bevel=0.015))
+        head.append(box("HairLockC", (0.30 * side, -0.14, 3.20), (0.08, 0.12, 0.34), dark,
+                        rot=(0, 0, -0.05 * side), bevel=0.015))
+    head.append(cyl("HatBrim", (0, 0, 3.62), 0.62, 0.62, 0.07, cloth_m, verts=28))
+    head.append(cone("HatCone", (0, -0.06, 3.95), 0.34, 0.02, 0.62, cloth_m, verts=16,
                      rot=(math.radians(-10), 0, 0)))
     head.append(torus("HatBand", (0, 0, 3.68), 0.30, 0.035, glow_m))
-    head.append(rock("HatShard", (0.3, 0.1, 3.85), (0.07, 0.07, 0.12), glow_m, detail=1, jitter=0.2))
+    head.append(rock("HatShard", (0.3, 0.1, 3.85), (0.07, 0.07, 0.12), glow_m, detail=2, jitter=0.2))
+    for i, (x, z, s) in enumerate(((-0.52, 3.50, 0.05), (0.55, 3.46, 0.06), (-0.30, 3.44, 0.04))):
+        # Charms dangling from the brim on thread-thin cords.
+        head.append(cyl("CharmCord%d" % i, (x, 0.18, z + 0.08), 0.008, 0.008, 0.16, dark, verts=5))
+        head.append(rock("Charm%d" % i, (x, 0.18, z), (s, s, s * 1.5), glow_m, detail=1, jitter=0.15))
     make_part("Head", (0, 0, 3.25), head)
 
-    # --- Arms (pivots z=2.75, x=+-1.33): slim sleeves, open hands.
-    def arm(side):
+    # --- Arms (pivots z=2.75, x=+-1.33): layered sleeves, open hands.
+    def arm(side, with_staff):
         parts = []
         x = 1.33 * side
-        parts.append(cone("Sleeve", (x, 0, 2.2), 0.16, 0.30, 1.0, dark, verts=10))
+        parts.append(cone("Sleeve", (x, 0, 2.2), 0.16, 0.32, 1.05, cloth_m, verts=14))
+        parts.append(cone("SleeveUnder", (x, 0, 2.32), 0.13, 0.24, 0.85, dark, verts=12))
+        for i, z in enumerate((2.02, 1.86)):  # fold rings on the sleeve
+            parts.append(torus("SleeveFold%d" % i, (x, 0, z), 0.30 - i * 0.035, 0.022,
+                               cloth_m, seg=16, seg2=5))
         parts.append(sphere("Hand", (x, 0.05, 1.62), 0.13, stone, detail=2))
-        for i in range(3):  # thin fingers
-            parts.append(cyl("Finger%d" % i, (x + (i - 1) * 0.07, 0.08, 1.44), 0.02, 0.012, 0.2,
+        for i in range(4):  # thin fingers
+            parts.append(cyl("Finger%d" % i, (x + (i - 1.5) * 0.055, 0.08, 1.44), 0.018, 0.010, 0.2,
                              stone, verts=6))
-        parts.append(rock("CuffRock", (x, -0.1, 2.45), (0.1, 0.1, 0.14), glow_m, detail=1, jitter=0.2))
+        parts.append(rock("CuffRock", (x, -0.1, 2.45), (0.1, 0.1, 0.14), glow_m, detail=2, jitter=0.2))
+        if with_staff:
+            # Her staff: a gnarled shaft gripped at the fist, crowned
+            # with a gravity crystal in a metal claw setting.
+            parts.append(cyl("StaffShaft", (x, 0.05, 1.55), 0.035, 0.045, 2.5, leather_m, verts=8))
+            parts.append(torus("StaffRingA", (x, 0.05, 2.28), 0.055, 0.016, metal, seg=12, seg2=5))
+            parts.append(torus("StaffRingB", (x, 0.05, 0.82), 0.06, 0.016, metal, seg=12, seg2=5))
+            for k in range(3):
+                a = k * (math.tau / 3.0)
+                parts.append(cone("StaffClaw%d" % k, (x + math.cos(a) * 0.09, 0.05 + math.sin(a) * 0.09, 2.86),
+                                  0.028, 0.0, 0.30, metal, verts=6,
+                                  rot=(math.sin(a) * 0.5, -math.cos(a) * 0.5, 0)))
+            parts.append(rock("StaffCrystal", (x, 0.05, 2.95), (0.13, 0.13, 0.22), glow_m,
+                              detail=3, jitter=0.12))
+            parts.append(cone("StaffTip", (x, 0.05, 0.22), 0.05, 0.0, 0.18, metal, verts=6,
+                              rot=(math.radians(180), 0, 0)))
         return parts
 
-    make_part("ArmR", (1.33, 0, 2.75), arm(1.0))
-    make_part("ArmL", (-1.33, 0, 2.75), arm(-1.0))
-    export_glb("gravia.glb")
+    make_part("ArmR", (1.33, 0, 2.75), arm(1.0, True))
+    make_part("ArmL", (-1.33, 0, 2.75), arm(-1.0, False))
+    export_glb("gravia.glb", uv_size=1.6)
 
 
 # ------------------------------------------------------------------ imp
@@ -614,17 +758,23 @@ def build_imp(core_id):
     reset_scene({"flame": 41, "lightning": 42, "none": 43, "gravity": 44}[core_id])
     stone, dark, metal = mat("Stone"), mat("StoneDark"), mat("Metal")
     core_m, eye_m, glow_m = mat("Core"), mat("Eye"), mat("Glow")
+    cloth_m, leather_m = mat("Cloth"), mat("Leather")
 
     body = []
     for side in (1.0, -1.0):
         body.append(box("Leg", (0.24 * side, 0, 0.32), (0.3, 0.32, 0.64), dark, bevel=0.03))
         body.append(box("Foot", (0.24 * side, 0.08, 0.05), (0.32, 0.5, 0.1), dark, bevel=0.02))
-    body.append(rock("Torso", (0, 0, 1.18), (0.66, 0.38, 0.5), stone, jitter=0.1))
+        body.append(torus("AnkleWrap", (0.24 * side, 0, 0.52), 0.17, 0.03, leather_m,
+                          seg=12, seg2=5))
+    body.append(rock("Torso", (0, 0, 1.18), (0.66, 0.38, 0.5), stone, detail=3, jitter=0.1))
     body.append(box("Belly", (0, 0.3, 1.1), (0.7, 0.18, 0.6), dark, bevel=0.03))
+    body.append(cone("Loincloth", (0, 0, 0.78), 0.52, 0.30, 0.42, cloth_m, verts=12))
+    body.append(box("BeltStrap", (0, 0.28, 0.94), (0.78, 0.16, 0.10), leather_m, bevel=0.015))
+    body.append(rock("ShoulderPad", (0.52, 0, 1.52), (0.26, 0.24, 0.20), dark, detail=2, jitter=0.15))
     gem = sphere("CoreMesh", (0, 0.38, 1.32), 0.16, core_m, detail=2)
     set_origin(gem, (0, 0.38, 1.32))
     body.append(gem)
-    body.append(rock("Head", (0, 0, 2.0), (0.46, 0.38, 0.38), stone, jitter=0.08))
+    body.append(rock("Head", (0, 0, 2.0), (0.46, 0.38, 0.38), stone, detail=3, jitter=0.08))
     body.append(box("Brow", (0, 0.34, 2.1), (0.7, 0.16, 0.14), dark, bevel=0.02))
     body.append(box("EyeL", (-0.15, 0.4, 2.02), (0.11, 0.04, 0.08), eye_m, bevel=0.005))
     body.append(box("EyeR", (0.15, 0.4, 2.02), (0.11, 0.04, 0.08), eye_m, bevel=0.005))
@@ -660,7 +810,7 @@ def build_imp(core_id):
 
     make_part("ArmR", (-0.74, 0, 1.55), arm(-0.74))
     make_part("ArmL", (0.74, 0, 1.55), arm(0.74))
-    export_glb("imp_%s.glb" % core_id)
+    export_glb("imp_%s.glb" % core_id, uv_size=1.2)
 
 
 def main():
