@@ -64,6 +64,17 @@ var sfx: SfxBank
 var _camera: Camera3D
 var _dummy: PracticeDummy
 
+## v11 guide layer: floating damage numbers + the guide density
+## level (2 = full, 1 = no in-world condition label, 0 = also no
+## part gauges / damage numbers; timing rings and JUST always stay,
+## they exist only at the moment they matter). G cycles the level.
+var _dmg_numbers: DamageNumbers
+var guide_level := 2
+var _debug_guide := false  ## ?guide=1: loop the guide demo for screenshots
+var _debug_guide_t := 0.0
+var _debug_justfx := false  ## ?justfx=1: loop the JUST presentation
+var _debug_justfx_t := 0.0
+
 var _trauma := 0.0
 var _ts_until := 0  ## msec until Engine.time_scale restores
 var _debug_charge := false  ## ?charge=1: force boss charges for screenshots
@@ -96,6 +107,8 @@ func _ready() -> void:
 	_build_environment()
 	_build_arena()
 	_build_fx()
+	_dmg_numbers = DamageNumbers.new()
+	add_child(_dmg_numbers)
 	sfx = SfxBank.new()
 	add_child(sfx)
 	player = Player.new()
@@ -115,13 +128,32 @@ func _ready() -> void:
 	player.died.connect(_on_player_died)
 	player.swung.connect(func(stage: int) -> void: sfx.play(["swing", "swing2", "swing3"][stage - 1], -5.0))
 	player.hit_connected.connect(_on_player_hit_connected)
+	player.damage_dealt.connect(_on_damage_dealt)
 	player.hurt.connect(func() -> void:
 		_add_shake(0.32)
 		sfx.play("hurt", -3.0)
+		# v11 hurt feedback, sorted: a red edge flash, the number,
+		# and an arc on the side the blow came from -- "from where"
+		# is information, not just impact.
+		hud.flash_hurt()
+		if player.has_hurt_from and _camera:
+			var dir: Vector3 = player.last_hurt_from - player.global_position
+			dir.y = 0.0
+			if dir.length() > 0.3:
+				var cb := _camera.global_transform.basis
+				var dn := dir.normalized()
+				hud.show_hurt_direction(atan2(cb.z.dot(dn), cb.x.dot(dn)))
+		_dmg_numbers.spawn(player.global_position + Vector3(0, 2.1, 0), player.last_damage_taken, "player")
 		if phase == Phase.BATTLE:
 			player_hits += 1  # the rank IV gate counts real hits taken
 			_refresh_condition_hud(false))
 	player.skill_used.connect(func() -> void:
+		if player.current_skill == "ignis_form" and player.is_formed():
+			# Milestone staging (v11): the form ignites with a ring
+			# and a burst, not just a stat change.
+			_spawn_ring(player.global_position, Color(1.0, 0.5, 0.15), 3.4, 0.5)
+			_burst(_burst_sparks, player.global_position + Vector3(0, 1.2, 0))
+			_flash_skill_light(player.global_position + Vector3(0, 1.5, 0), 4.0)
 		if player.current_skill == "lightning_dash":
 			sfx.play("zap", -2.0, 1.35)
 		elif player.current_skill.begins_with("gravity"):
@@ -195,6 +227,28 @@ func _apply_debug_params() -> void:
 		_debug_stealfx = true
 	if qs.contains("closeup=1"):
 		_debug_closeup = true
+	if qs.contains("guide=1"):
+		# v11 screenshot loop: damage numbers of every kind, a
+		# near-break part gauge and a pinned telegraph timing ring.
+		_debug_guide = true
+		if boss and not spec.get("parts", []).is_empty():
+			boss.damage_part(String(spec["parts"][0]["id"]), 42.0)
+	if qs.contains("justfx=1"):
+		_debug_justfx = true
+
+## One loop of the guide demo (?guide=1): numbers of every kind
+## over the boss, and a telegraph pinned mid-contraction so the
+## timing ring is on screen whenever a screenshot lands.
+func _debug_guide_demo() -> void:
+	player.hp = player.max_hp
+	var cp := boss.core_world_position()
+	_dmg_numbers.spawn(cp + Vector3(-1.3, 0.7, 0), 12, "normal")
+	_dmg_numbers.spawn(cp + Vector3(0.1, 1.25, 0), 20, "part")
+	_dmg_numbers.spawn(cp + Vector3(1.4, 0.8, 0), 30, "detonate")
+	_dmg_numbers.spawn(player.global_position + Vector3(0, 2.1, 0), 10, "player")
+	if boss.motion_state() != "cast":
+		boss._begin_telegraph()
+	boss._telegraph_timer = boss._telegraph_duration * 0.35
 
 func _debug_show_summary() -> void:
 	fought = ["ignis", "gravia", "volt"]
@@ -337,10 +391,58 @@ func _codex_record_skill(sid: String, sname: String, stolen: bool) -> void:
 	codex[sid] = e
 	_save_codex()
 
+## G cycles the guide density (v11): full -> standard -> minimal.
+func _input(event: InputEvent) -> void:
+	if event is InputEventKey:
+		var k := event as InputEventKey
+		if k.pressed and not k.echo and k.keycode == KEY_G:
+			cycle_guide_level()
+
+func cycle_guide_level() -> void:
+	guide_level = (guide_level + 2) % 3  # 2 -> 1 -> 0 -> 2
+	_apply_guide_level()
+	hud.banner("ガイド表示：%s（Gキーで切替）" % ["最小", "標準", "フル"][guide_level], Color(0.8, 0.9, 1.0))
+
+func _apply_guide_level() -> void:
+	_dmg_numbers.numbers_enabled = guide_level >= 1
+	if guide_level < 1:
+		hud.set_part_gauges([])
+	_update_condition_world_label()
+
+## Project the boss's live part cores into HUD part gauges (v11).
+func _update_part_gauges() -> void:
+	if phase != Phase.BATTLE or boss == null or guide_level < 1 or _camera == null:
+		hud.set_part_gauges([])
+		return
+	var entries: Array = []
+	var positions := boss.part_positions()
+	for p in spec.get("parts", []):
+		var pid := String(p["id"])
+		if not positions.has(pid):
+			continue
+		var wp: Vector3 = positions[pid]
+		if _camera.is_position_behind(wp):
+			continue
+		var sp := _camera.unproject_position(wp + Vector3(0, 0.55, 0))
+		var frac := boss.part_frac(pid)
+		entries.append({"screen": sp, "frac": frac, "label": String(p["label"]), "warn": frac < 0.35})
+	hud.set_part_gauges(entries)
+
 func _process(delta: float) -> void:
 	if _ts_until > 0 and Time.get_ticks_msec() >= _ts_until:
 		_ts_until = 0
 		Engine.time_scale = 1.0
+	_update_part_gauges()
+	if _debug_guide and phase == Phase.BATTLE and boss:
+		_debug_guide_t += delta
+		if _debug_guide_t > 1.15:
+			_debug_guide_t = 0.0
+			_debug_guide_demo()
+	if _debug_justfx and phase == Phase.BATTLE:
+		_debug_justfx_t += delta
+		if _debug_justfx_t > 1.5:
+			_debug_justfx_t = 0.0
+			_present_just("JUST! 炎柱ジャスト 2 / 3")
 	if _debug_charge and phase == Phase.BATTLE and boss and boss.active:
 		_debug_charge_t += delta
 		if _debug_charge_t > 2.2 and boss.motion_state() in ["walk", "idle"]:
@@ -609,6 +711,39 @@ func _flash_skill_light(at: Vector3, energy: float) -> void:
 	_skill_light.global_position = at
 	_skill_light.light_energy = energy
 
+## v11: damage numbers + kind-scaled hit FX. The number's colour
+## carries the judgement (part / detonation / finish); the extra
+## ring does the same for the hit effect itself, so a part hit and
+## a body hit FEEL different, not just read different.
+func _on_damage_dealt(amount: float, at: Vector3, kind: String, target_node: Node) -> void:
+	var k := kind
+	if target_node == boss and boss != null and boss.hp <= 0.0 and kind != "detonate":
+		k = "finish"  # this blow ended the fight: gold and large
+	_dmg_numbers.spawn(at, amount, k)
+	match k:
+		"part":
+			_spawn_ring(at, Color(1.0, 0.62, 0.15), 1.5, 0.3)
+			_burst(_burst_debris, at)
+		"detonate":
+			_spawn_ring(at, Color(0.45, 0.95, 1.0), 3.0, 0.4)
+			_burst(_burst_cyan, at)
+		"finish":
+			_spawn_ring(at, Color(1.0, 0.85, 0.3), 4.2, 0.55)
+			_burst(_burst_sparks, at)
+
+## The JUST presentation (v11), one funnel for every just success:
+## the chime + the metallic ring, a breath of slow motion, a cyan
+## burst and ring at the player, the oversized JUST display and a
+## faint cyan edge flash. Words alone never carried this before.
+func _present_just(text: String) -> void:
+	sfx.play("just", -1.0)
+	sfx.play("just_ring", -4.0)
+	_time_warp(0.3, 240)
+	_burst(_burst_cyan, player.global_position + Vector3(0, 1.0, 0))
+	_spawn_ring(player.global_position, Color(0.45, 0.95, 1.0), 3.4, 0.45)
+	hud.just_banner(text)
+	hud.flash_just()
+
 func _on_player_hit_connected(at: Vector3, heavy: bool) -> void:
 	_burst(_burst_sparks, at)
 	_burst(_burst_debris, at)
@@ -641,6 +776,10 @@ func _on_boss_phase_changed() -> void:
 	hud.banner(spec.get("enrage_banner", "敵が激化した！"), Color(1.0, 0.42, 0.25))
 	_add_shake(0.3)
 	sfx.play("enrage", -2.0)
+	# Milestone staging (v11): the enrage bursts outward, visibly.
+	_spawn_ring(boss.global_position, Color(1.0, 0.45, 0.2), 6.0, 0.6)
+	_burst(_burst_debris, boss.global_position + Vector3(0, 1.4, 0))
+	_flash_skill_light(boss.global_position + Vector3(0, 2.0, 0), 5.0)
 
 # ---------------------------------------------------------------- world
 
@@ -965,6 +1104,7 @@ func _setup_battle(enemy_id: String) -> void:
 	boss.rubble_reflected.connect(_on_rubble_reflected)
 	boss.hit_registered.connect(_on_boss_hit_registered)
 	boss.part_broken.connect(_on_boss_part_broken)
+	boss.part_near_break.connect(_on_boss_part_near_break)
 	boss.toppled.connect(_on_boss_toppled)
 	boss.electrocuted.connect(_on_boss_electrocuted)
 	boss.gravity_flip_warning.connect(func() -> void:
@@ -1157,8 +1297,52 @@ func _refresh_condition_hud(pop: bool) -> void:
 				tail = "（条件達成）"
 			lines.append("%s【%s】%s %s%s" % ["●" if dmet and not trivial else "・", rlabel, v["skill_name"], prog, tail])
 	hud.set_conditions(header, lines, steal_ready)
+	_update_condition_world_label()
 	if pop:
 		hud.pop_condition()
+
+## Short source names for the in-world display: the panel carries
+## the full sentences; over the boss only the count matters.
+const WORLD_SOURCE_LABELS := {
+	"pillar": "炎柱ジャスト", "strike": "落雷ジャスト", "melee": "近接ジャスト",
+	"charge": "突進カウンター", "rubble": "瓦礫弾き返し",
+}
+
+## The in-world condition text (v11): the FOCUSED variation only --
+## the declared one, else rank I -- as compact counts over the
+## boss's core. "あとどれだけ" without looking at the panel
+## (proposal ch.05: the remaining count is always visible).
+func _condition_world_text() -> String:
+	if boss == null or phase != Phase.BATTLE or variations.is_empty():
+		return ""
+	if steal_ready:
+		return "★ 奪取可能！\nとどめを刺せ！"
+	var v: Dictionary = variations[0]
+	for o in variations:
+		if int(o["rank"]) == declared_rank:
+			v = o
+			break
+	var bits := PackedStringArray()
+	for l in v["layers"]:
+		bits.append("%s %d/%d" % [String(WORLD_SOURCE_LABELS.get(String(l["source"]), String(l["source"]))), int(l["count"]), int(l["needed"])])
+	if int(v["parts_needed"]) > 0:
+		bits.append("部位破壊 %d/%d" % [int(v["parts_broken"]), int(v["parts_needed"])])
+	if int(v["air_needed"]) > 0:
+		bits.append("空中攻撃 %d/%d" % [int(v["air_count"]), int(v["air_needed"])])
+	if int(v["max_hits"]) >= 0:
+		bits.append("被弾 %d/%dまで" % [player_hits, int(v["max_hits"])])
+	var head := "【%s】%s" % [EnemyData.rank_label(int(v["rank"])), String(v["skill_name"])]
+	if bits.is_empty():
+		return head + "\n（とどめ条件のみ）"
+	return head + "\n" + "　".join(bits)
+
+func _update_condition_world_label() -> void:
+	if boss == null:
+		return
+	if guide_level < 2:
+		boss.set_condition_display("", false)
+	else:
+		boss.set_condition_display(_condition_world_text(), steal_ready)
 
 ## One-line progress for an undeclared variation.
 func _variation_progress_text(v: Dictionary) -> String:
@@ -1249,11 +1433,9 @@ func _on_mob_cast_fired(center: Vector3, radius: float, tag: String, damage: flo
 	if to.length() > radius + AREA_MARGIN:
 		return
 	if player.is_invincible() or player.msec_since_dodge_start() <= JUST_WINDOW_MSEC:
-		sfx.play("just", -2.0)
-		_time_warp(0.35, 180)
-		hud.banner("JUST! その調子だ")
+		_present_just("JUST! その調子だ")
 	else:
-		player.take_damage(damage)
+		player.take_damage(damage, center)
 
 func _on_mob_melee_struck(mob: Mob, _at: Vector3) -> void:
 	if phase != Phase.ROAD:
@@ -1262,8 +1444,7 @@ func _on_mob_melee_struck(mob: Mob, _at: Vector3) -> void:
 	if player.global_position.distance_to(mob.global_position) > float(mob.spec["melee_range"]) + 1.2:
 		return
 	if player.is_invincible() or player.msec_since_dodge_start() <= JUST_WINDOW_MSEC:
-		sfx.play("just", -3.0)
-		hud.banner("JUST! かわした")
+		_present_just("JUST! かわした")
 
 func _on_mob_charge_stopped(_mob: Mob) -> void:
 	if phase != Phase.ROAD:
@@ -1335,16 +1516,15 @@ func _on_boss_skill_fired(center: Vector3, radius: float, tag: String) -> void:
 		return
 	if player.is_invincible() or player.msec_since_dodge_start() <= JUST_WINDOW_MSEC:
 		# Just dodge through the area skill: progress the steal condition.
-		sfx.play("just", -1.0)
-		_time_warp(0.3, 260)  # a breath of slow motion sells the JUST
-		_burst(_burst_cyan, player.global_position + Vector3(0, 1.0, 0))
+		var jtext := "JUST!"
 		if _advance_layers(tag) and not steal_ready:
 			for l in layers:
 				if l["source"] == tag:
-					hud.banner("JUST! %s %d / %d" % [l["text"], int(l["count"]), int(l["needed"])])
+					jtext = "JUST! %s %d / %d" % [l["text"], int(l["count"]), int(l["needed"])]
 					break
+		_present_just(jtext)
 	else:
-		player.take_damage(boss.get_area_damage())
+		player.take_damage(boss.get_area_damage(), center)
 
 func _on_boss_melee_struck(at: Vector3) -> void:
 	if phase != Phase.BATTLE:
@@ -1355,11 +1535,7 @@ func _on_boss_melee_struck(at: Vector3) -> void:
 		return
 	if player.is_invincible() or player.msec_since_dodge_start() <= JUST_WINDOW_MSEC:
 		if _advance_layers("melee"):
-			sfx.play("just", -1.0)
-			_time_warp(0.3, 220)
-			_burst(_burst_cyan, player.global_position + Vector3(0, 1.0, 0))
-			if not steal_ready:
-				hud.banner("JUST! 振り下ろしをかわした！")
+			_present_just("JUST! 振り下ろしをかわした！" if not steal_ready else "JUST!")
 
 ## A reflected rubble hit Gravia: her signature condition layer.
 func _on_rubble_reflected() -> void:
@@ -1369,6 +1545,7 @@ func _on_rubble_reflected() -> void:
 	_add_shake(0.3)
 	_time_warp(0.3, 200)
 	_burst(_burst_sparks, boss.global_position + Vector3(0, 2.0, 0))
+	_spawn_ring(boss.global_position, Color(0.78, 0.5, 1.0), 3.4, 0.4)
 	if _advance_layers("rubble") and not steal_ready:
 		for l in layers:
 			if l["source"] == "rubble":
@@ -1386,6 +1563,7 @@ func _on_charge_stopped() -> void:
 	_add_shake(0.35)
 	_time_warp(0.25, 200)
 	_burst(_burst_sparks, boss.global_position + Vector3(0, 1.4, 0))
+	_spawn_ring(boss.global_position, Color(0.45, 0.95, 1.0), 3.2, 0.4)
 	if _advance_layers("charge") and not steal_ready:
 		hud.banner("突進を止めた！")
 
@@ -1411,10 +1589,22 @@ func _on_boss_hit_registered(airborne: bool) -> void:
 		_refresh_condition_hud(true)
 		_check_steal_ready()
 
+## A part core crossed under 35% HP (v11): the warning pulse --
+## sound + a named banner, once per part per fight.
+func _on_boss_part_near_break(part_id: String) -> void:
+	if phase != Phase.BATTLE:
+		return
+	sfx.play("warn", -2.0)
+	for p in spec.get("parts", []):
+		if String(p["id"]) == part_id:
+			hud.banner("%sが限界に近い！ あと少しだ" % String(p["label"]), Color(1.0, 0.55, 0.3))
+			break
+
 func _on_boss_part_broken(part_id: String) -> void:
 	if phase != Phase.BATTLE:
 		return
-	sfx.play("counter", -1.0, 0.7)
+	sfx.play("part_break", -1.0)
+	sfx.play("counter", -3.0, 0.7)
 	_add_shake(0.3)
 	for v in variations:
 		if int(v["parts_needed"]) > 0:
@@ -1534,6 +1724,7 @@ func _progress_summary() -> String:
 func _on_boss_died() -> void:
 	sfx.play("die", -1.0)
 	_add_shake(0.45)
+	boss.set_condition_display("", false)
 	# Death spectacle (v8): a double shockwave, debris and dust at
 	# the falling colossus, and a hard flash of its own light.
 	_spawn_ring(boss.global_position, _accent, 6.0, 0.6)

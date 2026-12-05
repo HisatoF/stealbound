@@ -17,6 +17,39 @@ var player_ref: Player
 var _player_bar: ProgressBar
 var _boss_bar: ProgressBar
 var _boss_fill: StyleBoxFlat
+var _boss_wrap: Control
+var _boss_ghost: ProgressBar
+var _boss_cur := 100.0
+var _boss_max := 100.0
+var _ghost_value := 100.0
+var _ghost_delay := 0.0
+## v11 part gauges: small screen-space bars projected over the
+## boss's breakable part cores (pool of 3: name + remaining bar).
+var _part_gauges: Array = []  ## {root, fill, label, frac}
+## v11 JUST banner: its own label, bigger and cyan, so a just
+## judgement never shares a channel with story banners.
+var _just_label: Label
+var _just_alpha := 0.0
+var _just_text := ""
+## v11 screen-edge feedback: red flash on hurt, cyan on JUST.
+var _flash_hurt_rect: ColorRect
+var _flash_just_rect: ColorRect
+var _hurt_arc: HurtArc
+
+## The hurt-direction arc (v11): a red arc segment drawn at the
+## screen edge on the side the damage came from.
+class HurtArc:
+	extends Control
+	var angle := 0.0  ## screen-space radians (0 = right, + = clockwise)
+	var strength := 0.0
+	func _draw() -> void:
+		if strength <= 0.01:
+			return
+		var c := size * 0.5
+		var r := minf(size.x, size.y) * 0.40
+		var col := Color(1.0, 0.25, 0.2, 0.6 * strength)
+		draw_arc(c, r, angle - 0.55, angle + 0.55, 28, col, 15.0, true)
+		draw_arc(c, r - 20.0, angle - 0.4, angle + 0.4, 24, Color(1.0, 0.4, 0.3, 0.35 * strength), 6.0, true)
 var _boss_name_label: Label
 var _condition_label: Label
 var _condition_panel: PanelContainer
@@ -60,10 +93,60 @@ func _ready() -> void:
 	_font = _load_font()
 	_build_top_bar()
 	_build_banner()
+	_build_guides()
 	_build_map()
 	_build_intro()
 	_build_result()
 	_build_touch()
+
+## v11 guide layer: JUST banner, edge flashes, the hurt-direction
+## arc and the part-gauge pool. All built once, driven per frame.
+func _build_guides() -> void:
+	_flash_hurt_rect = ColorRect.new()
+	_flash_hurt_rect.color = Color(0.85, 0.12, 0.08, 0.0)
+	_flash_hurt_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_flash_hurt_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_flash_hurt_rect)
+	_flash_just_rect = ColorRect.new()
+	_flash_just_rect.color = Color(0.3, 0.85, 1.0, 0.0)
+	_flash_just_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_flash_just_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_flash_just_rect)
+	_hurt_arc = HurtArc.new()
+	_hurt_arc.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_hurt_arc.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_hurt_arc)
+	_just_label = _label("", 60, Color(0.55, 0.97, 1.0))
+	_just_label.set_anchors_preset(Control.PRESET_CENTER)
+	_just_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_just_label.offset_left = -600
+	_just_label.offset_right = 600
+	_just_label.offset_top = -215
+	_just_label.offset_bottom = -150
+	_just_label.modulate.a = 0.0
+	add_child(_just_label)
+	# Part gauges: a name strip over a thin bar, 104 px wide.
+	for i in 3:
+		var root := Control.new()
+		root.custom_minimum_size = Vector2(104, 30)
+		root.size = Vector2(104, 30)
+		root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var lab := _label("", 11, Color(0.95, 0.95, 0.95))
+		lab.position = Vector2(0, -2)
+		root.add_child(lab)
+		var bg := ColorRect.new()
+		bg.color = Color(0.05, 0.05, 0.08, 0.8)
+		bg.position = Vector2(0, 15)
+		bg.size = Vector2(104, 9)
+		root.add_child(bg)
+		var fill := ColorRect.new()
+		fill.color = Color(0.45, 0.9, 0.5)
+		fill.position = Vector2(1, 16)
+		fill.size = Vector2(102, 7)
+		root.add_child(fill)
+		root.visible = false
+		add_child(root)
+		_part_gauges.append({"root": root, "fill": fill, "label": lab, "frac": 1.0})
 
 func _load_font() -> Font:
 	var path := "res://assets/noto-sans-jp-v57-japanese-regular.ttf"
@@ -128,9 +211,22 @@ func _build_top_bar() -> void:
 	_boss_name_label = _label("炎の巨像 イグニス", 17, Color(1.0, 0.8, 0.6))
 	_boss_name_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	bbox.add_child(_boss_name_label)
+	# The ghost bar (v11) sits UNDER the real fill: damage leaves a
+	# pale afterimage that drains a beat later, so the size of a
+	# hit stays visible after the number is gone.
+	_boss_wrap = Control.new()
+	_boss_wrap.custom_minimum_size = Vector2(440, 20)
+	_boss_ghost = _bar(440, Color(0.95, 0.93, 0.88))
+	(_boss_ghost.get_theme_stylebox("fill") as StyleBoxFlat).bg_color = Color(0.95, 0.93, 0.88, 0.55)
+	_boss_ghost.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_boss_ghost.custom_minimum_size = Vector2.ZERO
+	_boss_wrap.add_child(_boss_ghost)
 	_boss_bar = _bar(440, Color(0.95, 0.35, 0.15))
 	_boss_fill = _boss_bar.get_theme_stylebox("fill") as StyleBoxFlat
-	bbox.add_child(_boss_bar)
+	_boss_bar.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_boss_bar.custom_minimum_size = Vector2.ZERO
+	_boss_wrap.add_child(_boss_bar)
+	bbox.add_child(_boss_wrap)
 	top.add_child(bbox)
 
 	var sp2 := Control.new()
@@ -435,13 +531,100 @@ func set_player_hp(cur: float, maximum: float) -> void:
 func set_boss_hp(cur: float, maximum: float) -> void:
 	_boss_bar.max_value = maximum
 	_boss_bar.value = cur
+	_boss_ghost.max_value = maximum
+	_boss_cur = cur
+	_boss_max = maximum
+	if cur >= _ghost_value:
+		# A new boss (or a heal): the ghost snaps to the truth.
+		_ghost_value = cur
+		_boss_ghost.value = cur
+		_ghost_delay = 0.0
+	elif _ghost_delay <= 0.0 and _boss_ghost.value <= cur + 0.01:
+		# Fresh damage on a settled bar: hold the ghost, then drain.
+		_ghost_delay = 0.55
+
+## The ghost bar's current value (verification reads the lag).
+func boss_ghost_value() -> float:
+	return _ghost_value
+
+## v11 part gauges: entries are {screen, frac, label, warn} in
+## viewport coordinates, fed every frame by main's projection of
+## the boss's part cores. Unused pool slots hide.
+func set_part_gauges(entries: Array) -> void:
+	for i in _part_gauges.size():
+		var g: Dictionary = _part_gauges[i]
+		var root := g["root"] as Control
+		if i >= entries.size():
+			root.visible = false
+			continue
+		var e: Dictionary = entries[i]
+		var frac := clampf(float(e["frac"]), 0.0, 1.0)
+		g["frac"] = frac
+		root.visible = true
+		root.position = (e["screen"] as Vector2) - Vector2(52, 52)
+		(g["label"] as Label).text = String(e["label"])
+		var fill := g["fill"] as ColorRect
+		fill.size.x = 102.0 * frac
+		if bool(e.get("warn", false)):
+			# Under 35%: red, and the whole gauge throbs.
+			fill.color = Color(1.0, 0.3, 0.2)
+			var s := 1.0 + 0.07 * sin(Time.get_ticks_msec() * 0.012)
+			root.scale = Vector2(s, s)
+		else:
+			fill.color = Color(0.45, 0.9, 0.5) if frac > 0.55 else Color(1.0, 0.75, 0.3)
+			root.scale = Vector2.ONE
+
+func part_gauge_visible_count() -> int:
+	var n := 0
+	for g in _part_gauges:
+		if (g["root"] as Control).visible:
+			n += 1
+	return n
+
+## The JUST judgement gets its own oversized cyan display (v11),
+## with a scale pop -- it must never be mistaken for a story banner.
+func just_banner(text: String) -> void:
+	_just_text = text
+	_just_label.text = text
+	_just_alpha = 1.0
+	_just_label.pivot_offset = Vector2(600, 32)
+	_just_label.scale = Vector2(1.45, 1.45)
+	var tw := create_tween()
+	tw.tween_property(_just_label, "scale", Vector2.ONE, 0.22).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+
+func just_banner_text() -> String:
+	return _just_text
+
+func just_alpha() -> float:
+	return _just_alpha
+
+func flash_hurt() -> void:
+	_flash_hurt_rect.color.a = 0.26
+
+func flash_just() -> void:
+	_flash_just_rect.color.a = 0.16
+
+## Point the hurt arc: angle in screen space (0 = right, positive
+## clockwise, so -PI/2 = straight ahead / up-screen).
+func show_hurt_direction(angle: float) -> void:
+	_hurt_arc.angle = angle
+	_hurt_arc.strength = 1.0
+	_hurt_arc.queue_redraw()
+
+func hurt_arc_strength() -> float:
+	return _hurt_arc.strength
+
+func hurt_arc_angle() -> float:
+	return _hurt_arc.angle
 
 ## Boss bar + condition panel only belong to a battle; the branch
 ## map and the run summary hide them so no stale boss leaks through.
 func set_combat_hud_visible(v: bool) -> void:
 	_boss_name_label.visible = v
-	_boss_bar.visible = v
+	_boss_wrap.visible = v
 	_condition_panel.visible = v
+	if not v:
+		set_part_gauges([])
 
 func set_condition(count: int, needed: int, ready: bool) -> void:
 	if ready:
@@ -502,3 +685,21 @@ func _process(delta: float) -> void:
 	if _banner_alpha > 0.0:
 		_banner_alpha = maxf(0.0, _banner_alpha - delta * 0.55)
 		_banner.modulate.a = _banner_alpha
+	# Ghost bar (v11): hold for a beat after damage, then drain
+	# toward the real value so the lost chunk stays readable.
+	if _ghost_value > _boss_cur:
+		if _ghost_delay > 0.0:
+			_ghost_delay -= delta
+		else:
+			_ghost_value = maxf(_boss_cur, _ghost_value - delta * _boss_max * 0.38)
+			_boss_ghost.value = _ghost_value
+	if _just_alpha > 0.0:
+		_just_alpha = maxf(0.0, _just_alpha - delta * 1.15)
+		_just_label.modulate.a = _just_alpha
+	if _flash_hurt_rect.color.a > 0.0:
+		_flash_hurt_rect.color.a = maxf(0.0, _flash_hurt_rect.color.a - delta * 0.55)
+	if _flash_just_rect.color.a > 0.0:
+		_flash_just_rect.color.a = maxf(0.0, _flash_just_rect.color.a - delta * 0.5)
+	if _hurt_arc.strength > 0.0:
+		_hurt_arc.strength = maxf(0.0, _hurt_arc.strength - delta * 1.3)
+		_hurt_arc.queue_redraw()

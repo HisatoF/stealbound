@@ -12,6 +12,17 @@ signal skill_used
 signal swung(stage: int)                 ## a combo swing started
 signal hit_connected(at: Vector3, heavy: bool)
 signal hurt
+## v11: every point of damage the player deals reports itself, so
+## main can float a number whose colour says WHAT was hit (body /
+## breakable part / brand detonation). Emitted after the damage is
+## applied, so a killing blow is recognisable by the target's HP.
+signal damage_dealt(amount: float, at: Vector3, kind: String, target_node: Node)
+
+## v11: the last hit taken, and where it came from -- main turns
+## the source position into the hurt-direction indicator.
+var last_damage_taken := 0.0
+var last_hurt_from := Vector3.ZERO
+var has_hurt_from := false
 
 const SPEED := 6.0
 const DODGE_SPEED := 17.0
@@ -724,6 +735,7 @@ func _apply_combo_hit(st: int) -> void:
 		# sits closer to the player -- position is the aiming.
 		var part_hit := ""
 		var part_dist := 1e9
+		var part_pos := Vector3.ZERO
 		if node.has_method("part_positions"):
 			var parts: Dictionary = node.part_positions()
 			for pid in parts:
@@ -733,9 +745,11 @@ func _apply_combo_hit(st: int) -> void:
 						and forward.dot(pv.normalized()) > 0.2 and pv.length() < part_dist:
 					part_hit = pid
 					part_dist = pv.length()
+					part_pos = pp
 		if part_hit != "" and (not in_body or part_dist < to.length()):
 			node.set_hit_context(airborne)
 			node.damage_part(part_hit, dmg)
+			emit_signal("damage_dealt", dmg, part_pos + Vector3(0, 0.55, 0), "part", node)
 			if not hit_any:
 				hit_any = true
 				emit_signal("hit_connected", (node as Node3D).global_position + Vector3(0, 1.4, 0), st == 2)
@@ -809,6 +823,8 @@ func _damage_enemy(node: Node, dmg: float, element := "") -> void:
 		node.set_hit_context(is_airborne())
 	if node.has_method("take_damage"):
 		node.take_damage(dmg)
+		if node is Node3D:
+			emit_signal("damage_dealt", dmg, (node as Node3D).global_position + Vector3(0, 1.5, 0), "normal", node)
 	if element == "lightning":
 		_detonate_brand(node)
 	elif element == "brand":
@@ -854,6 +870,7 @@ func _detonate_brand(node: Node, silent := false) -> void:
 	# The detonation itself is element-neutral (no chain reactions).
 	if node.has_method("take_damage"):
 		node.take_damage(BRAND_BURST)
+		emit_signal("damage_dealt", BRAND_BURST, (node as Node3D).global_position + Vector3(0, 1.6, 0), "detonate", node)
 	emit_signal("hit_connected", (node as Node3D).global_position + Vector3(0, 1.6, 0), true)
 
 func is_formed() -> bool:
@@ -1348,6 +1365,7 @@ func _update_orbs(delta: float) -> void:
 				if away.length() <= radius + 0.4:
 					if nd.has_method("take_damage"):
 						nd.take_damage(float(sp["damage"]))
+						emit_signal("damage_dealt", float(sp["damage"]), nd.global_position + Vector3(0, 1.2, 0), "normal", nd)
 					if away.length() > 0.05:
 						nd.global_position += away.normalized() * 1.3
 					emit_signal("hit_connected", nd.global_position + Vector3(0, 1.2, 0), true)
@@ -1457,6 +1475,7 @@ func _update_zones(delta: float) -> void:
 				to.y = 0.0
 				if to.length() <= 1.15 and node.has_method("take_damage"):
 					node.take_damage(8.0)
+					emit_signal("damage_dealt", 8.0, (node as Node3D).global_position + Vector3(0, 1.2, 0), "normal", node)
 		var m := n.material_override as StandardMaterial3D
 		var c := m.albedo_color
 		c.a = 0.32 * clampf(float(e["life"]) / 2.5, 0.0, 1.0)
@@ -1682,11 +1701,15 @@ func _combo_pose() -> Dictionary:
 
 # ---------------------------------------------------------------- damage
 
-func take_damage(amount: float) -> void:
+func take_damage(amount: float, from_pos := Vector3.INF) -> void:
 	if is_invincible() or hp <= 0.0:
 		return
 	if _form_t > 0.0:
 		amount *= 0.65  # the colossus's frame shrugs off a third
+	last_damage_taken = amount
+	if from_pos != Vector3.INF:
+		last_hurt_from = from_pos
+		has_hurt_from = true
 	hp = maxf(0.0, hp - amount)
 	emit_signal("hp_changed", hp, max_hp)
 	_hurt_t = HURT_TIME

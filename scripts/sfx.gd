@@ -36,6 +36,9 @@ func _ready() -> void:
 	_streams["thunder"] = _make_thunder()
 	_streams["zap"] = _make_zap()
 	_streams["counter"] = _make_counter()
+	_streams["just_ring"] = _make_just_ring()
+	_streams["warn"] = _make_warn()
+	_streams["part_break"] = _make_part_break()
 
 func play(sound_name: String, vol_db := 0.0, pitch := 1.0) -> void:
 	if not _streams.has(sound_name):
@@ -116,6 +119,51 @@ func _make_just() -> AudioStreamWAV:
 			v += sin(TAU * 1975.5 * (t - 0.07)) * exp(-(t - 0.07) * 11.0) * 0.45
 			v += sin(TAU * 2637.0 * (t - 0.07)) * exp(-(t - 0.07) * 16.0) * 0.2
 		out[i] = v * 0.8
+	return _wav(out)
+
+## Metallic ring layered under the JUST chime (v11): the ear learns
+## this pitch as "the timing was right" before the eye reads text.
+func _make_just_ring() -> AudioStreamWAV:
+	var dur := 0.3
+	var n := int(RATE * dur)
+	var out := PackedFloat32Array()
+	out.resize(n)
+	for i in n:
+		var t := float(i) / RATE
+		var v := sin(TAU * 2349.0 * t) * exp(-t * 16.0) * 0.4
+		v += sin(TAU * 3520.0 * t) * exp(-t * 22.0) * 0.18
+		out[i] = v * 0.8
+	return _wav(out)
+
+## Two low pulses: "this part is about to break" (v11). Deliberately
+## dull and low so it never competes with the JUST ring.
+func _make_warn() -> AudioStreamWAV:
+	var dur := 0.34
+	var n := int(RATE * dur)
+	var out := PackedFloat32Array()
+	out.resize(n)
+	for i in n:
+		var t := float(i) / RATE
+		var on := (t < 0.09) or (t >= 0.17 and t < 0.26)
+		if on:
+			var lt := t if t < 0.09 else t - 0.17
+			out[i] = sin(TAU * 196.0 * t) * exp(-lt * 18.0) * 0.55
+	return _wav(out)
+
+## Crunch of a part core shattering (v11): a noise burst over a
+## falling body tone, distinct from the clean counter ring.
+func _make_part_break() -> AudioStreamWAV:
+	var dur := 0.32
+	var n := int(RATE * dur)
+	var out := PackedFloat32Array()
+	out.resize(n)
+	var phase := 0.0
+	for i in n:
+		var t := float(i) / RATE
+		var k := float(i) / float(n)
+		phase += TAU * lerpf(320.0, 60.0, k) / RATE
+		var crackle := _noise() * pow(1.0 - k, 2.4) * (0.7 if i % 3 != 0 else 1.0)
+		out[i] = (crackle * 0.6 + sin(phase) * pow(1.0 - k, 1.5) * 0.5) * 0.9
 	return _wav(out)
 
 func _make_hurt() -> AudioStreamWAV:

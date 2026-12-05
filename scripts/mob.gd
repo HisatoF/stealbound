@@ -37,6 +37,11 @@ var _arm_l: Node3D
 var _body_mats: Array = []
 var _tele_disc: MeshInstance3D
 var _tele_mat: StandardMaterial3D
+## v11: the mob cast gets the same timing ring as the boss's --
+## it contracts onto the cast radius exactly at the firing instant.
+var _tele_ring: MeshInstance3D
+var _tele_ring_mat: StandardMaterial3D
+var _cast_t0 := 0.0
 var _beam: MeshInstance3D
 var _lane: MeshInstance3D
 var _lane_mat: StandardMaterial3D
@@ -167,6 +172,12 @@ func _physics_process(delta: float) -> void:
 			velocity.x = 0.0
 			velocity.z = 0.0
 			_t -= delta
+			# Timing ring (physics-driven, like the boss's): it
+			# contracts onto the cast radius as the timer runs out.
+			var cfrac := clampf(_t / maxf(0.01, _cast_t0), 0.0, 1.0)
+			var crr := float(spec["cast_radius"]) * lerpf(1.0, 1.9, cfrac)
+			_tele_ring.scale = Vector3(crr, 0.15, crr)
+			_tele_ring_mat.albedo_color.a = lerpf(0.9, 0.35, cfrac)
 			if _t <= 0.0:
 				_fire_cast()
 		State.CHARGE_WINDUP:
@@ -189,7 +200,7 @@ func _physics_process(delta: float) -> void:
 				_attack_cd = float(spec["charge_cooldown"])
 				return
 			if target and global_position.distance_to(target.global_position) < 1.3:
-				target.take_damage(float(spec["charge_damage"]))
+				target.take_damage(float(spec["charge_damage"]), global_position)
 				_state = State.CHASE
 				_attack_cd = float(spec["charge_cooldown"])
 			return
@@ -223,23 +234,29 @@ func _strike() -> void:
 	if target:
 		var d := global_position.distance_to(target.global_position)
 		if d <= float(spec["melee_range"]) + 0.7:
-			target.take_damage(float(spec["melee_damage"]))
+			target.take_damage(float(spec["melee_damage"]), global_position)
 
 func _begin_cast() -> void:
 	if String(spec["area_tag"]) == "":
 		return
 	_state = State.CAST
 	_t = float(spec["cast_telegraph"])
+	_cast_t0 = _t
 	_cast_center = target.global_position
 	_cast_center.y = 0.06
 	_tele_disc.global_position = _cast_center
 	_tele_disc.scale = Vector3.ONE * float(spec["cast_radius"])
 	_tele_disc.visible = true
+	_tele_ring.global_position = _cast_center + Vector3(0, 0.03, 0)
+	var rr0 := float(spec["cast_radius"]) * 1.9
+	_tele_ring.scale = Vector3(rr0, 0.15, rr0)
+	_tele_ring.visible = true
 
 func _fire_cast() -> void:
 	_state = State.CHASE
 	_attack_cd = float(spec["cast_interval"])
 	_tele_disc.visible = false
+	_tele_ring.visible = false
 	_beam.global_position = _cast_center + Vector3(0, 3.5, 0)
 	_beam.scale = Vector3.ONE * float(spec["cast_radius"]) * 0.45
 	_beam.visible = true
@@ -397,6 +414,21 @@ func _build_fx() -> void:
 	_tele_disc.material_override = _tele_mat
 	_tele_disc.visible = false
 	fx_parent.add_child(_tele_disc)
+	_tele_ring_mat = MeshKit.glow_mat(Color(0.9, 0.98, 1.0), 2.2, 0.4)
+	_tele_ring_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_tele_ring_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	_tele_ring = MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = 0.93
+	tm.outer_radius = 1.07
+	tm.rings = 48
+	tm.ring_segments = 6
+	_tele_ring.mesh = tm
+	_tele_ring.scale.y = 0.15
+	_tele_ring.material_override = _tele_ring_mat
+	_tele_ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_tele_ring.visible = false
+	fx_parent.add_child(_tele_ring)
 	var beam_mat := MeshKit.glow_mat(spec["core_color"], 3.2, 0.4)
 	_beam = MeshInstance3D.new()
 	var cm := CylinderMesh.new()
@@ -418,16 +450,24 @@ func _build_fx() -> void:
 	_lane.visible = false
 	fx_parent.add_child(_lane)
 
+## Current world radius of the cast timing ring (-1 while hidden).
+func cast_ring_radius() -> float:
+	if _tele_ring == null or not _tele_ring.visible:
+		return -1.0
+	return _tele_ring.scale.x
+
 func _hide_fx() -> void:
 	if _tele_disc:
 		_tele_disc.visible = false
+	if _tele_ring:
+		_tele_ring.visible = false
 	if _beam:
 		_beam.visible = false
 	if _lane:
 		_lane.visible = false
 
 func _exit_tree() -> void:
-	for n in [_tele_disc, _beam, _lane]:
+	for n in [_tele_disc, _tele_ring, _beam, _lane]:
 		if is_instance_valid(n):
 			n.queue_free()
 

@@ -26,6 +26,13 @@ var _burst_t := 0.0
 var _spin := Vector3(2.3, 3.1, 1.7)
 var _mesh_root: Node3D
 var _mats: Array = []
+## v11 reflect guide: a bobbing diamond marker + a throbbing glow
+## strip, shown ONLY while the rubble can be batted back. The
+## moment it is reflected or lands, both stop -- "reflectable now"
+## is a state, not a permanent decoration.
+var _marker: MeshInstance3D
+var _marker_mat: StandardMaterial3D
+var _time := 0.0
 
 func _ready() -> void:
 	add_to_group("reflectable")
@@ -58,12 +65,31 @@ func _build_visual() -> void:
 		mi.position = c[1]
 		mi.rotation = c[2]
 		_mesh_root.add_child(mi)
+	# The reflect marker: a small white-violet diamond hovering
+	# over the chunk, spinning slowly so the eye catches it.
+	_marker_mat = MeshKit.lit_mat(Color(0.92, 0.8, 1.0), 1.0, Color(0.85, 0.6, 1.0), 3.2)
+	_marker = MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 0.17
+	sm.height = 0.44
+	sm.radial_segments = 4
+	sm.rings = 4
+	_marker.mesh = sm
+	_marker.material_override = _marker_mat
+	_marker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_marker.position = Vector3(0, 0.85, 0)
+	add_child(_marker)
+
+## Is the "you can bat this back NOW" marker showing?
+func marker_visible() -> bool:
+	return _marker != null and _marker.visible and _state == State.FLYING
 
 ## Player attack reached the flying rubble: send it back at the boss.
 func reflect() -> void:
 	if _state != State.FLYING:
 		return
 	_state = State.REFLECTED
+	_marker.visible = false
 	remove_from_group("reflectable")
 
 func is_reflected() -> bool:
@@ -77,6 +103,7 @@ func dismiss() -> void:
 	queue_free()
 
 func _physics_process(delta: float) -> void:
+	_time += delta
 	match _state:
 		State.FLYING:
 			_t += delta / _flight
@@ -85,9 +112,16 @@ func _physics_process(delta: float) -> void:
 			pos.y = lerpf(_start.y, 0.3, t) + sin(t * PI) * 2.4
 			global_position = pos
 			_mesh_root.rotation += _spin * delta
+			# Reflect-window guide: the marker bobs and spins, and
+			# the glow strip throbs -- both only while it can be hit.
+			_marker.visible = true
+			_marker.position.y = 0.85 + 0.16 * sin(_time * 6.0)
+			_marker.rotation.y += delta * 3.2
+			(_mats[1] as StandardMaterial3D).emission_energy_multiplier = 2.4 + 1.7 * (0.5 + 0.5 * sin(_time * 11.0))
 			if _t >= 1.0:
 				_state = State.BURST
 				_burst_t = 0.16
+				_marker.visible = false
 				remove_from_group("reflectable")
 				emit_signal("landed", self)
 		State.REFLECTED:

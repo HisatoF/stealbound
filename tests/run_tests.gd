@@ -712,6 +712,140 @@ func _run() -> void:
 	_check(not main28.player.is_formed(), "the form expires")
 	main28.queue_free()
 
+	# ---- 32. v11 guides: damage numbers, ghost bar, timing ring,
+	# part gauges + near-break, hurt direction, world condition label
+	var main28b := await _fresh_main()
+	var dn = main28b._dmg_numbers
+	dn.spawn(Vector3(0, 2, 0), 12, "normal")
+	dn.spawn(Vector3(0, 2, 0), 20, "part")
+	dn.spawn(Vector3(0, 2, 0), 30, "detonate")
+	_check(dn.active_count() == 3, "damage numbers spawn per kind")
+	_check(DamageNumbers.style_for("part")["color"] != DamageNumbers.style_for("normal")["color"], "part hits read in a different colour than body hits")
+	_check(float(DamageNumbers.style_for("finish")["scale"]) > float(DamageNumbers.style_for("normal")["scale"]), "the finishing blow is the biggest number")
+	for i in 40:
+		dn.spawn(Vector3(0, 2, 0), 5, "normal")
+	_check(dn.active_count() <= DamageNumbers.POOL, "the number pool is capped (no clutter flood)")
+	main28b.queue_free()
+	await _wait_frames(3)
+
+	# Ghost bar: the pale afterimage lags, then drains to the truth.
+	var main29 := await _fresh_main()
+	main29.start_battle()
+	main29.hud.set_boss_hp(300.0, 300.0)
+	main29.hud.set_boss_hp(200.0, 300.0)
+	_check(main29.hud.boss_ghost_value() > 200.0, "boss HP ghost lags behind the real bar")
+	await get_tree().create_timer(2.4).timeout
+	_check(absf(main29.hud.boss_ghost_value() - 200.0) < 1.5, "boss HP ghost drains to the real value")
+
+	# Timing ring: starts wide, contracts, and MEETS the blast
+	# radius at the firing instant (ignis radius = 2.4).
+	main29.boss._skill_timer = 99999.0
+	main29.boss._melee_cooldown = 99999.0
+	main29.player.global_position = main29.boss.global_position + Vector3(12, 0.1, 0)
+	main29.boss._begin_telegraph()
+	var ring0 := main29.boss.telegraph_timing_radius()
+	_check(ring0 > 2.4 * 1.8, "timing ring starts wide of the blast radius (%.2f)" % ring0)
+	main29.boss._telegraph_timer = main29.boss._telegraph_duration * 0.5
+	await _wait_frames(3)
+	var ring1 := main29.boss.telegraph_timing_radius()
+	_check(ring1 > 2.4 and ring1 < ring0, "timing ring contracts toward the blast radius (%.2f)" % ring1)
+	main29.boss._telegraph_timer = main29.boss._telegraph_duration * 0.05
+	await _wait_frames(2)
+	var ring2 := main29.boss.telegraph_timing_radius()
+	_check(ring2 > 0.0 and absf(ring2 - 2.4) < 0.35, "timing ring meets the blast radius at the firing instant (%.2f)" % ring2)
+	await _wait_frames(10)  # let it fire harmlessly (player is clear)
+
+	# Part gauges + the near-break warning (once per part).
+	var nb := [0]
+	main29.boss.part_near_break.connect(func(_id: String) -> void: nb[0] += 1)
+	await _wait_frames(6)
+	_check(main29.hud.part_gauge_visible_count() == 2, "both arm cores show part gauges in battle")
+	main29.boss.damage_part("arm_r", 30.0)  # 60 -> 30 (50%)
+	_check(nb[0] == 0, "no near-break warning at half HP")
+	main29.boss.damage_part("arm_r", 12.0)  # -> 18 (30%)
+	_check(nb[0] == 1, "near-break warning fires under 35 percent")
+	main29.boss.damage_part("arm_r", 3.0)
+	_check(nb[0] == 1, "near-break warning fires only once per part")
+	_check(main29.boss.part_frac("arm_r") < 0.35, "part fraction tracks the damage")
+
+	# A real combo hit floats a damage number.
+	main29.boss.set_process(false)
+	main29.boss.set_physics_process(false)
+	main29.player.global_position = main29.boss.global_position + Vector3(2.2, 0.1, 0)
+	main29.player._face_towards(main29.boss.global_position - main29.player.global_position)
+	var dn_before: int = main29._dmg_numbers.active_count()
+	main29.player.try_attack()
+	await _wait_frames(16)
+	_check(main29._dmg_numbers.active_count() > dn_before, "a landed combo hit floats a damage number")
+	main29.queue_free()
+	await _wait_frames(3)
+
+	# Hurt direction: a blow from straight ahead (north, away from
+	# the camera) points the arc at the TOP of the screen.
+	var main30 := await _fresh_main()
+	main30.start_battle()
+	await _wait_frames(6)
+	main30.player.take_damage(5.0, main30.player.global_position + Vector3(0, 0, -5))
+	_check(main30.hud.hurt_arc_strength() > 0.5, "hurt direction arc shows on damage")
+	_check(absf(angle_difference(main30.hud.hurt_arc_angle(), -PI / 2.0)) < 0.35, "a blow from ahead points the arc up-screen")
+	_check(main30.player.last_damage_taken == 5.0, "the taken damage is recorded for its number")
+	main30.queue_free()
+	await _wait_frames(3)
+
+	# In-world condition label + the JUST presentation + guide level.
+	var main31 := await _fresh_main()
+	main31.start_battle()
+	main31.boss._skill_timer = 99999.0
+	main31.boss._melee_cooldown = 99999.0
+	await _just_dodge_once(main31)
+	_check(main31.boss.condition_display_text().contains("1/3"), "the world label over the core shows the count (1/3)")
+	_check(main31.boss.condition_label_visible(), "the world condition label is visible in battle")
+	_check(main31.hud.just_banner_text().begins_with("JUST!"), "the just dodge uses the dedicated JUST display")
+	main31._present_just("JUST! テスト")
+	_check(main31.hud.just_alpha() > 0.3, "the JUST display is up right after presentation")
+	main31.cycle_guide_level()  # 2 -> 1
+	_check(not main31.boss.condition_label_visible(), "guide level 1 hides the world condition label")
+	main31.cycle_guide_level()  # 1 -> 0
+	_check(not main31._dmg_numbers.numbers_enabled, "guide level 0 turns damage numbers off")
+	main31.cycle_guide_level()  # 0 -> 2
+	_check(main31.boss.condition_label_visible(), "guide level full restores the world label")
+	main31.queue_free()
+	await _wait_frames(3)
+
+	# Mob cast timing ring: contracts onto the cast radius (1.7).
+	var main32 := await _fresh_main()
+	var cmob := Mob.new()
+	cmob.spec = EnemyData.mob_spec("imp", "flame", "cast")
+	cmob.position = Vector3(5, 0.1, 5)
+	main32.add_child(cmob)
+	cmob.target = main32.player
+	cmob._begin_cast()
+	_check(cmob.cast_ring_radius() > 1.7 * 1.5, "mob cast ring starts wide (%.2f)" % cmob.cast_ring_radius())
+	cmob._t = 0.12
+	await _wait_frames(3)
+	_check(cmob.cast_ring_radius() > 0.0 and absf(cmob.cast_ring_radius() - 1.7) < 0.35, "mob cast ring meets the cast radius at firing (%.2f)" % cmob.cast_ring_radius())
+	main32.queue_free()
+	await _wait_frames(3)
+
+	# Rubble reflect marker: on while it can be batted back, off the
+	# moment it is reflected.
+	var main33 := await _fresh_main()
+	main33.debug_start_battle("gravia")
+	main33.start_battle()
+	main33.boss._skill_timer = 99999.0
+	main33.boss._melee_cooldown = 99999.0
+	main33.player.global_position = main33.boss.global_position + Vector3(3, 0.1, 0)
+	main33.boss._begin_telegraph()
+	main33.boss._fire_skill()
+	await _wait_frames(4)
+	var rub = main33.boss.get_active_rubble()
+	_check(rub != null and rub.marker_visible(), "the flying rubble shows its reflect marker")
+	if rub != null:
+		rub.reflect()
+		_check(not rub.marker_visible(), "the marker hides the moment the rubble is reflected")
+	main33.queue_free()
+	await _wait_frames(3)
+
 	print("RESULT: passes=%d failures=%d" % [_passes, _failures])
 	get_tree().quit(1 if _failures > 0 else 0)
 

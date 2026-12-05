@@ -21,6 +21,7 @@ signal charge_stopped
 signal rubble_reflected
 signal hit_registered(airborne: bool)  ## a hit landed; airborne = struck from the air
 signal part_broken(part_id: String)
+signal part_near_break(part_id: String)  ## a part core dropped under 35% HP (once per part)
 signal toppled                       ## Gravia: knocked out of the sky by air attacks
 signal electrocuted                  ## Volt: his own strike conducted through wet ground
 signal gravity_flip_warning
@@ -136,6 +137,18 @@ var _body_color := Color(0.33, 0.31, 0.39)
 var _telegraph_ring: MeshInstance3D
 var _telegraph_inner: MeshInstance3D
 var _telegraph_edge: MeshInstance3D
+## v11 timing guide: a bright ring that starts wide and contracts
+## onto the exact blast radius at the firing instant, so "when" is
+## as readable as "where". It is reused for the charge windup, where
+## it collapses onto the boss as the charge launches.
+var _telegraph_timing: MeshInstance3D
+var _telegraph_timing_mat: StandardMaterial3D
+var _charge_windup_duration := CHARGE_WINDUP
+const TIMING_START := 2.1  ## timing ring starts at this x blast radius
+## v11 in-world condition display: compact progress floating over
+## the boss's core, fed by main (which owns the variation state).
+var _cond_label: Label3D
+var _cond_text := ""
 var _pillar: MeshInstance3D
 var _pillar_mat: ShaderMaterial
 var _pillar_timer := 0.0
@@ -272,6 +285,7 @@ func _build_body() -> void:
 		_build_core_sphere()
 	_build_core_fx(core_col, light_col, model_ok)
 	_build_parts(core_col)
+	_build_condition_label()
 	# Lightning builds crackle: arc emitters on the spear tip and the
 	# core, switched by fight state in _process.
 	_has_spear = String(spec.get("core_id", "")) == "lightning"
@@ -591,6 +605,27 @@ func _build_skill_visuals() -> void:
 	_telegraph_edge.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_telegraph_edge.visible = false
 
+	# Timing ring (v11): a unit ring AT the blast radius, scaled up
+	# at the telegraph's start and contracting so it lands exactly
+	# on the edge torus at the firing instant. White-cyan and
+	# additive so it reads as a guide, not as part of the blast.
+	_telegraph_timing_mat = StandardMaterial3D.new()
+	_telegraph_timing_mat.albedo_color = Color(0.85, 0.98, 1.0, 0.4)
+	_telegraph_timing_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_telegraph_timing_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	_telegraph_timing_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_telegraph_timing = MeshInstance3D.new()
+	var ttm := TorusMesh.new()
+	ttm.inner_radius = _area_radius - 0.07
+	ttm.outer_radius = _area_radius + 0.07
+	ttm.rings = 64
+	ttm.ring_segments = 6
+	_telegraph_timing.mesh = ttm
+	_telegraph_timing.scale.y = 0.15
+	_telegraph_timing.material_override = _telegraph_timing_mat
+	_telegraph_timing.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_telegraph_timing.visible = false
+
 	# Fire pillar shown at the moment of firing (flame core):
 	# a shader column of rising, churning flame with a white-hot
 	# heart (v8) instead of the old flat emissive cylinder.
@@ -651,6 +686,7 @@ func _attach_skill_visuals() -> void:
 		get_parent().add_child(_telegraph_ring)
 		get_parent().add_child(_telegraph_inner)
 		get_parent().add_child(_telegraph_edge)
+		get_parent().add_child(_telegraph_timing)
 		get_parent().add_child(_pillar)
 		get_parent().add_child(_bolt)
 		get_parent().add_child(_lane)
@@ -659,9 +695,64 @@ func _hide_skill_visuals() -> void:
 	_telegraph_ring.visible = false
 	_telegraph_inner.visible = false
 	_telegraph_edge.visible = false
+	_telegraph_timing.visible = false
 	_pillar.visible = false
 	_bolt.visible = false
 	_lane.visible = false
+
+## Current world radius of the timing ring, or -1 while no timing
+## guide is up. Verification reads this to prove the ring lands on
+## the blast radius exactly at the firing instant.
+func telegraph_timing_radius() -> float:
+	if _telegraph_timing == null or not _telegraph_timing.visible:
+		return -1.0
+	return _area_radius * _telegraph_timing.scale.x
+
+## Drive the timing ring for the current telegraph fraction
+## (frac = time remaining / duration, 1 -> 0): the ring's radius
+## eases from TIMING_START x the blast radius down to exactly the
+## blast radius, brightening as the instant approaches.
+func _update_timing_ring(frac: float, center: Vector3, y := 0.09) -> void:
+	var k := lerpf(1.0, TIMING_START, clampf(frac, 0.0, 1.0))
+	_telegraph_timing.global_position = center + Vector3(0, y, 0)
+	_telegraph_timing.scale = Vector3(k, 0.15, k)
+	_telegraph_timing_mat.albedo_color.a = lerpf(0.95, 0.35, clampf(frac, 0.0, 1.0))
+	_telegraph_timing.visible = true
+
+# ------------------------------------------------- condition display
+
+## The in-world progress label over the core (v11): main feeds it
+## compact text ("how much more" for the focused variation) so the
+## condition can be tracked without opening the HUD panel.
+func _build_condition_label() -> void:
+	_cond_label = Label3D.new()
+	_cond_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	_cond_label.pixel_size = 0.0058
+	_cond_label.font_size = 58
+	_cond_label.outline_size = 12
+	_cond_label.outline_modulate = Color(0, 0, 0, 0.85)
+	_cond_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_cond_label.modulate = Color(0.92, 0.96, 1.0)
+	var path := "res://assets/noto-sans-jp-v57-japanese-regular.ttf"
+	if ResourceLoader.exists(path):
+		_cond_label.font = load(path) as Font
+	_cond_label.position = Vector3(0, 4.5 * float(spec.get("scale", 1.0)), 0)
+	_cond_label.visible = false
+	add_child(_cond_label)
+
+func set_condition_display(text: String, ready: bool) -> void:
+	_cond_text = text
+	if _cond_label == null:
+		return
+	_cond_label.text = text
+	_cond_label.modulate = Color(1.0, 0.85, 0.3) if ready else Color(0.92, 0.96, 1.0)
+	_cond_label.visible = text != "" and hp > 0.0
+
+func condition_display_text() -> String:
+	return _cond_text
+
+func condition_label_visible() -> bool:
+	return _cond_label != null and _cond_label.visible
 
 ## The flame-pillar shader: two octaves of value noise scrolling
 ## upward make the column churn and rise; the heart of the column
@@ -829,7 +920,7 @@ func cleanup_visuals() -> void:
 		if is_instance_valid(e["node"]):
 			(e["node"] as Node).queue_free()
 	_shards.clear()
-	for n in [_telegraph_ring, _telegraph_inner, _telegraph_edge, _pillar, _bolt, _lane]:
+	for n in [_telegraph_ring, _telegraph_inner, _telegraph_edge, _telegraph_timing, _pillar, _bolt, _lane]:
 		if is_instance_valid(n) and (n as Node).get_parent() != null:
 			(n as Node).get_parent().remove_child(n)
 			(n as Node).queue_free()
@@ -1027,13 +1118,23 @@ func _physics_process(delta: float) -> void:
 			_telegraph_timer -= delta
 			var frac := clampf(_telegraph_timer / _telegraph_duration, 0.0, 1.0)
 			_telegraph_inner.scale = Vector3(frac, 1.0, frac)
+			_update_timing_ring(frac, _telegraph_center)
 			if _telegraph_timer <= 0.0:
 				_fire_skill()
 		State.CHARGE_WINDUP:
 			velocity = Vector3.ZERO
 			_charge_windup_timer -= delta
+			# The timing ring collapses onto the boss: when it closes,
+			# the charge launches (the counter window's "when").
+			var cfrac := clampf(_charge_windup_timer / _charge_windup_duration, 0.0, 1.0)
+			var cr := lerpf(1.7, 3.6, cfrac) / _area_radius
+			_telegraph_timing.global_position = global_position + Vector3(0, 0.09, 0)
+			_telegraph_timing.scale = Vector3(cr, 0.15, cr)
+			_telegraph_timing_mat.albedo_color.a = lerpf(0.95, 0.35, cfrac)
+			_telegraph_timing.visible = true
 			if _charge_windup_timer <= 0.0:
 				_lane.visible = false
+				_telegraph_timing.visible = false
 				_state = State.CHARGE
 				_charge_timer = CHARGE_TIME
 				_charge_hit_done = false
@@ -1045,7 +1146,7 @@ func _physics_process(delta: float) -> void:
 			if not _charge_hit_done and dist <= 1.9:
 				_charge_hit_done = true
 				if target.has_method("take_damage"):
-					target.take_damage(_charge_damage * (0.5 if _spear_broken else 1.0))
+					target.take_damage(_charge_damage * (0.5 if _spear_broken else 1.0), global_position)
 				emit_signal("ground_slam", target.global_position)
 			_charge_timer -= delta
 			var flat := Vector3(global_position.x, 0.0, global_position.z)
@@ -1085,7 +1186,7 @@ func _do_melee_strike(dist: float) -> void:
 			var dmg := _melee_damage
 			if _arm_broken["arm_r"] and _arm_broken["arm_l"]:
 				dmg *= 0.55  # no arms left to swing: the slam is weaker
-			target.take_damage(dmg)
+			target.take_damage(dmg, global_position)
 
 func _clamp_to_arena() -> void:
 	global_position = MeshKit.clamp_to_radius(global_position, Vector3.ZERO, ARENA_RADIUS)
@@ -1113,12 +1214,14 @@ func _begin_telegraph(duration := -1.0) -> void:
 	_telegraph_inner.visible = true
 	_telegraph_edge.visible = true
 	_telegraph_inner.scale = Vector3.ONE
+	_update_timing_ring(1.0, _telegraph_center)
 	emit_signal("skill_telegraphed", _telegraph_center)
 
 func _fire_skill() -> void:
 	_telegraph_ring.visible = false
 	_telegraph_inner.visible = false
 	_telegraph_edge.visible = false
+	_telegraph_timing.visible = false
 	if _area_tag == "rubble":
 		# Gravity core: the telegraph marks where the thrown rubble
 		# will land. The damage (and its just-dodge judgement) happens
@@ -1187,7 +1290,8 @@ func _begin_charge() -> void:
 	if _arc_tip != null:
 		_arc_tip.restart()
 	_state = State.CHARGE_WINDUP
-	_charge_windup_timer = CHARGE_WINDUP_ENRAGED if enraged else CHARGE_WINDUP
+	_charge_windup_duration = CHARGE_WINDUP_ENRAGED if enraged else CHARGE_WINDUP
+	_charge_windup_timer = _charge_windup_duration
 	if target:
 		var to: Vector3 = target.global_position - global_position
 		to.y = 0.0
@@ -1215,11 +1319,25 @@ func _enter_stagger(duration: float) -> void:
 	_stagger_timer = duration
 	_state = State.STAGGER
 	_lane.visible = false
+	_telegraph_timing.visible = false
 
 # ---------------------------------------------------------------- motion
 
 func _process(delta: float) -> void:
 	_time += delta
+	# Near-break part cores throb (v11): under 35% HP the core's
+	# emission and size pulse hard, so "a few more hits" reads from
+	# across the arena even before the gauge is checked.
+	for pid in _parts:
+		var pe: Dictionary = _parts[pid]
+		if bool(pe["broken"]):
+			continue
+		var pfrac := float(pe["hp"]) / maxf(1.0, float(pe["max_hp"]))
+		if pfrac < 0.35:
+			var pulse := 0.5 + 0.5 * sin(_time * 10.0)
+			(pe["mat"] as StandardMaterial3D).emission_energy_multiplier = 3.6 + 2.2 * pulse
+			var ps := 1.0 + 0.13 * pulse
+			(pe["node"] as Node3D).scale = Vector3(ps, ps, ps)
 	# Neutral: slow heavy sway, core breathing.
 	var t_body := Vector3(0.02 * sin(_time * 0.6), 0.0, 0.03 * sin(_time * 0.45))
 	var t_head := Vector3.ZERO
@@ -1426,7 +1544,8 @@ func _build_parts(core_col: Color) -> void:
 		cup.position = pos + Vector3(0, 0, 0.10)
 		pivot.add_child(cup)
 		_parts[String(p["id"])] = {"hp": float(p["hp"]), "max_hp": float(p["hp"]),
-			"label": String(p["label"]), "node": mi, "mat": mat, "broken": false}
+			"label": String(p["label"]), "node": mi, "mat": mat, "broken": false,
+			"warned": false}
 
 ## World positions of the parts that can still be hit.
 func part_positions() -> Dictionary:
@@ -1439,6 +1558,16 @@ func part_positions() -> Dictionary:
 
 func part_hp(part_id: String) -> float:
 	return float(_parts[part_id]["hp"]) if _parts.has(part_id) else 0.0
+
+func part_max_hp(part_id: String) -> float:
+	return float(_parts[part_id]["max_hp"]) if _parts.has(part_id) else 0.0
+
+## Remaining fraction of a part core (1 = intact, 0 = broken).
+func part_frac(part_id: String) -> float:
+	if not _parts.has(part_id):
+		return 0.0
+	var e: Dictionary = _parts[part_id]
+	return clampf(float(e["hp"]) / maxf(1.0, float(e["max_hp"])), 0.0, 1.0)
 
 func part_is_broken(part_id: String) -> bool:
 	return bool(_parts[part_id]["broken"]) if _parts.has(part_id) else false
@@ -1471,6 +1600,13 @@ func damage_part(part_id: String, amount: float) -> void:
 	else:
 		# The part core flickers harder as it cracks.
 		mat.emission_energy_multiplier = 2.6 + 2.2 * (1.0 - float(e["hp"]) / float(e["max_hp"]))
+		# Crossing into "almost broken" is announced once (v11):
+		# main pairs it with the warning sound and the part gauge
+		# turning red, so the last stretch is a visible target.
+		if float(e["hp"]) / float(e["max_hp"]) < 0.35 and not bool(e["warned"]):
+			e["warned"] = true
+			_parts[part_id] = e
+			emit_signal("part_near_break", part_id)
 
 ## The attacker declares the context of the next hit (from the air
 ## or not) immediately before damaging; take_damage reports it.
@@ -1519,6 +1655,7 @@ func _hide_telegraph_only() -> void:
 	_telegraph_ring.visible = false
 	_telegraph_inner.visible = false
 	_telegraph_edge.visible = false
+	_telegraph_timing.visible = false
 
 # ---------------------------------------------------------------- damage
 
