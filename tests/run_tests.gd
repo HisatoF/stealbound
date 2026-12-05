@@ -579,7 +579,8 @@ func _run() -> void:
 	main21.debug_start_battle("volt")
 	main21.set_declaration(2)
 	_check(main21.declared_rank == 2, "declaration sets the target rank")
-	_check(main21.hud._condition_label.text.contains("宣言中"), "the declared variation shows the detailed breakdown")
+	_check(main21.hud.condition_declared_expanded(), "the declared variation expands into per-component icon rows")
+	_check(bool(main21.hud.condition_state()["variations"][1]["declared"]), "the condition state flags the declared variation")
 	main21.set_declaration(2)
 	_check(main21.declared_rank == 0, "declaring the same rank again withdraws it")
 	main21.set_declaration(3)
@@ -798,7 +799,8 @@ func _run() -> void:
 	main31.boss._skill_timer = 99999.0
 	main31.boss._melee_cooldown = 99999.0
 	await _just_dodge_once(main31)
-	_check(main31.boss.condition_display_text().contains("1/3"), "the world label over the core shows the count (1/3)")
+	var wstate := main31.boss.condition_display_state()
+	_check(wstate.size() >= 1 and int(wstate[0]["count"]) == 1 and int(wstate[0]["needed"]) == 3, "the world strip over the core shows the count as pips (1/3)")
 	_check(main31.boss.condition_label_visible(), "the world condition label is visible in battle")
 	_check(main31.hud.just_banner_text().begins_with("JUST!"), "the just dodge uses the dedicated JUST display")
 	main31._present_just("JUST! テスト")
@@ -871,10 +873,11 @@ func _run() -> void:
 	var bdata := main34._build_screen_data()
 	_check(bdata["slots"].size() == 4 and bdata["owned"].size() == 5, "the build screen shows 4 slots and all 5 owned skills")
 	var syn_found := false
-	for line in bdata["synergy_lines"]:
-		if String(line).contains("成立中"):
+	for s in bdata["synergies"]:
+		if bool(s["active"]):
 			syn_found = true
-	_check(syn_found, "the build screen highlights the live synergy")
+	_check(syn_found, "the build screen data flags the live synergy")
+	_check(main34.hud.build_synergy_active(), "the build screen draws the live synergy link")
 	main34.build_owned_pressed("storm_judgment")
 	_check(main34._build_candidate == "storm_judgment" and p34.equipped_ids.size() == 4, "tapping an owned skill with full slots arms it as the swap candidate")
 	main34.build_slot_pressed(0)
@@ -1002,6 +1005,74 @@ func _run() -> void:
 	await _wait_frames(4)
 	_check(main36.player.hp >= main36.player.max_hp, "stepping behind the boss during its windup dodges the slam")
 	main36.queue_free()
+	await _wait_frames(3)
+
+	# --- Test 37: v13 visual language (icons + pips, detail toggles) -----
+	# Every skill owns an icon; different elements draw differently.
+	var icons_ok := true
+	for sid in EnemyData.SKILLS:
+		var t := IconKit.skill_icon(sid)
+		if t == null or t.get_width() <= 0:
+			icons_ok = false
+	_check(icons_ok, "every skill id has a drawn icon")
+	var fire_px := IconKit.skill_image("flame_dash").get_pixel(64, 70)
+	var grav_px := IconKit.skill_image("gravity_orb").get_pixel(56, 56)
+	_check(fire_px.r > 0.9 and fire_px.g > 0.5 and fire_px.g < 0.8 and fire_px.b < 0.55,
+		"the flame dash icon burns fire-orange at its body (%.2f, %.2f, %.2f)" % [fire_px.r, fire_px.g, fire_px.b])
+	_check(grav_px.b > 0.9 and grav_px.r > 0.6 and grav_px.r < 0.85 and grav_px.g < 0.45,
+		"the gravity orb icon reads purple at its core (%.2f, %.2f, %.2f)" % [grav_px.r, grav_px.g, grav_px.b])
+	_check(IconKit.skill_image("flame_dash").get_data()
+		!= IconKit.skill_image("gravity_orb").get_data(),
+		"different skills draw different icons")
+	_check(IconKit.element_color("fire") != IconKit.element_color("lightning")
+		and IconKit.element_color("lightning") != IconKit.element_color("gravity"),
+		"element colours are mutually distinct")
+	for kind in ["pillar", "strike", "melee", "charge", "rubble", "parts", "parts_broken",
+			"air", "downed", "hits", "hits_over", "finish_air_exposed", "finish_electrocuted",
+			"finish_flipped", "all_lower", "core", "core_dark", "steal", "flag", "fresh", "empty", "met", "hero"]:
+		_check(IconKit.cond_icon(kind).get_width() > 0, "condition icon exists: %s" % kind)
+	for base in ["ignis", "volt", "gravia"]:
+		_check(IconKit.boss_icon(base).get_width() > 0, "boss icon exists: %s" % base)
+	# Component extraction: rank IV carries the chain + the shield.
+	var ivs: Dictionary = EnemyData.variation_states(EnemyData.enemy_spec("ignis"))[3]
+	var kinds37: Array = []
+	for comp in IconKit.components_of(ivs, 2):
+		kinds37.append(String(comp["kind"]))
+	_check(kinds37.has("all_lower") and kinds37.has("hits"), "rank IV components carry the chain and the hit-limit shield")
+	var iii37: Dictionary = EnemyData.variation_states(EnemyData.enemy_spec("volt"))[2]
+	var fin37 := IconKit.components_of(iii37, 0)
+	_check(fin37.size() == 1 and String(fin37[0]["kind"]) == "finish"
+		and IconKit.comp_icon_kind(fin37[0]) == "finish_electrocuted",
+		"volt III is a finish-only component with the electrocution icon")
+	# The map offers its branches as icon cards.
+	var main37 := await _fresh_main()
+	_check(main37.hud.map_option_count() == 2, "the map shows two icon branch cards")
+	# Disclosure: cards up front, sentences behind the detail toggle.
+	main37.choose_branch("ignis")
+	_check(not main37.hud.detail_open(), "the disclosure detail text starts closed")
+	main37.hud._disc_detail_btn.pressed.emit()
+	_check(main37.hud.detail_open(), "the detail toggle opens the full disclosure text")
+	main37.hud._disc_detail_btn.pressed.emit()
+	_check(not main37.hud.detail_open(), "the detail toggle closes it again")
+	# Pips track live progress: one just dodge fills one pip.
+	main37.start_battle()
+	main37.boss._skill_timer = 99999.0
+	main37.boss._melee_cooldown = 99999.0
+	await _just_dodge_once(main37)
+	_check(main37.hud.condition_pip_filled(0, 0) == 1, "one just dodge fills exactly one pip on the panel")
+	var strip := main37.boss.condition_display_state()
+	_check(strip.size() >= 1 and int(strip[0]["count"]) == 1, "the world strip carries the same count")
+	# A naked kill: the result panel explains the miss in icons.
+	main37.boss.take_damage(99999.0)
+	_check(main37.phase == StealMain.Phase.MISSED, "the naked kill still misses")
+	_check(main37.hud.result_row_count() == main37.variations.size(), "the result panel rows one icon line per variation")
+	_check(main37.hud.result_unmet_count() > 0, "the result panel shows the unmet components as icons")
+	_check(not main37.hud.result_detail_open(), "the result sentences start behind the detail toggle")
+	main37.hud._result_detail_btn.pressed.emit()
+	_check(main37.hud.result_detail_open(), "the result detail toggle opens the sentences")
+	# The equip strip shows icons, not names.
+	_check(main37.hud.equip_icon_ids().size() == 4, "the combat equip strip holds four icon slots")
+	main37.queue_free()
 	await _wait_frames(3)
 
 	print("RESULT: passes=%d failures=%d" % [_passes, _failures])

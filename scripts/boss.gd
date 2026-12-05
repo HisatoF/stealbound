@@ -147,8 +147,9 @@ var _charge_windup_duration := CHARGE_WINDUP
 const TIMING_START := 2.1  ## timing ring starts at this x blast radius
 ## v11 in-world condition display: compact progress floating over
 ## the boss's core, fed by main (which owns the variation state).
-var _cond_label: Label3D
-var _cond_text := ""
+var _cond_sprite: Sprite3D
+var _cond_components: Array = []
+var _cond_ready := false
 var _pillar: MeshInstance3D
 var _pillar_mat: ShaderMaterial
 var _pillar_timer := 0.0
@@ -721,38 +722,36 @@ func _update_timing_ring(frac: float, center: Vector3, y := 0.09) -> void:
 
 # ------------------------------------------------- condition display
 
-## The in-world progress label over the core (v11): main feeds it
-## compact text ("how much more" for the focused variation) so the
-## condition can be tracked without opening the HUD panel.
+## The in-world progress strip over the core (v11 text -> v13
+## icons): main feeds it the focused variation's component list
+## plus a pre-rendered icon strip texture, so the condition can be
+## tracked without opening the HUD panel -- and without a single
+## word of text over the boss.
 func _build_condition_label() -> void:
-	_cond_label = Label3D.new()
-	_cond_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	_cond_label.pixel_size = 0.0058
-	_cond_label.font_size = 58
-	_cond_label.outline_size = 12
-	_cond_label.outline_modulate = Color(0, 0, 0, 0.85)
-	_cond_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_cond_label.modulate = Color(0.92, 0.96, 1.0)
-	var path := "res://assets/noto-sans-jp-v57-japanese-regular.ttf"
-	if ResourceLoader.exists(path):
-		_cond_label.font = load(path) as Font
-	_cond_label.position = Vector3(0, 4.5 * float(spec.get("scale", 1.0)), 0)
-	_cond_label.visible = false
-	add_child(_cond_label)
+	_cond_sprite = Sprite3D.new()
+	_cond_sprite.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	_cond_sprite.pixel_size = 0.0105
+	_cond_sprite.shaded = false
+	_cond_sprite.double_sided = true
+	_cond_sprite.position = Vector3(0, 4.55 * float(spec.get("scale", 1.0)), 0)
+	_cond_sprite.visible = false
+	add_child(_cond_sprite)
 
-func set_condition_display(text: String, ready: bool) -> void:
-	_cond_text = text
-	if _cond_label == null:
+func set_condition_display(components: Array, tex: Texture2D, ready: bool) -> void:
+	_cond_components = components
+	_cond_ready = ready
+	if _cond_sprite == null:
 		return
-	_cond_label.text = text
-	_cond_label.modulate = Color(1.0, 0.85, 0.3) if ready else Color(0.92, 0.96, 1.0)
-	_cond_label.visible = text != "" and hp > 0.0
+	_cond_sprite.texture = tex
+	_cond_sprite.modulate = Color(1.0, 0.9, 0.45) if ready else Color(0.95, 0.97, 1.0)
+	_cond_sprite.visible = tex != null and hp > 0.0
 
-func condition_display_text() -> String:
-	return _cond_text
+## The component list the strip currently shows (verification).
+func condition_display_state() -> Array:
+	return _cond_components
 
 func condition_label_visible() -> bool:
-	return _cond_label != null and _cond_label.visible
+	return _cond_sprite != null and _cond_sprite.visible
 
 ## The flame-pillar shader: two octaves of value noise scrolling
 ## upward make the column churn and rise; the heart of the column

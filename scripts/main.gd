@@ -272,9 +272,11 @@ func _debug_guide_demo() -> void:
 func _debug_show_summary() -> void:
 	fought = ["ignis", "gravia", "volt"]
 	run_results = [
-		{"name": "炎の巨像 イグニス", "skill_name": "フレイムダッシュ", "outcome": "stolen", "reason": ""},
-		{"name": "重力の魔女 グラヴィア", "skill_name": "グラビティオーブ", "outcome": "missed", "reason": "条件未達のまま撃破（瓦礫の弾き返し 1/3）"},
-		{"name": "蒼嵐の騎士 ヴォルト", "skill_name": "ライトニングダッシュ", "outcome": "stolen", "reason": ""},
+		{"name": "炎の巨像 イグニス", "skill_name": "フレイムダッシュ", "outcome": "stolen", "reason": "", "boss_id": "ignis", "skill_id": "flame_dash",
+			"unmet_rows": [{"skill_id": "brand_flare", "met": false, "unmet": [{"kind": "air", "air_kind": "exposed", "count": 2, "needed": 5}]}]},
+		{"name": "重力の魔女 グラヴィア", "skill_name": "グラビティオーブ", "outcome": "missed", "reason": "条件未達のまま撃破（瓦礫の弾き返し 1/3）", "boss_id": "gravia", "skill_id": "gravity_orb",
+			"unmet_rows": [{"skill_id": "gravity_orb", "met": false, "unmet": [{"kind": "layer", "source": "rubble", "count": 1, "needed": 3}]}]},
+		{"name": "蒼嵐の騎士 ヴォルト", "skill_name": "ライトニングダッシュ", "outcome": "stolen", "reason": "", "boss_id": "volt", "skill_id": "lightning_dash", "unmet_rows": []},
 	]
 	# Seed the in-memory codex so the debug summary is self-consistent
 	# (not saved: this path exists for screenshots and layout checks).
@@ -297,53 +299,41 @@ func _show_map() -> void:
 	current_options = EnemyData.branch_options(fought)
 	var final := run_stage >= RUN_STAGES - 1
 	var title := "技の狩猟マップ — 最終戦" if final else "技の狩猟マップ — 第%d戦" % (run_stage + 1)
-	var intro := "奪える技と条件は全て事前に開示される。難しいのは知ることではなく、やり切ること。"
+	# v13: the map speaks in icons; the intro shrinks to one line.
+	var intro := "知ることではなく、やり切ることが難しい。"
 	if final:
-		intro = "残るはこの一体。ここまでで奪った技の組み合わせが、そのまま最終戦の型になる。"
+		intro = "残るはこの一体。"
 	elif run_stage > 0:
-		intro += "\n選ばなかった道は、この周回では二度と行けない。"
+		intro = "選ばなかった道は、この周回では行けない。"
 	var options: Array = []
 	for eid in current_options:
 		var sp := EnemyData.enemy_spec(eid)
-		var names := PackedStringArray()
+		var skills: Array = []
 		for v in sp["variations"]:
-			names.append("%s %s" % [EnemyData.rank_label(int(v["rank"])), EnemyData.SKILLS[v["skill_id"]]["name"]])
+			skills.append({"skill_id": String(v["skill_id"]), "rank": int(v["rank"])})
+		var v1: Dictionary = EnemyData.variation_states(sp)[0]
 		options.append({
 			"id": eid,
 			"place": sp["place"],
 			"boss": sp["name"],
-			"skill_line": "奪える技：%s" % " ／ ".join(names),
-			"cond_line": String(sp["variations"][0]["desc"]),
+			"base_id": String(sp["base_id"]),
+			"skills": skills,
+			"conds": IconKit.components_of(v1, 0),
 		})
 	hud.set_build_button_fresh(player.fresh_ids.size())
-	hud.show_map(title, intro, options, _map_footer_text())
+	hud.show_map(title, intro, options, _map_footer_data())
 
-func _map_footer_text() -> String:
-	var lines := PackedStringArray()
-	if player.skill_ids.is_empty():
-		lines.append("所持スキル：なし")
-	else:
-		var keys := ["Q", "E", "R", "F"]
-		var names := PackedStringArray()
-		for i in player.equipped_ids.size():
-			names.append("[%s]%s" % [keys[i], EnemyData.SKILLS[player.equipped_ids[i]]["name"]])
-		var line := "装備中：%s" % ("、".join(names) if not names.is_empty() else "なし")
-		var un := player.skill_ids.size() - player.equipped_ids.size()
-		line += "（所持 %d種%s）" % [player.skill_ids.size(), "・未装備 %d種" % un if un > 0 else ""]
-		lines.append(line)
+## The map footer as data (v13): the equipped build as icons,
+## owned and codex as bare counts.
+func _map_footer_data() -> Dictionary:
+	var eq: Array = []
+	for i in 4:
+		eq.append(player.equipped_skill(i))
 	var stolen_total := 0
 	for sid in codex:
 		if int(codex[sid].get("stolen", 0)) > 0:
 			stolen_total += 1
-	if stolen_total > 0:
-		var cnames := PackedStringArray()
-		for sid in codex:
-			if int(codex[sid].get("stolen", 0)) > 0:
-				cnames.append("%s ×%d" % [codex[sid]["name"], int(codex[sid]["stolen"])])
-		lines.append("図鑑：これまで奪った技 %d種（%s）" % [stolen_total, "、".join(cnames)])
-	else:
-		lines.append("図鑑：まだ記録がない。奪った技は周回を越えて記録される。")
-	return "\n".join(lines)
+	return {"equip_ids": eq, "owned": player.skill_ids.size(), "codex": stolen_total}
 
 ## Map choice: commit to one branch and move to its disclosure.
 func choose_branch(enemy_id: String) -> void:
@@ -409,7 +399,7 @@ func close_build() -> void:
 	_refresh_equip_display()
 	if _build_return == "intro" and phase == Phase.INTRO:
 		var stage_title := "最終戦" if run_stage >= RUN_STAGES - 1 else "第%d戦" % (run_stage + 1)
-		hud.show_disclosure("%s — %s" % [stage_title, spec["place"]], _disclosure_text())
+		hud.show_disclosure("%s — %s" % [stage_title, spec["place"]], String(spec["base_id"]), String(spec["name"]), _disclosure_text())
 	else:
 		_show_map()
 
@@ -468,24 +458,20 @@ func _build_screen_data() -> Dictionary:
 			"fresh": player.fresh_ids.has(sid),
 			"candidate": sid == _build_candidate,
 		})
-	var syn_lines := PackedStringArray()
+	# v13: synergies travel as data -- the build screen draws the
+	# link between the two icons; no sentence carries it anymore.
+	var syns: Array = []
 	for s in EnemyData.synergy_states(player.equipped_ids):
-		if bool(s["active"]):
-			syn_lines.append("連携【成立中】%s：%s" % [s["name"], s["text"]])
-		else:
-			syn_lines.append("連携【未成立】%s：%s（%s）" % [s["name"], s["text"], s["need"]])
-	if syn_lines.is_empty():
-		syn_lines.append("連携：なし")
-	return {"slots": slots, "owned": owned, "synergy_lines": syn_lines}
+		syns.append({"a_skill": String(s["brand_skill"]),
+			"b_element": String(s["with_element"]), "active": bool(s["active"])})
+	return {"slots": slots, "owned": owned, "synergies": syns}
 
 ## The combat-HUD equip strip + the map button's fresh badge.
 func _refresh_equip_display() -> void:
-	var keys := ["Q", "E", "R", "F"]
-	var lines: Array = []
+	var ids: Array = []
 	for i in 4:
-		var sid := player.equipped_skill(i)
-		lines.append("%s %s" % [keys[i], EnemyData.SKILLS[sid]["name"] if sid != "" else "（空き）"])
-	hud.set_equip_display(lines)
+		ids.append(player.equipped_skill(i))
+	hud.set_equip_display(ids)
 	hud.set_build_button_fresh(player.fresh_ids.size())
 
 ## Keyboard operation of the build screen: 1-8 tap owned skills,
@@ -1291,7 +1277,7 @@ func _setup_battle(enemy_id: String) -> void:
 	_refresh_equip_display()
 	_refresh_condition_hud(false)
 	var stage_title := "最終戦" if run_stage >= RUN_STAGES - 1 else "第%d戦" % (run_stage + 1)
-	hud.show_disclosure("%s — %s" % [stage_title, spec["place"]], _disclosure_text())
+	hud.show_disclosure("%s — %s" % [stage_title, spec["place"]], String(spec["base_id"]), String(spec["name"]), _disclosure_text())
 	hud.setup_declarations(variations)
 
 func _disclosure_text() -> String:
@@ -1395,119 +1381,126 @@ func _variation_unmet_reason(v: Dictionary, ctx: Dictionary) -> String:
 				bits.append("重力反転中のとどめではなかった")
 	return "、".join(bits) if not bits.is_empty() else "条件は満たしていたが上位が優先された"
 
-func _refresh_condition_hud(pop: bool) -> void:
-	var header := "奪取条件 — %s" % spec["name"]
-	var lines := PackedStringArray()
+## The same "why not" as structured components (v13): the result
+## screen draws these as icon + pips (a cracked shield for the hit
+## limit, a hollow finish ring for a mistimed killing blow), so a
+## miss explains itself without a paragraph. An empty list with
+## met=true reads as "fulfilled, but outranked".
+func _variation_unmet_components(v: Dictionary, ctx: Dictionary) -> Array:
+	var out: Array = []
+	for l in v["layers"]:
+		if int(l["count"]) < int(l["needed"]):
+			out.append({"kind": "layer", "source": String(l["source"]),
+				"count": int(l["count"]), "needed": int(l["needed"])})
+	if int(v["parts_broken"]) < int(v["parts_needed"]):
+		out.append({"kind": "parts", "count": int(v["parts_broken"]),
+			"needed": int(v["parts_needed"])})
+	if int(v["air_count"]) < int(v["air_needed"]):
+		out.append({"kind": "air", "air_kind": String(v["air_kind"]),
+			"count": int(v["air_count"]), "needed": int(v["air_needed"])})
+	if bool(v["needs_downed"]) and not bool(v.get("downed_done", false)):
+		out.append({"kind": "downed", "done": false, "count": 0, "needed": 1})
+	if not _hits_ok(v):
+		out.append({"kind": "hits", "count": player_hits,
+			"needed": int(v["max_hits"]), "ok": false})
+	if bool(v["all_lower"]):
+		var lower_open := false
+		for o in variations:
+			if int(o["rank"]) < int(v["rank"]) and not _components_met(o):
+				lower_open = true
+		if lower_open:
+			out.append({"kind": "all_lower", "done": false, "count": 0, "needed": 1})
+	match String(v["finish"]):
+		"air_exposed":
+			if _components_met(v) and not (bool(ctx["airborne_kill"]) and bool(ctx["exposed"])):
+				out.append({"kind": "finish", "finish": "air_exposed", "done": false, "count": 0, "needed": 0})
+		"electrocuted":
+			if _components_met(v) and not bool(ctx["electrocuted"]):
+				out.append({"kind": "finish", "finish": "electrocuted", "done": false, "count": 0, "needed": 0})
+		"flipped":
+			if _components_met(v) and not bool(ctx["flipped"]):
+				out.append({"kind": "finish", "finish": "flipped", "done": false, "count": 0, "needed": 0})
+	return out
+
+## Is a variation's component bundle fulfilled for DISPLAY --
+## including the all_lower chain and the hit limit (the panel's
+## gold check must mean the same thing as the grant logic)?
+func _display_met(v: Dictionary) -> bool:
+	if not _components_met(v):
+		return false
+	if bool(v["all_lower"]):
+		if not _hits_ok(v):
+			return false
+		for o in variations:
+			if int(o["rank"]) < int(v["rank"]) and not _components_met(o):
+				return false
+	return true
+
+## The condition state every surface renders (v13): per variation
+## the component list (IconKit), the declared flag and the met
+## flag. The HUD turns it into icons + pips; nothing here is a
+## sentence anymore.
+func _condition_state() -> Dictionary:
+	var vars: Array = []
 	for v in variations:
-		var rlabel := EnemyData.rank_label(int(v["rank"]))
-		var met := _components_met(v)
-		if int(v["rank"]) == declared_rank:
-			# Declared: the full component breakdown (the bonus).
-			lines.append("★宣言中【%s】%s" % [rlabel, v["skill_name"]])
-			for l in v["layers"]:
-				var mark := "●" if int(l["count"]) >= int(l["needed"]) else "・"
-				lines.append("　%s %s %d / %d" % [mark, l["text"], int(l["count"]), int(l["needed"])])
-			if int(v["parts_needed"]) > 0 and boss != null:
-				for p in spec.get("parts", []):
-					var pid := String(p["id"])
-					if boss.part_is_broken(pid):
-						lines.append("　✓ %s 破壊" % p["label"])
-					else:
-						lines.append("　・%s HP %d / %d" % [p["label"], int(boss.part_hp(pid)), int(p["hp"])])
-			if int(v["air_needed"]) > 0:
-				var what := "露出中の空中攻撃" if String(v["air_kind"]) == "exposed" else "浮遊への空中攻撃"
-				var mark2 := "●" if int(v["air_count"]) >= int(v["air_needed"]) else "・"
-				lines.append("　%s %s %d / %d" % [mark2, what, int(v["air_count"]), int(v["air_needed"])])
-			if bool(v["needs_downed"]):
-				var dmark := "●" if bool(v.get("downed_done", false)) else "・"
-				lines.append("　%s 落下させる" % dmark)
-			if int(v["max_hits"]) >= 0:
-				var hmark := "●" if _hits_ok(v) else "×"
-				lines.append("　%s 被弾 %d / %d 回まで" % [hmark, player_hits, int(v["max_hits"])])
-			if String(v["finish"]) != "":
-				lines.append("　・とどめ：%s" % v["desc"].split("、")[-1])
-		else:
-			var prog := _variation_progress_text(v)
-			# Display honesty: a finish-only variation has no
-			# components to "achieve", and the top rank is only as
-			# met as its lower ranks + hit limit.
-			var trivial: bool = v["layers"].is_empty() and int(v["parts_needed"]) == 0 \
-				and int(v["air_needed"]) == 0 and not bool(v["needs_downed"]) \
-				and not bool(v["all_lower"])
-			var dmet := met
-			if bool(v["all_lower"]):
-				dmet = met and _hits_ok(v)
-				for o in variations:
-					if int(o["rank"]) < int(v["rank"]) and not _components_met(o):
-						dmet = false
-			var tail := ""
-			if trivial:
-				tail = "（とどめ条件のみ）"
-			elif dmet and String(v["finish"]) != "":
-				tail = "（条件達成・とどめ待ち）"
-			elif dmet:
-				tail = "（条件達成）"
-			lines.append("%s【%s】%s %s%s" % ["●" if dmet and not trivial else "・", rlabel, v["skill_name"], prog, tail])
-	hud.set_conditions(header, lines, steal_ready)
+		var comps := IconKit.components_of(v, player_hits)
+		var declared := int(v["rank"]) == declared_rank
+		if declared and boss != null:
+			# The declaration bonus: per-part HP as data for bars.
+			for comp in comps:
+				if String(comp.get("kind", "")) == "parts":
+					var detail: Array = []
+					for p in spec.get("parts", []):
+						var pid := String(p["id"])
+						detail.append({"frac": boss.part_frac(pid),
+							"broken": boss.part_is_broken(pid)})
+					comp["detail"] = detail
+		if bool(v["all_lower"]):
+			for comp in comps:
+				if String(comp.get("kind", "")) == "all_lower":
+					comp["done"] = _display_met(v)
+					comp["count"] = 1 if _display_met(v) else 0
+		vars.append({
+			"skill_id": String(v["skill_id"]), "rank": int(v["rank"]),
+			"declared": declared, "met": _display_met(v),
+			"components": comps,
+		})
+	return {"mode": "battle", "ready": steal_ready, "variations": vars,
+		"boss_id": String(spec.get("base_id", ""))}
+
+func _refresh_condition_hud(pop: bool) -> void:
+	hud.set_condition_state(_condition_state())
 	_update_condition_world_label()
 	if pop:
 		hud.pop_condition()
 
-## Short source names for the in-world display: the panel carries
-## the full sentences; over the boss only the count matters.
-const WORLD_SOURCE_LABELS := {
-	"pillar": "炎柱ジャスト", "strike": "落雷ジャスト", "melee": "近接ジャスト",
-	"charge": "突進カウンター", "rubble": "瓦礫弾き返し",
-}
-
-## The in-world condition text (v11): the FOCUSED variation only --
-## the declared one, else rank I -- as compact counts over the
-## boss's core. "あとどれだけ" without looking at the panel
-## (proposal ch.05: the remaining count is always visible).
-func _condition_world_text() -> String:
-	if boss == null or phase != Phase.BATTLE or variations.is_empty():
-		return ""
-	if steal_ready:
-		return "★ 奪取可能！\nとどめを刺せ！"
+## The in-world condition strip (v11 text -> v13 icons): the
+## FOCUSED variation only -- the declared one, else rank I -- as
+## an icon strip over the boss's core. "あとどれだけ" without
+## looking at the panel, and without words (proposal ch.05).
+func _focused_variation() -> Dictionary:
 	var v: Dictionary = variations[0]
 	for o in variations:
 		if int(o["rank"]) == declared_rank:
 			v = o
 			break
-	var bits := PackedStringArray()
-	for l in v["layers"]:
-		bits.append("%s %d/%d" % [String(WORLD_SOURCE_LABELS.get(String(l["source"]), String(l["source"]))), int(l["count"]), int(l["needed"])])
-	if int(v["parts_needed"]) > 0:
-		bits.append("部位破壊 %d/%d" % [int(v["parts_broken"]), int(v["parts_needed"])])
-	if int(v["air_needed"]) > 0:
-		bits.append("空中攻撃 %d/%d" % [int(v["air_count"]), int(v["air_needed"])])
-	if int(v["max_hits"]) >= 0:
-		bits.append("被弾 %d/%dまで" % [player_hits, int(v["max_hits"])])
-	var head := "【%s】%s" % [EnemyData.rank_label(int(v["rank"])), String(v["skill_name"])]
-	if bits.is_empty():
-		return head + "\n（とどめ条件のみ）"
-	return head + "\n" + "　".join(bits)
+	return v
 
 func _update_condition_world_label() -> void:
 	if boss == null:
 		return
-	if guide_level < 2:
-		boss.set_condition_display("", false)
-	else:
-		boss.set_condition_display(_condition_world_text(), steal_ready)
-
-## One-line progress for an undeclared variation.
-func _variation_progress_text(v: Dictionary) -> String:
-	var bits := PackedStringArray()
-	for l in v["layers"]:
-		bits.append("%d/%d" % [int(l["count"]), int(l["needed"])])
-	if int(v["parts_needed"]) > 0:
-		bits.append("部位 %d/%d" % [int(v["parts_broken"]), int(v["parts_needed"])])
-	if int(v["air_needed"]) > 0:
-		bits.append("空中 %d/%d" % [int(v["air_count"]), int(v["air_needed"])])
-	if int(v["max_hits"]) >= 0:
-		bits.append("被弾 %d/%d" % [player_hits, int(v["max_hits"])])
-	return " ".join(bits)
+	if guide_level < 2 or phase != Phase.BATTLE or variations.is_empty():
+		boss.set_condition_display([], null, false)
+		return
+	var v := _focused_variation()
+	var comps := IconKit.components_of(v, player_hits)
+	if bool(v["all_lower"]):
+		for comp in comps:
+			if String(comp.get("kind", "")) == "all_lower":
+				comp["done"] = _display_met(v)
+				comp["count"] = 1 if _display_met(v) else 0
+	var tex := IconKit.render_strip(String(v["skill_id"]), int(v["rank"]), comps, steal_ready)
+	boss.set_condition_display(comps, tex, steal_ready)
 
 func start_battle() -> void:
 	if phase == Phase.MAP and not current_options.is_empty():
@@ -1543,7 +1536,13 @@ func _start_road() -> void:
 	phase = Phase.ROAD
 	_road_waves = EnemyData.road_waves(current_enemy_id)
 	_wave_index = 0
-	hud.set_conditions("道中【ボスの予習】", EnemyData.road_hint(current_enemy_id), false)
+	# v13: the road panel is the boss portrait + the rank I
+	# condition icons -- the rehearsal read at a glance. (The
+	# teaching sentences live in the disclosure's detail text.)
+	var st := _condition_state()
+	st["mode"] = "road"
+	st["variations"] = [st["variations"][0]] if not st["variations"].is_empty() else []
+	hud.set_condition_state(st)
 	_spawn_wave(0)
 
 func _spawn_wave(i: int) -> void:
@@ -1673,12 +1672,14 @@ func _on_boss_skill_fired(center: Vector3, radius: float, tag: String) -> void:
 	if not inside:
 		return
 	if player.is_invincible() or player.msec_since_dodge_start() <= JUST_WINDOW_MSEC:
-		# Just dodge through the area skill: progress the steal condition.
+		# Just dodge through the area skill: progress the steal
+		# condition. The JUST display carries the count only --
+		# which condition it fed is the icon panel's job (v13).
 		var jtext := "JUST!"
 		if _advance_layers(tag) and not steal_ready:
 			for l in layers:
 				if l["source"] == tag:
-					jtext = "JUST! %s %d / %d" % [l["text"], int(l["count"]), int(l["needed"])]
+					jtext = "JUST! %d / %d" % [int(l["count"]), int(l["needed"])]
 					break
 		_present_just(jtext)
 	else:
@@ -1707,7 +1708,7 @@ func _on_rubble_reflected() -> void:
 	if _advance_layers("rubble") and not steal_ready:
 		for l in layers:
 			if l["source"] == "rubble":
-				hud.banner("弾き返した！ %s %d / %d" % [l["text"], int(l["count"]), int(l["needed"])])
+				hud.banner("弾き返した！ %d / %d" % [int(l["count"]), int(l["needed"])])
 				break
 
 func _on_charge_started() -> void:
@@ -1882,7 +1883,7 @@ func _progress_summary() -> String:
 func _on_boss_died() -> void:
 	sfx.play("die", -1.0)
 	_add_shake(0.45)
-	boss.set_condition_display("", false)
+	boss.set_condition_display([], null, false)
 	# Death spectacle (v8): a double shockwave, debris and dust at
 	# the falling colossus, and a hard flash of its own light.
 	_spawn_ring(boss.global_position, _accent, 6.0, 0.6)
@@ -1915,15 +1916,25 @@ func _on_boss_died() -> void:
 		player.unlock_skill(granted["skill_id"])
 		_codex_record_skill(granted["skill_id"], granted["skill_name"], true)
 		var others := PackedStringArray()
+		var rows: Array = []
+		var unmet_rows: Array = []
+		rows.append({"skill_id": String(granted["skill_id"]), "boss_id": "",
+			"outcome": "stolen", "met": true, "unmet": []})
 		for v in variations:
 			if v["skill_id"] == granted["skill_id"]:
 				continue
-			if _variation_met(v, ctx):
+			var vmet := _variation_met(v, ctx)
+			var vunmet: Array = [] if vmet else _variation_unmet_components(v, ctx)
+			rows.append({"skill_id": String(v["skill_id"]), "boss_id": "",
+				"outcome": "", "met": vmet, "unmet": vunmet})
+			unmet_rows.append({"skill_id": String(v["skill_id"]), "met": vmet, "unmet": vunmet})
+			if vmet:
 				others.append("・ランク%s %s も条件を満たしていたが、最上位優先で今回は奪えない" % [EnemyData.rank_label(int(v["rank"])), v["skill_name"]])
 			else:
 				others.append("・ランク%s %s：%s" % [EnemyData.rank_label(int(v["rank"])), v["skill_name"], _variation_unmet_reason(v, ctx)])
 		run_results.append({"name": spec["name"], "skill_name": granted["skill_name"],
-			"outcome": "stolen",
+			"outcome": "stolen", "boss_id": String(spec.get("base_id", "")),
+			"skill_id": String(granted["skill_id"]), "unmet_rows": unmet_rows,
 			"reason": "他バリエーション：%s" % "／".join(others) if not others.is_empty() else ""})
 		_start_steal_fx(boss.core_world_position())
 		sfx.play("steal", -1.0)
@@ -1941,30 +1952,49 @@ func _on_boss_died() -> void:
 			text += "\n全ての戦いを終えた！ 周回の結果を見よう。"
 		else:
 			text += "練習用ゴーレムで試すか、次の戦いへ進もう。"
-		hud.show_result(text, true, true, "周回の結果へ" if last else "次の戦いへ")
+		hud.show_result({"kind": "won", "headline_skill": String(granted["skill_id"]),
+			"rows": rows, "detail": text}, true, true, "周回の結果へ" if last else "次の戦いへ")
 	else:
 		phase = Phase.MISSED
 		boss.extinguish_core()  # the unclaimed core shatters dark
 		player.input_enabled = false
 		var reasons := PackedStringArray()
+		var mrows: Array = []
+		var munmet_rows: Array = []
 		for v in variations:
 			reasons.append("ランク%s %s：%s" % [EnemyData.rank_label(int(v["rank"])), v["skill_name"], _variation_unmet_reason(v, ctx)])
+			var vunmet := _variation_unmet_components(v, ctx)
+			mrows.append({"skill_id": String(v["skill_id"]), "boss_id": "",
+				"outcome": "missed", "met": false, "unmet": vunmet})
+			munmet_rows.append({"skill_id": String(v["skill_id"]), "met": false, "unmet": vunmet})
 		run_results.append({"name": spec["name"], "skill_name": spec["skill_name"],
-			"outcome": "missed",
+			"outcome": "missed", "boss_id": String(spec.get("base_id", "")),
+			"skill_id": String(spec.get("skill_id", "")), "unmet_rows": munmet_rows,
 			"reason": "どのバリエーションも未達（%s）" % "／".join(reasons)})
 		var text := "取り逃がし…\n\nどのバリエーションの条件も満たさないまま倒したため、技は全て失われた。\n%s\nアーケード式：この周回では二度と奪えない。\n" % "\n".join(reasons)
 		if last:
 			text += "\n全ての戦いを終えた。周回の結果を見よう。"
 		else:
 			text += "次の戦いへ進むことはできる。"
-		hud.show_result(text, false, true, "周回の結果へ" if last else "次の戦いへ")
+		hud.show_result({"kind": "missed", "headline_skill": "",
+			"rows": mrows, "detail": text}, false, true, "周回の結果へ" if last else "次の戦いへ")
 
 func _on_player_died() -> void:
 	if phase == Phase.WON:
 		return
 	phase = Phase.DEAD
 	player.input_enabled = false
-	hud.show_result("倒れてしまった…\n\n条件の進捗は %s だった。\n周回は没収されない（アーケード式なのは技だけ）。\n%sのいるステージ頭から再挑戦できる。" % [_progress_summary(), spec["name"]], false, false, "次の戦いへ", true)
+	# v13: the death panel shows how far the focused hunt got, as
+	# the same icon + pips; the sentences sit behind 詳細.
+	var rows: Array = []
+	if not variations.is_empty():
+		var v := _focused_variation()
+		rows.append({"skill_id": String(v["skill_id"]), "boss_id": "",
+			"outcome": "", "met": false,
+			"unmet": IconKit.components_of(v, player_hits)})
+	hud.show_result({"kind": "dead", "headline_skill": "", "rows": rows,
+		"detail": "倒れてしまった…\n\n条件の進捗は %s だった。\n周回は没収されない（アーケード式なのは技だけ）。\n%sのいるステージ頭から再挑戦できる。" % [_progress_summary(), spec["name"]]},
+		false, false, "次の戦いへ", true)
 
 ## Run summary (proposal ch.05): what was stolen, what was missed
 ## and why, and which roads were never taken — nothing is lost
@@ -2011,7 +2041,34 @@ func _show_run_summary() -> void:
 			kinds += 1
 	lines.append("")
 	lines.append("図鑑に記録された技は通算 %d 種。次の周回は素の状態から始まる。" % kinds)
-	hud.show_result("\n".join(lines), false, false)
+	# v13: the summary is icon rows -- boss portrait, stolen skill,
+	# outcome icon, and (for a miss) the first unmet components.
+	# The full account stays behind the 詳細 toggle.
+	var rows: Array = []
+	var n_stolen := 0
+	var n_missed := 0
+	for r in run_results:
+		if r["outcome"] == "stolen":
+			n_stolen += 1
+		else:
+			n_missed += 1
+		var unmet: Array = []
+		if r["outcome"] == "missed":
+			for ur in r.get("unmet_rows", []):
+				if not ur.get("unmet", []).is_empty():
+					unmet = ur["unmet"]
+					break
+		rows.append({"skill_id": String(r.get("skill_id", "")),
+			"boss_id": String(r.get("boss_id", "")), "outcome": String(r["outcome"]),
+			"met": r["outcome"] == "stolen", "unmet": unmet})
+	for base in EnemyData.BASE_BOSSES:
+		if not fought.has(base):
+			var sp := EnemyData.enemy_spec(base)
+			rows.append({"skill_id": String(sp["skill_id"]), "boss_id": base,
+				"outcome": "", "met": false, "unmet": []})
+	hud.show_result({"kind": "summary", "headline_skill": "", "rows": rows,
+		"counts": {"stolen": n_stolen, "missed": n_missed, "codex": kinds},
+		"detail": "\n".join(lines)}, false, false)
 
 func _spawn_dummy() -> void:
 	if not _dummy:
