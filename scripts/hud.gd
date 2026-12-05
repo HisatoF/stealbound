@@ -614,6 +614,10 @@ func _build_map() -> void:
 	_map_footer_box = VBoxContainer.new()
 	_map_footer_box.add_theme_constant_override("separation", 4)
 	vb.add_child(_map_footer_box)
+	# Icon credits (CC BY 3.0): a small line in the map corner.
+	var credit := _label("Icons: game-icons.net (CC BY 3.0) — Lorc / Delapouite / Skoll / sbed / DarkZaitzev", 11, Color(0.45, 0.49, 0.60))
+	credit.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(credit)
 	_map_panel = cc
 	_map_panel.visible = false
 

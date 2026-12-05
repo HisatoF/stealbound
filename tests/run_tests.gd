@@ -1017,7 +1017,7 @@ func _run() -> void:
 	_check(icons_ok, "every skill id has a drawn icon")
 	var fire_px := IconKit.skill_image("flame_dash").get_pixel(64, 70)
 	var grav_px := IconKit.skill_image("gravity_orb").get_pixel(56, 56)
-	_check(fire_px.r > 0.9 and fire_px.g > 0.5 and fire_px.g < 0.8 and fire_px.b < 0.55,
+	_check(fire_px.r > 0.9 and fire_px.g > 0.35 and fire_px.g < 0.55 and fire_px.b < 0.2,
 		"the flame dash icon burns fire-orange at its body (%.2f, %.2f, %.2f)" % [fire_px.r, fire_px.g, fire_px.b])
 	_check(grav_px.b > 0.9 and grav_px.r > 0.6 and grav_px.r < 0.85 and grav_px.g < 0.45,
 		"the gravity orb icon reads purple at its core (%.2f, %.2f, %.2f)" % [grav_px.r, grav_px.g, grav_px.b])

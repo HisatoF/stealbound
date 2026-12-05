@@ -774,6 +774,79 @@ VARIATIONS に宣言し、戦闘中は全バリエーションが同時に進捗
   （v11の文字表示でも同種の既知課題。同内容は条件パネルに常時
   あるため情報は失われない）。
 
+## 第14イテレーション: アイコン素材の差し替え（game-icons.net）
+
+ユーザーの問い「これらのアイコンは世界観にあっているか？」への対応。
+第13のコード描画アイコンは色分けと可読性は合っていたが、画風が
+フラットで丸みのあるカジュアル寄りピクトグラムで、厚塗りダーク
+ファンタジーの質感（金属・石・ルーン、ボスの威圧感）と合って
+いなかった（イグニスのシルエットは炉の口が笑顔に見えた）。
+見繕った候補セット（game-icons.net の太いシルエット、CC BY 3.0）
+をユーザーが承認し、全枠を差し替えた。
+
+### 差し替え方式
+- 候補SVG（背景矩形を除去）を `tools/rasterize_icons.gd` で
+  224pxの白シルエットPNGにラスタライズし、`assets/icons/` に配置。
+- `scripts/icon_kit.gd` の内部を「コード描画→テクスチャ読込＋
+  実行時着色」に差し替え。呼び出し側API（skill_icon / cond_icon /
+  boss_icon / element_icon）は不変で、HUD・ビルド画面・ワールド帯
+  は無改修。着色は従来の文法どおり（属性色／金／鋼／緑・赤）。
+- ピップ・リング・空き枠（破線リング）等のUI記号はコード描画を維持。
+
+### 実画面で判断した代替差し替え（3件）
+- ライトニングランス: 本命 sun-spear は実画面で「爆発」に読めた
+  ため、交差した雷の剣 zeus-sword（Lorc）に差し替え。
+- ヴォルト: black-knight-helm が塔／郵便ポストに読めたため、
+  チェスの騎士 chess-knight（Skoll）に差し替え（即座に騎士と読める）。
+- グラヴィア: witch-face がハロウィンの仮面寄りだったため、
+  フードのローブ robe（Lorc）に差し替え（威圧感のある魔術師像）。
+- 維持した弱点枠: 炎柱＝fire-zone（噴き上がる炎として読める）、
+  ダウン＝falling（転倒する人物として読める）を実画面で確認し本命維持。
+
+### クレジット（CC BY 3.0）
+アイコン素材: game-icons.net — Icons made by Lorc, Delapouite,
+Skoll, sbed, DarkZaitzev. Available on https://game-icons.net
+（CC BY 3.0、商用利用・改変可、クレジット必須）。本作での改変は
+「黒背景の除去と属性色等への着色」。ゲーム内では分岐マップ画面の
+隅に小さく併記。個別対応: スキル＝fire-dash（フレイムダッシュ）/
+fire-tail（残り火）/ rune-stone（刻印フレア）/ fire-silhouette
+（イグニスフォーム）/ lightning-slashes（ライトニングダッシュ）/
+zeus-sword（ライトニングランス）/ teleport（落雷ステップ）/
+lightning-storm（嵐の裁き）/ orbit（グラビティオーブ）/
+unstable-orb（反重力オーブ）/ floating-crystal（反重力フィールド）/
+meteor-impact（天落とし）、条件＝fire-zone（炎柱）/
+power-lightning（落雷）/ crossed-slashes（近接）/ charging-bull
+（突進）/ rock（岩）/ cog（部位）/ cogsplosion（部位破壊済）/
+feathered-wing（空中）/ falling（ダウン）/ shield（被弾）/
+cracked-shield（被弾超過）/ winged-arrow・thunder-struck・
+vertical-flip（フィニッシュ）/ crown（全段達成）/ mineral-heart
+（コア）/ eclipse（喪失コア）/ grab（奪取）/ flying-flag（宣言）/
+sparkles（新着）/ check-mark（達成）/ hooded-figure（主人公）、
+ボス＝rock-golem（イグニス）/ chess-knight（ヴォルト）/ robe
+（グラヴィア）、属性＝burning-embers / sonic-lightning / vortex /
+flaming-claw。
+
+### 第14イテレーション検証結果
+- ロジックテスト: **302項目すべて合格**（アイコン生成系は
+  テクスチャ読込に合わせて更新：炎アイコンの実ピクセル検証は
+  実色域に合わせ、合格数は維持）。
+- 実入力検証（ヘッドレスChromium＋実マウス／実キー）: Webビルドで
+  マップ、開示（イグニス／ヴォルト／グラヴィア）、戦闘（条件
+  パネル＋コア上のアイコン帯）、ビルド、結果集計を表示確認。
+  コンソールエラー0件。弱点枠は実画面スクリーンショットで判断。
+- スクリーンショット: `docs/v14-map.png`、`docs/v14-disclose.png`／
+  `docs/v14-disclose-volt.png`／`docs/v14-disclose-gravia.png`、
+  `docs/v14-combat.png`、`docs/v14-strip.png`、`docs/v14-build.png`、
+  `docs/v14-result.png`。
+- Webミラー pck 24,131,788バイト、SHA-256
+  `34068548177a1c62de6a331d3f3ea0bb794dbac384ff314d491e5a0b4b49e346`
+  （公開URLの配信ハッシュと一致を確認）。Windows版はユーザーの
+  ルールにより作成しない（指示がある時だけ）。
+- 未確認: 新アイコンの「初見での読みやすさ」は実機でのプレイ
+  判定待ち（助手側の静止画確認は手触り・第一印象の証明には
+  ならない）。単色シルエットのため厚塗りの質感そのものは
+  得られず、質感は着色＋紺チップ＋画面側の演出で補う前提。
+
 ## 検証結果（2026-12-04、このVMで実施）
 
 - プロジェクトのインポートとヘッドレス起動: エラーなし（終了時のダミーレンダラ警告のみ、実害なし）

@@ -1,18 +1,24 @@
 class_name IconKit
 extends RefCounted
-## The visual vocabulary (v13): every skill, condition component,
-## element and boss gets ONE icon, drawn in code with a consistent
-## grammar -- the element colour carries the attribute, the shape
-## carries the meaning, pips carry the count. Panels stopped asking
-## the player to READ sentences; the same information now rides on
-## icons + pips + short names, and the full sentences live behind
-## a detail toggle (proposal ch.05: progress is icons and numbers).
+## The visual vocabulary (v13, glyphs swapped in v14): every skill,
+## condition component, element and boss gets ONE icon with a
+## consistent grammar -- the element colour carries the attribute,
+## the shape carries the meaning, pips carry the count. Panels
+## stopped asking the player to READ sentences; the same
+## information now rides on icons + pips + short names, and the
+## full sentences live behind a detail toggle (proposal ch.05:
+## progress is icons and numbers).
 ##
-## Icons are rasterised once into cached ImageTextures from vector
-## primitives (discs, rings, thick segments, polygons), so the HUD,
-## the build screen and the in-world strip all share one look.
+## Since v14 the glyphs are bold silhouettes from game-icons.net
+## (CC BY 3.0; authors credited in README and on the map screen),
+## pre-rasterised white-on-transparent into assets/icons/ by
+## tools/rasterize_icons.gd and tinted here with the grammar's
+## colours, so the HUD, the build screen and the in-world strip
+## all share one look. Pips, rings and the empty-slot mark stay
+## code-drawn.
 
 const SIZE := 112  ## standard icon canvas (px)
+const ICON_DIR := "res://assets/icons/"
 
 static var _cache: Dictionary = {}
 static var _img_cache: Dictionary = {}  ## source rasters (verification)
@@ -21,7 +27,46 @@ static var _img_cache: Dictionary = {}  ## source rasters (verification)
 ## unreliable headless, so verification probes the raster itself.
 static func skill_image(skill_id: String) -> Image:
 	skill_icon(skill_id)
-	return _img_cache["skill:" + skill_id]
+	var info := EnemyData.skill_info(skill_id)
+	var col := element_color(String(info["element_key"]))
+	return _img_cache[_glyph_key(_skill_glyph_name(skill_id), col)]
+
+## Slots whose approved main glyph read poorly on the real
+## screens (v14 check): the sun-spear read as a burst, not a
+## lance, so the lance rides on the crossed zeus-sword instead.
+const SKILL_GLYPH_ALIAS := {"lightning_lance": "alt_lance1"}
+## The knight-helm read as a tower and the witch-face as a
+## Halloween mask; the chess-knight and the robe read instantly.
+const BOSS_GLYPH_ALIAS := {"volt": "alt_volt", "gravia": "alt_gravia"}
+
+static func _skill_glyph_name(skill_id: String) -> String:
+	return String(SKILL_GLYPH_ALIAS.get(skill_id, skill_id))
+
+static func _glyph_key(name: String, col: Color) -> String:
+	return "glyph:" + name + "#" + col.to_html()
+
+## Load one pre-rasterised white silhouette and tint it with the
+## grammar colour. The result is cached as texture AND as the
+## source raster (verification probes the raster itself).
+static func _glyph(name: String, col: Color) -> Texture2D:
+	var key := _glyph_key(name, col)
+	if _cache.has(key):
+		return _cache[key]
+	var tex := load(ICON_DIR + name + ".png") as Texture2D
+	var img := tex.get_image()
+	if img.get_format() != Image.FORMAT_RGBA8:
+		img.convert(Image.FORMAT_RGBA8)
+	if img.get_width() != SIZE:
+		img.resize(SIZE, SIZE, Image.INTERPOLATE_LANCZOS)
+	for y in SIZE:
+		for x in SIZE:
+			var p := img.get_pixel(x, y)
+			if p.a > 0.001:
+				img.set_pixel(x, y, Color(col.r, col.g, col.b, p.a))
+	_img_cache[key] = img
+	var out := _tex(img)
+	_cache[key] = out
+	return out
 
 # ---------------------------------------------------------------- colours
 
@@ -150,106 +195,6 @@ static func _ring(img: Image, c: Vector2, r: float, w: float, col: Color, dash :
 						continue
 				_put(img, x, y, col)
 
-static func _seg(img: Image, a: Vector2, b: Vector2, w: float, col: Color) -> void:
-	var x0 := int(floor(minf(a.x, b.x) - w))
-	var x1 := int(ceil(maxf(a.x, b.x) + w))
-	var y0 := int(floor(minf(a.y, b.y) - w))
-	var y1 := int(ceil(maxf(a.y, b.y) + w))
-	var ab := b - a
-	var len2 := ab.length_squared()
-	for y in range(y0, y1 + 1):
-		for x in range(x0, x1 + 1):
-			var p := Vector2(x, y)
-			var t := 0.0
-			if len2 > 0.001:
-				t = clampf((p - a).dot(ab) / len2, 0.0, 1.0)
-			if p.distance_to(a + ab * t) <= w * 0.5:
-				_put(img, x, y, col)
-
-static func _poly(img: Image, pts: PackedVector2Array, col: Color) -> void:
-	if pts.size() < 3:
-		return
-	var mn := pts[0]
-	var mx := pts[0]
-	for p in pts:
-		mn = mn.min(p)
-		mx = mx.max(p)
-	for y in range(int(floor(mn.y)), int(ceil(mx.y)) + 1):
-		for x in range(int(floor(mn.x)), int(ceil(mx.x)) + 1):
-			var p := Vector2(x, y)
-			var inside := false
-			var j := pts.size() - 1
-			for i in pts.size():
-				var pi := pts[i]
-				var pj := pts[j]
-				if (pi.y > p.y) != (pj.y > p.y):
-					var xint := (pj.x - pi.x) * (p.y - pi.y) / (pj.y - pi.y) + pi.x
-					if p.x < xint:
-						inside = not inside
-				j = i
-			if inside:
-				_put(img, x, y, col)
-
-## Points -> canvas points around centre c with unit u (half-size).
-static func _pts(c: Vector2, u: float, rel: Array) -> PackedVector2Array:
-	var out := PackedVector2Array()
-	for r in rel:
-		out.append(c + Vector2(float(r[0]), float(r[1])) * u)
-	return out
-
-static func _chevron(img: Image, c: Vector2, u: float, up: bool, col: Color, w := 0.16) -> void:
-	var s := 1.0 if up else -1.0
-	_seg(img, c + Vector2(-0.62, 0.34 * s) * u, c + Vector2(0, -0.38 * s) * u, w * u, col)
-	_seg(img, c + Vector2(0, -0.38 * s) * u, c + Vector2(0.62, 0.34 * s) * u, w * u, col)
-
-static func _bolt(img: Image, c: Vector2, u: float, col: Color, stretch := 1.0) -> void:
-	_poly(img, _pts(c, u, [
-		[0.20, -0.88 * stretch], [-0.34, 0.14], [-0.03, 0.14],
-		[-0.20, 0.88 * stretch], [0.36, -0.12], [0.05, -0.12]]), col)
-
-static func _flame(img: Image, c: Vector2, u: float, col: Color) -> void:
-	_poly(img, _pts(c, u, [
-		[0.0, -0.92], [0.16, -0.48], [0.42, -0.18], [0.50, 0.22],
-		[0.36, 0.66], [0.13, 0.86], [-0.13, 0.86], [-0.36, 0.66],
-		[-0.50, 0.22], [-0.40, -0.22], [-0.18, -0.52]]), col)
-	_poly(img, _pts(c, u, [
-		[0.02, -0.30], [0.24, 0.05], [0.22, 0.42], [0.08, 0.68],
-		[-0.10, 0.68], [-0.24, 0.38], [-0.18, 0.0]]), _light(col, 0.4))
-	_disc(img, c + Vector2(0, 0.52) * u, 0.16 * u, _light(col, 0.68))
-
-static func _orb(img: Image, c: Vector2, u: float, col: Color, rings := 1) -> void:
-	_disc(img, c, 0.44 * u, _dark(col, 0.25))
-	_disc(img, c, 0.34 * u, col)
-	_disc(img, c + Vector2(-0.10, -0.12) * u, 0.15 * u, _light(col, 0.55))
-	for r in rings:
-		# A tilted orbit: small discs walked along an ellipse.
-		var tilt := -0.5 + 0.45 * float(r)
-		var steps := 40
-		for i in steps:
-			var t := TAU * float(i) / float(steps)
-			var e := Vector2(cos(t) * 0.78, sin(t) * 0.30)
-			var rot := Vector2(e.x * cos(tilt) - e.y * sin(tilt), e.x * sin(tilt) + e.y * cos(tilt))
-			_disc(img, c + rot * u, 0.045 * u, _light(col, 0.3))
-
-static func _shield(img: Image, c: Vector2, u: float, col: Color, cracked: bool) -> void:
-	_poly(img, _pts(c, u, [
-		[0, -0.80], [0.62, -0.55], [0.62, 0.10], [0.45, 0.55],
-		[0, 0.85], [-0.45, 0.55], [-0.62, 0.10], [-0.62, -0.55]]), col)
-	_poly(img, _pts(c, u, [
-		[0, -0.58], [0.42, -0.38], [0.42, 0.06], [0.30, 0.40],
-		[0, 0.62], [-0.30, 0.40], [-0.42, 0.06], [-0.42, -0.38]]), _light(col, 0.35))
-	if cracked:
-		var dk := Color(0.10, 0.02, 0.02, 0.95)
-		_seg(img, c + Vector2(0.05, -0.55) * u, c + Vector2(-0.12, -0.05) * u, 0.07 * u, dk)
-		_seg(img, c + Vector2(-0.12, -0.05) * u, c + Vector2(0.16, 0.28) * u, 0.07 * u, dk)
-		_seg(img, c + Vector2(0.16, 0.28) * u, c + Vector2(0.02, 0.60) * u, 0.07 * u, dk)
-
-static func _sword(img: Image, c: Vector2, u: float) -> void:
-	_seg(img, c + Vector2(-0.52, 0.52) * u, c + Vector2(0.38, -0.38) * u, 0.13 * u, STEEL)
-	_poly(img, _pts(c, u, [[0.38, -0.38], [0.62, -0.60], [0.52, -0.28]]), STEEL)
-	_seg(img, c + Vector2(-0.30, 0.16) * u, c + Vector2(0.16, 0.62) * u, 0.10 * u, GOLD)
-	_seg(img, c + Vector2(-0.52, 0.52) * u, c + Vector2(-0.68, 0.68) * u, 0.12 * u, STEEL_DARK)
-
 static func _core(img: Image, c: Vector2, u: float, col: Color) -> void:
 	_ring(img, c, 0.62 * u, 0.10 * u, _dark(col, 0.15))
 	_disc(img, c, 0.40 * u, col)
@@ -267,212 +212,78 @@ static func skill_icon(skill_id: String) -> Texture2D:
 	var key := "skill:" + skill_id
 	if _cache.has(key):
 		return _cache[key]
-	var img := _canvas(SIZE, SIZE)
-	var c := Vector2(SIZE, SIZE) * 0.5
-	var u := SIZE * 0.5
 	var info := EnemyData.skill_info(skill_id)
 	var col := element_color(String(info["element_key"]))
-	match skill_id:
-		"flame_dash":
-			_flame(img, c + Vector2(0.14, 0) * u, u * 0.92, col)
-			_seg(img, c + Vector2(-0.80, -0.18) * u, c + Vector2(-0.38, -0.18) * u, 0.10 * u, _light(col))
-			_seg(img, c + Vector2(-0.88, 0.16) * u, c + Vector2(-0.42, 0.16) * u, 0.10 * u, _light(col))
-		"flame_dash_2":
-			_flame(img, c + Vector2(0.30, -0.05) * u, u * 0.78, col)
-			_disc(img, c + Vector2(-0.42, 0.30) * u, 0.13 * u, col)
-			_disc(img, c + Vector2(-0.62, 0.52) * u, 0.10 * u, _light(col))
-			_disc(img, c + Vector2(-0.30, 0.62) * u, 0.08 * u, _light(col, 0.2))
-		"brand_flare":
-			_flame(img, c, u * 0.9, element_color("fire"))
-			_ring(img, c + Vector2(0, 0.08) * u, 0.34 * u, 0.09 * u, Color(1.0, 0.92, 0.55))
-			_disc(img, c + Vector2(0, 0.08) * u, 0.10 * u, Color(1.0, 0.95, 0.65))
-		"ignis_form":
-			_flame(img, c + Vector2(0, 0.10) * u, u * 0.98, col)
-			_poly(img, _pts(c, u, [[-0.52, -0.30], [-0.78, -0.78], [-0.30, -0.52]]), _dark(col, 0.2))
-			_poly(img, _pts(c, u, [[0.52, -0.30], [0.78, -0.78], [0.30, -0.52]]), _dark(col, 0.2))
-			_seg(img, c + Vector2(-0.55, 0.78) * u, c + Vector2(0.55, 0.78) * u, 0.12 * u, _dark(col, 0.35))
-		"lightning_dash":
-			_bolt(img, c + Vector2(0.12, 0) * u, u * 0.92, col)
-			_seg(img, c + Vector2(-0.82, -0.30) * u, c + Vector2(-0.40, -0.30) * u, 0.10 * u, _light(col))
-			_seg(img, c + Vector2(-0.88, 0.05) * u, c + Vector2(-0.44, 0.05) * u, 0.10 * u, _light(col))
-			_seg(img, c + Vector2(-0.82, 0.40) * u, c + Vector2(-0.40, 0.40) * u, 0.10 * u, _light(col))
-		"lightning_lance":
-			_bolt(img, c, u * 0.98, col, 1.0)
-			_poly(img, _pts(c, u, [[-0.10, -0.98], [0.10, -0.98], [0.0, -0.72]]), _light(col, 0.5))
-		"lightning_step":
-			_bolt(img, c + Vector2(0, -0.22) * u, u * 0.62, col)
-			_ring(img, c + Vector2(-0.48, 0.62) * u, 0.20 * u, 0.07 * u, _light(col), 0.9)
-			_ring(img, c + Vector2(0.48, 0.62) * u, 0.20 * u, 0.07 * u, _light(col), 0.9)
-		"storm_judgment":
-			_disc(img, c + Vector2(-0.34, -0.52) * u, 0.30 * u, STEEL_DARK)
-			_disc(img, c + Vector2(0.05, -0.60) * u, 0.36 * u, STEEL_DARK)
-			_disc(img, c + Vector2(0.42, -0.50) * u, 0.28 * u, STEEL_DARK)
-			_seg(img, c + Vector2(-0.55, -0.38) * u, c + Vector2(0.62, -0.38) * u, 0.16 * u, STEEL_DARK)
-			_bolt(img, c + Vector2(-0.34, 0.28) * u, u * 0.52, col)
-			_bolt(img, c + Vector2(0.30, 0.28) * u, u * 0.52, col)
-		"gravity_orb":
-			_orb(img, c, u * 0.95, col, 1)
-		"gravity_orb_2":
-			_orb(img, c, u * 0.95, col, 2)
-		"anti_gravity_field":
-			_ring(img, c + Vector2(0, 0.30) * u, 0.78 * u, 0.09 * u, col)
-			_seg(img, c + Vector2(-0.80, 0.72) * u, c + Vector2(0.80, 0.72) * u, 0.09 * u, _dark(col, 0.2))
-			_chevron(img, c + Vector2(-0.38, 0.22) * u, u * 0.34, true, _light(col))
-			_chevron(img, c + Vector2(0.38, 0.22) * u, u * 0.34, true, _light(col))
-			_chevron(img, c + Vector2(0, 0.05) * u, u * 0.40, true, _light(col, 0.6))
-		"heaven_drop":
-			_disc(img, c + Vector2(0, -0.62) * u, 0.20 * u, col)
-			_poly(img, _pts(c, u, [[-0.16, -0.30], [0.16, -0.30], [0.16, 0.28],
-				[0.42, 0.28], [0, 0.72], [-0.42, 0.28], [-0.16, 0.28]]), col)
-			_seg(img, c + Vector2(-0.55, 0.82) * u, c + Vector2(-0.20, 0.82) * u, 0.08 * u, _light(col))
-			_seg(img, c + Vector2(0.20, 0.82) * u, c + Vector2(0.55, 0.82) * u, 0.08 * u, _light(col))
-		_:
-			_disc(img, c, 0.5 * u, col)
-			_disc(img, c, 0.26 * u, _light(col, 0.5))
-	_img_cache[key] = img
-	var tex := _tex(img)
-	_cache[key] = tex
-	return tex
+	var glyph_name := _skill_glyph_name(skill_id)
+	if ResourceLoader.exists(ICON_DIR + glyph_name + ".png"):
+		var tex := _glyph(glyph_name, col)
+		_cache[key] = tex
+		return tex
+	# Unknown skill: a plain element disc (defensive fallback).
+	var img := _canvas(SIZE, SIZE)
+	var c := Vector2(SIZE, SIZE) * 0.5
+	_disc(img, c, SIZE * 0.25, col)
+	_disc(img, c, SIZE * 0.13, _light(col, 0.5))
+	_img_cache[_glyph_key(glyph_name, col)] = img
+	var tex2 := _tex(img)
+	_cache[key] = tex2
+	return tex2
 
 ## A bare element glyph (the synergy line's partner side).
 static func element_icon(element_key: String) -> Texture2D:
 	var key := "elem:" + element_key
 	if _cache.has(key):
 		return _cache[key]
-	var img := _canvas(SIZE, SIZE)
-	var c := Vector2(SIZE, SIZE) * 0.5
-	var u := SIZE * 0.5
 	var col := element_color(element_key)
-	match element_key:
-		"fire", "brand": _flame(img, c, u * 0.92, col)
-		"lightning": _bolt(img, c, u * 0.95, col)
-		"gravity": _orb(img, c, u * 0.95, col, 1)
-		_: _disc(img, c, 0.5 * u, col)
-	_img_cache[key] = img
-	var tex := _tex(img)
+	var tex: Texture2D
+	if ResourceLoader.exists(ICON_DIR + "elem_" + element_key + ".png"):
+		tex = _glyph("elem_" + element_key, col)
+	else:
+		var img := _canvas(SIZE, SIZE)
+		_disc(img, Vector2(SIZE, SIZE) * 0.5, SIZE * 0.25, col)
+		tex = _tex(img)
 	_cache[key] = tex
 	return tex
 
 # -------------------------------------------------------- condition icons
 
+## The tint each condition glyph reads in (v14): the silhouette
+## carries the meaning, the colour carries the verdict -- element
+## colours for sources, green/red for the hit-limit shield, gold
+## for finishes, the core and the steal.
+static func _cond_color(kind: String) -> Color:
+	match kind:
+		"pillar", "parts", "parts_broken": return element_color("fire")
+		"strike", "charge", "finish_electrocuted": return element_color("lightning")
+		"melee", "hero": return STEEL
+		"rubble": return STONE
+		"air": return SKY
+		"downed", "finish_flipped": return element_color("gravity")
+		"hits": return GOOD
+		"hits_over": return BAD
+		"core_dark": return Color(0.42, 0.44, 0.52)
+		"fresh": return Color(1.0, 0.62, 0.25)
+	return GOLD
+
 static func cond_icon(kind: String) -> Texture2D:
 	var key := "cond:" + kind
 	if _cache.has(key):
 		return _cache[key]
-	var img := _canvas(SIZE, SIZE)
-	var c := Vector2(SIZE, SIZE) * 0.5
-	var u := SIZE * 0.5
-	match kind:
-		"pillar":
-			var col := element_color("fire")
-			_poly(img, _pts(c, u, [[-0.26, 0.72], [-0.26, -0.30], [0, -0.80],
-				[0.26, -0.30], [0.26, 0.72]]), col)
-			_poly(img, _pts(c, u, [[-0.11, 0.72], [-0.11, -0.05], [0, -0.38],
-				[0.11, -0.05], [0.11, 0.72]]), _light(col, 0.55))
-			_seg(img, c + Vector2(-0.62, 0.78) * u, c + Vector2(0.62, 0.78) * u, 0.10 * u, STONE)
-		"strike":
-			_bolt(img, c + Vector2(0, -0.10) * u, u * 0.9, element_color("lightning"))
-			_seg(img, c + Vector2(-0.62, 0.80) * u, c + Vector2(0.62, 0.80) * u, 0.10 * u, STONE)
-		"melee":
-			_sword(img, c, u * 0.95)
-			_seg(img, c + Vector2(0.55, 0.30) * u, c + Vector2(0.72, 0.62) * u, 0.08 * u, SKY)
-			_seg(img, c + Vector2(0.30, 0.55) * u, c + Vector2(0.62, 0.80) * u, 0.08 * u, SKY)
-		"charge":
-			var col := element_color("lightning")
-			_poly(img, _pts(c, u, [[-0.05, -0.55], [0.78, 0], [-0.05, 0.55]]), col)
-			_seg(img, c + Vector2(-0.85, -0.30) * u, c + Vector2(-0.35, -0.30) * u, 0.11 * u, _light(col))
-			_seg(img, c + Vector2(-0.92, 0.05) * u, c + Vector2(-0.38, 0.05) * u, 0.11 * u, _light(col))
-			_seg(img, c + Vector2(-0.85, 0.40) * u, c + Vector2(-0.35, 0.40) * u, 0.11 * u, _light(col))
-		"rubble":
-			var col := element_color("gravity")
-			_poly(img, _pts(c, u, [[-0.55, 0.05], [-0.30, -0.42], [0.28, -0.50],
-				[0.58, -0.02], [0.34, 0.44], [-0.28, 0.46]]), STONE)
-			_seg(img, c + Vector2(-0.28, -0.42) * u, c + Vector2(0.10, 0.05) * u, 0.06 * u, STEEL_DARK)
-			for i in 9:
-				var t := float(i) / 8.0
-				var a := lerpf(2.6, 0.5, t)
-				_disc(img, c + Vector2(cos(a), -sin(a)) * Vector2(0.78, 0.62) * u + Vector2(0, -0.25) * u, 0.055 * u, col)
-			_poly(img, _pts(c + Vector2(0.72, -0.72) * u, u, [[0.16, 0], [-0.02, -0.14], [-0.02, 0.14]]), col)
-		"parts", "parts_broken":
-			var col := element_color("fire")
-			_ring(img, c, 0.52 * u, 0.20 * u, col)
-			for i in 8:
-				var a := TAU * float(i) / 8.0
-				_disc(img, c + Vector2(cos(a), sin(a)) * 0.62 * u, 0.13 * u, col)
-			_disc(img, c, 0.20 * u, _dark(col, 0.3))
-			if kind == "parts_broken":
-				var dk := Color(0.08, 0.02, 0.02, 0.95)
-				_seg(img, c + Vector2(-0.55, -0.62) * u, c + Vector2(-0.08, -0.02) * u, 0.08 * u, dk)
-				_seg(img, c + Vector2(-0.08, -0.02) * u, c + Vector2(0.30, 0.34) * u, 0.08 * u, dk)
-				_seg(img, c + Vector2(0.30, 0.34) * u, c + Vector2(0.12, 0.66) * u, 0.08 * u, dk)
-		"air":
-			_chevron(img, c + Vector2(0, -0.28) * u, u * 0.52, true, SKY)
-			_chevron(img, c + Vector2(0, 0.18) * u, u * 0.52, true, _light(SKY, 0.25))
-			_sword(img, c + Vector2(0.42, 0.30) * u, u * 0.42)
-		"downed":
-			_chevron(img, c + Vector2(0, -0.30) * u, u * 0.55, false, element_color("gravity"))
-			_seg(img, c + Vector2(-0.66, 0.55) * u, c + Vector2(0.66, 0.55) * u, 0.09 * u, STONE)
-			for i in 5:
-				var a := lerpf(-2.6, -0.5, float(i) / 4.0)
-				_disc(img, c + Vector2(cos(a), sin(a)) * 0.42 * u + Vector2(0, 0.55) * u, 0.06 * u, GOLD)
-		"hits":
-			_shield(img, c, u * 0.92, GOOD, false)
-		"hits_over":
-			_shield(img, c, u * 0.92, BAD, true)
-		"finish_air_exposed":
-			_sword(img, c + Vector2(-0.15, 0.05) * u, u * 0.8)
-			_chevron(img, c + Vector2(0.48, -0.42) * u, u * 0.36, true, GOLD)
-			_ring(img, c + Vector2(-0.15, 0.05) * u, 0.30 * u, 0.07 * u, GOLD, 0.8)
-		"finish_electrocuted":
-			_ring(img, c, 0.66 * u, 0.09 * u, GOLD)
-			_bolt(img, c, u * 0.66, element_color("lightning"))
-		"finish_flipped":
-			_ring(img, c, 0.68 * u, 0.08 * u, element_color("gravity"), 1.1)
-			_chevron(img, c + Vector2(0, -0.30) * u, u * 0.40, true, GOLD)
-			_chevron(img, c + Vector2(0, 0.34) * u, u * 0.40, false, GOLD)
-		"all_lower":
-			_chevron(img, c + Vector2(0, 0.48) * u, u * 0.5, true, STEEL_DARK)
-			_chevron(img, c + Vector2(0, 0.05) * u, u * 0.5, true, STEEL)
-			_chevron(img, c + Vector2(0, -0.38) * u, u * 0.5, true, GOLD)
-		"core":
-			_core(img, c, u, GOLD)
-		"core_dark":
-			_ring(img, c, 0.58 * u, 0.12 * u, STEEL_DARK)
-			_disc(img, c, 0.36 * u, Color(0.16, 0.16, 0.20))
-			var dk := Color(0.45, 0.46, 0.52)
-			_seg(img, c + Vector2(-0.3, -0.4) * u, c + Vector2(0.02, 0.0) * u, 0.06 * u, dk)
-			_seg(img, c + Vector2(0.02, 0.0) * u, c + Vector2(-0.14, 0.42) * u, 0.06 * u, dk)
-		"steal":
-			_core(img, c, u, GOLD)
-			for i in 4:
-				var a := TAU * float(i) / 4.0
-				var tip := c + Vector2(cos(a), sin(a)) * 0.30 * u
-				var bas := c + Vector2(cos(a), sin(a)) * 0.52 * u
-				var side := Vector2(-sin(a), cos(a)) * 0.10 * u
-				_poly(img, PackedVector2Array([tip, bas + side, bas - side]), GOLD)
-		"flag":
-			_ring(img, c, 0.55 * u, 0.10 * u, GOLD)
-			_ring(img, c, 0.30 * u, 0.08 * u, GOLD)
-			_disc(img, c, 0.12 * u, GOLD)
-		"fresh":
-			_disc(img, c, 0.30 * u, Color(1.0, 0.55, 0.25))
-			_ring(img, c, 0.52 * u, 0.09 * u, Color(1.0, 0.75, 0.35))
-			_disc(img, c, 0.13 * u, Color(1.0, 0.9, 0.6))
-		"empty":
-			_ring(img, c, 0.55 * u, 0.07 * u, Color(0.6, 0.63, 0.72, 0.8), 0.7)
-		"met":
-			_disc(img, c, 0.52 * u, GOLD)
-			_seg(img, c + Vector2(-0.30, 0.02) * u, c + Vector2(-0.08, 0.26) * u, 0.11 * u, Color(0.15, 0.10, 0.02))
-			_seg(img, c + Vector2(-0.08, 0.26) * u, c + Vector2(0.34, -0.28) * u, 0.11 * u, Color(0.15, 0.10, 0.02))
-		"hero":
-			_poly(img, _pts(c, u, [[0, -0.85], [0.55, 0.15], [0.42, 0.80],
-				[-0.42, 0.80], [-0.55, 0.15]]), STEEL_DARK)
-			_disc(img, c + Vector2(0, -0.05) * u, 0.30 * u, Color(0.85, 0.78, 0.70))
-			_seg(img, c + Vector2(-0.16, -0.08) * u, c + Vector2(0.16, -0.08) * u, 0.07 * u, Color(0.10, 0.10, 0.14))
-		_:
-			_disc(img, c, 0.45 * u, STEEL)
-	_img_cache[key] = img
-	var tex := _tex(img)
+	var tex: Texture2D
+	if kind == "empty":
+		# The empty slot stays code-drawn (a dashed ring, v13).
+		var img := _canvas(SIZE, SIZE)
+		_ring(img, Vector2(SIZE, SIZE) * 0.5, SIZE * 0.275, SIZE * 0.035,
+			Color(0.6, 0.63, 0.72, 0.8), 0.7)
+		_img_cache[key] = img
+		tex = _tex(img)
+	elif ResourceLoader.exists(ICON_DIR + kind + ".png"):
+		tex = _glyph(kind, _cond_color(kind))
+	else:
+		var img2 := _canvas(SIZE, SIZE)
+		_disc(img2, Vector2(SIZE, SIZE) * 0.5, SIZE * 0.225, STEEL)
+		_img_cache[key] = img2
+		tex = _tex(img2)
 	_cache[key] = tex
 	return tex
 
@@ -482,40 +293,21 @@ static func boss_icon(base_id: String) -> Texture2D:
 	var key := "boss:" + base_id
 	if _cache.has(key):
 		return _cache[key]
-	var img := _canvas(SIZE, SIZE)
-	var c := Vector2(SIZE, SIZE) * 0.5
-	var u := SIZE * 0.5
-	match base_id:
-		"ignis":
-			var col := element_color("fire")
-			_poly(img, _pts(c, u, [[-0.72, 0.85], [-0.55, -0.45], [-0.30, -0.72],
-				[0.30, -0.72], [0.55, -0.45], [0.72, 0.85]]), STEEL_DARK)
-			_poly(img, _pts(c, u, [[-0.55, -0.45], [-0.85, -0.90], [-0.28, -0.68]]), _dark(col, 0.25))
-			_poly(img, _pts(c, u, [[0.55, -0.45], [0.85, -0.90], [0.28, -0.68]]), _dark(col, 0.25))
-			_poly(img, _pts(c, u, [[-0.34, 0.18], [0.34, 0.18], [0.26, 0.52], [-0.26, 0.52]]), col)
-			_poly(img, _pts(c, u, [[-0.34, 0.18], [0.34, 0.18], [0.30, 0.30], [-0.30, 0.30]]), _light(col, 0.55))
-			_disc(img, c + Vector2(-0.30, -0.28) * u, 0.07 * u, col)
-			_disc(img, c + Vector2(0.30, -0.28) * u, 0.07 * u, col)
-		"volt":
-			var col := element_color("lightning")
-			_poly(img, _pts(c, u, [[-0.55, 0.85], [-0.55, -0.10], [-0.30, -0.55],
-				[0.30, -0.55], [0.55, -0.10], [0.55, 0.85], [0.20, 0.55],
-				[0, 0.85], [-0.20, 0.55]]), STEEL_DARK)
-			_seg(img, c + Vector2(-0.55, -0.12) * u, c + Vector2(0.55, -0.12) * u, 0.09 * u, STEEL)
-			_bolt(img, c + Vector2(0, -0.55) * u, u * 0.34, col)
-			_disc(img, c + Vector2(-0.26, 0.12) * u, 0.06 * u, col)
-			_disc(img, c + Vector2(0.26, 0.12) * u, 0.06 * u, col)
-		"gravia":
-			var col := element_color("gravity")
-			_poly(img, _pts(c, u, [[-0.62, -0.05], [0.05, -0.92], [0.30, -0.30],
-				[0.68, -0.02], [0.30, 0.16], [-0.30, 0.16]]), Color(0.30, 0.20, 0.45))
-			_seg(img, c + Vector2(-0.62, 0.02) * u, c + Vector2(0.68, 0.02) * u, 0.10 * u, _dark(col, 0.2))
-			_orb(img, c + Vector2(0, 0.58) * u, u * 0.34, col, 1)
-		_:
-			_disc(img, c, 0.62 * u, STEEL_DARK)
-			_disc(img, c, 0.3 * u, STEEL)
-	_img_cache[key] = img
-	var tex := _tex(img)
+	var tex: Texture2D
+	var glyph_name := String(BOSS_GLYPH_ALIAS.get(base_id, base_id))
+	if ResourceLoader.exists(ICON_DIR + glyph_name + ".png"):
+		var col := element_color("fire")
+		match base_id:
+			"volt": col = element_color("lightning")
+			"gravia": col = element_color("gravity")
+		tex = _glyph(glyph_name, col)
+	else:
+		var img := _canvas(SIZE, SIZE)
+		var c := Vector2(SIZE, SIZE) * 0.5
+		_disc(img, c, SIZE * 0.31, STEEL_DARK)
+		_disc(img, c, SIZE * 0.15, STEEL)
+		_img_cache[key] = img
+		tex = _tex(img)
 	_cache[key] = tex
 	return tex
 
