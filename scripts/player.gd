@@ -84,11 +84,17 @@ const COMBO_HIT_AT := [0.16, 0.16, 0.27]
 const COMBO_DMG := [10.0, 12.0, 20.0]
 const COMBO_LUNGE := [2.6, 2.6, 5.4]
 
+## Build (proposal ch.08): stolen skills are OWNED forever (for
+## this run), but only EQUIPPED ones -- at most four -- can fire.
+const MAX_EQUIP := 4
+
 var max_hp := 100.0
 var hp := 100.0
 var input_enabled := false
 var has_skill := false  ## True once any skill has been stolen.
-var skill_ids: Array = []  ## Stolen skills, in acquisition order.
+var skill_ids: Array = []  ## OWNED skills (所持), in acquisition order. Never shrinks mid-run.
+var equipped_ids: Array = []  ## EQUIPPED skills (装備): the Q/E/R/F slots, in slot order.
+var fresh_ids: Array = []  ## Stolen since the build screen last closed (新着).
 var current_skill := ""  ## Skill id of the dash in progress.
 var touch_move := Vector2.ZERO  ## Set by HUD virtual joystick.
 var arena_center := Vector3.ZERO
@@ -931,19 +937,21 @@ func _end_form() -> void:
 func msec_since_dodge_start() -> int:
 	return Time.get_ticks_msec() - last_dodge_start_msec
 
-## Use the most recently stolen skill (touch button / legacy callers).
+## Use the most recently EQUIPPED skill (touch button / legacy
+## callers). Owned-but-unequipped skills never fire (ch.08).
 func try_skill() -> void:
-	if skill_ids.is_empty():
+	if equipped_ids.is_empty():
 		return
-	_start_dash(skill_ids[skill_ids.size() - 1])
+	_start_dash(equipped_ids[equipped_ids.size() - 1])
 
-## Use the skill in the given acquisition slot (Q/E/R/F = slots 0-3).
+## Use the skill in the given EQUIP slot (Q/E/R/F = slots 0-3).
 func try_skill_slot(idx: int) -> void:
-	if idx < 0 or idx >= skill_ids.size():
-		# Fall back to the newest skill so a single-skill build always works.
+	if idx < 0 or idx >= equipped_ids.size():
+		# Fall back to the newest equipped skill so a single-skill
+		# build always works.
 		try_skill()
 		return
-	_start_dash(skill_ids[idx])
+	_start_dash(equipped_ids[idx])
 
 func _start_dash(skill_id: String) -> void:
 	if not input_enabled or not has_skill:
@@ -1724,7 +1732,56 @@ func take_damage(amount: float, from_pos := Vector3.INF) -> void:
 func unlock_skill(skill_id := "flame_dash") -> void:
 	if not skill_ids.has(skill_id):
 		skill_ids.append(skill_id)
+		if not fresh_ids.has(skill_id):
+			fresh_ids.append(skill_id)
+		# A free slot takes the new skill at once, so a steal is
+		# triable on the spot (proposal ch.02). When all four slots
+		# are full it waits in 所持, flagged fresh for the build
+		# screen -- owned is never lost (ch.08).
+		if equipped_ids.size() < MAX_EQUIP and not equipped_ids.has(skill_id):
+			equipped_ids.append(skill_id)
 	has_skill = true
+
+# ---------------------------------------------------------------- build (ch.08)
+
+func is_equipped(skill_id: String) -> bool:
+	return equipped_ids.has(skill_id)
+
+## Equip an owned skill into a free slot. False when it is not
+## owned, already equipped, or the four slots are full.
+func equip_skill(skill_id: String) -> bool:
+	if not skill_ids.has(skill_id) or equipped_ids.has(skill_id):
+		return false
+	if equipped_ids.size() >= MAX_EQUIP:
+		return false
+	equipped_ids.append(skill_id)
+	return true
+
+## Unequip: the skill returns to owned-only; it is NOT lost.
+func unequip_skill(skill_id: String) -> bool:
+	if not equipped_ids.has(skill_id):
+		return false
+	equipped_ids.erase(skill_id)
+	return true
+
+## Put an owned, unequipped skill into an occupied slot; the
+## evicted skill stays owned, just unequipped.
+func swap_equip(slot_idx: int, skill_id: String) -> bool:
+	if slot_idx < 0 or slot_idx >= equipped_ids.size():
+		return false
+	if not skill_ids.has(skill_id) or equipped_ids.has(skill_id):
+		return false
+	equipped_ids[slot_idx] = skill_id
+	return true
+
+func equipped_skill(idx: int) -> String:
+	if idx < 0 or idx >= equipped_ids.size():
+		return ""
+	return String(equipped_ids[idx])
+
+## The build screen has been seen: the 新着 flags clear.
+func mark_fresh_seen() -> void:
+	fresh_ids.clear()
 
 func reset_hp() -> void:
 	hp = max_hp
@@ -1738,6 +1795,8 @@ func reset_full() -> void:
 	hp = max_hp
 	has_skill = false
 	skill_ids.clear()
+	equipped_ids.clear()
+	fresh_ids.clear()
 	current_skill = ""
 	_vy = 0.0
 	gravity_flip = false

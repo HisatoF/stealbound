@@ -20,7 +20,7 @@ const FRAMES := {
 		"trim_color": Color(0.125, 0.12, 0.155),
 		"hp": 300.0, "speed": 2.3, "speed_enraged": 3.0,
 		"melee_range": 3.1, "melee_damage": 10.0,
-		"melee_windup": 0.5, "melee_windup_chain": 0.34, "melee_cooldown": 1.1,
+		"melee_windup": 0.5, "melee_windup_chain": 0.45, "melee_cooldown": 1.1,
 	},
 	"knight": {
 		"label": "騎士型",
@@ -29,7 +29,7 @@ const FRAMES := {
 		"trim_color": Color(0.105, 0.11, 0.145),
 		"hp": 230.0, "speed": 3.3, "speed_enraged": 3.9,
 		"melee_range": 2.6, "melee_damage": 8.0,
-		"melee_windup": 0.38, "melee_windup_chain": 0.26, "melee_cooldown": 0.8,
+		"melee_windup": 0.45, "melee_windup_chain": 0.45, "melee_cooldown": 0.8,
 	},
 	"imp": {
 		"label": "小鬼",
@@ -38,7 +38,7 @@ const FRAMES := {
 		"trim_color": Color(0.135, 0.13, 0.165),
 		"hp": 36.0, "speed": 3.6, "speed_enraged": 3.6,
 		"melee_range": 1.8, "melee_damage": 7.0,
-		"melee_windup": 0.38, "melee_windup_chain": 0.3, "melee_cooldown": 0.9,
+		"melee_windup": 0.5, "melee_windup_chain": 0.45, "melee_cooldown": 0.9,
 	},
 	"float": {
 		"label": "浮遊型",
@@ -47,7 +47,7 @@ const FRAMES := {
 		"trim_color": Color(0.155, 0.115, 0.225),
 		"hp": 250.0, "speed": 2.8, "speed_enraged": 3.4,
 		"melee_range": 2.7, "melee_damage": 9.0,
-		"melee_windup": 0.44, "melee_windup_chain": 0.3, "melee_cooldown": 0.95,
+		"melee_windup": 0.45, "melee_windup_chain": 0.45, "melee_cooldown": 0.95,
 	},
 }
 
@@ -154,6 +154,65 @@ const SKILLS := {
 	"anti_gravity_field": {"name": "反重力フィールド", "rank": 2},
 	"heaven_drop": {"name": "天落とし", "rank": 3},
 }
+
+## Display metadata for the build screen (proposal ch.08): the
+## element and a one-line summary per skill. element_key is the
+## synergy element: brand_flare carries "brand"; the detonators
+## carry "lightning" (mirrors Player.SKILL_SPECS' element field).
+const SKILL_INFO := {
+	"flame_dash": {"element": "炎", "element_key": "fire", "desc": "炎をまとって突進する"},
+	"flame_dash_2": {"element": "炎", "element_key": "fire", "desc": "軌跡に残り火が残る突進"},
+	"brand_flare": {"element": "刻印", "element_key": "brand", "desc": "当たった敵に印を刻む突進"},
+	"ignis_form": {"element": "炎", "element_key": "fire", "desc": "12秒間、巨像の姿と技で戦う変身"},
+	"lightning_dash": {"element": "雷", "element_key": "lightning", "desc": "高速で敵を貫く雷の突進"},
+	"lightning_lance": {"element": "雷", "element_key": "lightning", "desc": "雷槍の高速突進"},
+	"lightning_step": {"element": "雷", "element_key": "lightning", "desc": "瞬間移動し、両端に落雷を落とす"},
+	"storm_judgment": {"element": "雷", "element_key": "lightning", "desc": "周囲に嵐の裁き（範囲落雷）"},
+	"gravity_orb": {"element": "重力", "element_key": "gravity", "desc": "敵を引き寄せて爆発する重力球"},
+	"gravity_orb_2": {"element": "重力", "element_key": "gravity", "desc": "より強く引き寄せる反重力の球"},
+	"anti_gravity_field": {"element": "重力", "element_key": "gravity", "desc": "敵を減速させる反重力ドーム"},
+	"heaven_drop": {"element": "重力", "element_key": "gravity", "desc": "天高く跳び、重力ごと叩き落とす"},
+}
+
+static func skill_info(skill_id: String) -> Dictionary:
+	return SKILL_INFO.get(skill_id, {"element": "?", "element_key": "", "desc": ""})
+
+## Intentional synergies (proposal ch.08): combinations planted so
+## that two skills complete an effect neither half has alone. A
+## synergy is live when the brand skill AND a skill of the partner
+## element are both EQUIPPED -- owning them is not enough, which
+## is exactly the build choice the four slots are for.
+const SYNERGIES := [
+	{"brand_skill": "brand_flare", "with_element": "lightning",
+		"name": "刻印 × 雷",
+		"text": "刻印フレアの印を、雷スキルの命中で起爆できる（追加30ダメージ）",
+		"need": "刻印フレアと雷スキルを両方装備で成立"},
+]
+
+## Every known synergy with its live state for the given equipment.
+static func synergy_states(equipped: Array) -> Array:
+	var out: Array = []
+	for s in SYNERGIES:
+		var active := equipped.has(s["brand_skill"])
+		if active:
+			var found := false
+			for sid in equipped:
+				if sid != s["brand_skill"] \
+						and String(skill_info(sid)["element_key"]) == String(s["with_element"]):
+					found = true
+					break
+			active = found
+		var d: Dictionary = s.duplicate()
+		d["active"] = active
+		out.append(d)
+	return out
+
+static func active_synergies(equipped: Array) -> Array:
+	var out: Array = []
+	for s in synergy_states(equipped):
+		if bool(s["active"]):
+			out.append(s)
+	return out
 
 ## Steal variations per base boss (proposal ch.03 / ch.06): one
 ## enemy offers 1-4 skills; which one is granted is decided at the
@@ -449,12 +508,17 @@ static func mob_spec(frame_id: String, core_id: String, pattern_id: String) -> D
 	return {
 		"frame_id": frame_id, "core_id": core_id, "pattern_id": pattern_id,
 		"label": "%sの%s" % [c["label"], f["label"]],
-		"scale": f["scale"], "bulk": f["bulk"],
+		# v12: mobs read 25% larger than the raw frame scale -- at
+		# 0.5 the imps sank into the dark arena (device feedback).
+		"scale": float(f["scale"]) * 1.25, "bulk": f["bulk"],
 		"body_color": f["body_color"], "trim_color": f["trim_color"],
 		"max_hp": f["hp"],
 		"speed": float(f["speed"]) * float(p["speed_mult"]),
 		"melee_range": f["melee_range"], "melee_damage": f["melee_damage"],
-		"melee_windup": f["melee_windup"], "melee_cooldown": f["melee_cooldown"],
+		# v12: every normal attack carries a readable windup of at
+		# least 0.45 s (device feedback: no anticipation, no dodge).
+		"melee_windup": maxf(float(f["melee_windup"]), 0.45), "melee_cooldown": f["melee_cooldown"],
+		"charge_windup": 0.6,
 		"area_tag": c["area_tag"],
 		"core_color": c["core_color"], "light_color": c["light_color"],
 		"eye_color": c["eye_color"], "tele_color": c["tele_color"],

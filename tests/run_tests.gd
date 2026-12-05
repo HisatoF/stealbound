@@ -846,6 +846,164 @@ func _run() -> void:
 	main33.queue_free()
 	await _wait_frames(3)
 
+	# --- Test 34: build screen (v12, proposal ch.08) ----------------------
+	# Player level: owned vs equipped separation.
+	var main34 := await _fresh_main()
+	var p34 := main34.player
+	for sid in ["flame_dash", "brand_flare", "lightning_lance", "gravity_orb"]:
+		p34.unlock_skill(sid)
+	_check(p34.equipped_ids.size() == 4, "four stolen skills auto-equip into free slots")
+	p34.unlock_skill("storm_judgment")
+	_check(p34.skill_ids.size() == 5 and p34.equipped_ids.size() == 4, "the fifth skill is owned but waits unequipped")
+	_check(p34.fresh_ids.has("storm_judgment"), "the overflow skill is flagged fresh (新着)")
+	_check(not p34.equip_skill("storm_judgment"), "equipping into full slots is refused")
+	_check(EnemyData.active_synergies(p34.equipped_ids).size() == 1, "brand x lightning synergy is active while both are equipped")
+	_check(p34.swap_equip(3, "storm_judgment") and p34.is_equipped("storm_judgment") and not p34.is_equipped("gravity_orb"), "a slot swap equips the candidate and shelves the old skill")
+	_check(p34.skill_ids.has("gravity_orb"), "the swapped-out skill stays owned, never lost")
+	_check(p34.unequip_skill("brand_flare") and EnemyData.active_synergies(p34.equipped_ids).is_empty(), "the synergy goes dark when one half is unequipped")
+	# Main level: open / candidate / swap / keys / close / combat lock.
+	p34.reset_full()
+	for sid in ["flame_dash", "brand_flare", "lightning_lance", "gravity_orb", "storm_judgment"]:
+		p34.unlock_skill(sid)
+	_check(main34.can_edit_build(), "the build can open on the branch map")
+	main34.open_build()
+	_check(main34.build_open and main34.hud.is_build_visible(), "the build screen opens on the map")
+	var bdata := main34._build_screen_data()
+	_check(bdata["slots"].size() == 4 and bdata["owned"].size() == 5, "the build screen shows 4 slots and all 5 owned skills")
+	var syn_found := false
+	for line in bdata["synergy_lines"]:
+		if String(line).contains("成立中"):
+			syn_found = true
+	_check(syn_found, "the build screen highlights the live synergy")
+	main34.build_owned_pressed("storm_judgment")
+	_check(main34._build_candidate == "storm_judgment" and p34.equipped_ids.size() == 4, "tapping an owned skill with full slots arms it as the swap candidate")
+	main34.build_slot_pressed(0)
+	_check(p34.equipped_ids[0] == "storm_judgment" and not p34.is_equipped("flame_dash") and p34.skill_ids.has("flame_dash"), "tapping a slot swaps the candidate in, the old skill stays owned")
+	main34.build_owned_pressed("storm_judgment")
+	_check(p34.equipped_ids.size() == 3, "tapping an equipped skill unequips it")
+	main34.build_owned_pressed("storm_judgment")
+	_check(p34.equipped_ids.size() == 4, "tapping it again re-equips into the free slot")
+	var ev5 := InputEventKey.new()
+	ev5.keycode = KEY_5
+	ev5.pressed = true
+	main34._input(ev5)
+	_check(p34.equipped_ids.size() == 3, "the number keys operate the build screen (5 = fifth owned skill)")
+	var evq := InputEventKey.new()
+	evq.keycode = KEY_Q
+	evq.pressed = true
+	main34._input(evq)
+	_check(p34.equipped_ids.size() == 2, "Q taps slot 1 and unequips it")
+	var evesc := InputEventKey.new()
+	evesc.keycode = KEY_ESCAPE
+	evesc.pressed = true
+	main34._input(evesc)
+	_check(not main34.build_open and p34.fresh_ids.is_empty(), "closing the build screen clears the fresh flags")
+	_check(main34.phase == StealMain.Phase.MAP, "closing returns to the branch map")
+	# Disclosure is the other base: the build opens there too.
+	main34.choose_branch("ignis")
+	_check(main34.can_edit_build(), "the build can open at the disclosure")
+	main34.open_build()
+	main34.close_build()
+	_check(main34.phase == StealMain.Phase.INTRO and not main34.build_open, "closing at the disclosure returns to the disclosure")
+	# Combat lock + equipped-only firing + death keeps the build.
+	p34.reset_full()
+	p34.unlock_skill("flame_dash")
+	p34.unlock_skill("lightning_lance")
+	main34.start_battle()
+	main34.boss._skill_timer = 99999.0
+	main34.boss._melee_cooldown = 99999.0
+	main34.open_build()
+	_check(not main34.build_open, "the build screen is locked during combat")
+	p34.try_skill_slot(1)
+	await _wait_frames(3)
+	_check(p34.current_skill == "lightning_lance", "slot 2 fires the second equipped skill")
+	var guard34 := 0
+	while p34.current_skill != "" and guard34 < 120:
+		await _wait_frames(2)
+		guard34 += 2
+	await _wait_frames(10)  # out of the dash and its i-frames
+	p34.take_damage(99999.0)
+	_check(main34.phase == StealMain.Phase.DEAD, "death still reaches DEAD with a build set")
+	main34.retry_stage()
+	_check(p34.equipped_ids == ["flame_dash", "lightning_lance"] and p34.skill_ids.size() == 2, "equipment and ownership survive death and retry")
+	main34.queue_free()
+	await _wait_frames(3)
+
+	# --- Test 35: v12 mob visibility + attack telegraphs ------------------
+	# Data level: every normal attack carries >= 0.45 s of windup.
+	for bid in ["ignis", "volt", "gravia", "ignis_ii", "volt_ii", "gravia_ii", "ignis_iii"]:
+		var bs := EnemyData.enemy_spec(bid)
+		_check(float(bs["melee_windup"]) >= 0.45 and float(bs["melee_windup_chain"]) >= 0.45, "boss %s melee windups are >= 0.45 s" % bid)
+	for core in ["flame", "lightning", "gravity", "none"]:
+		for pat in ["chase", "cast", "charge"]:
+			var ms := EnemyData.mob_spec("imp", core, pat)
+			var ok35 := float(ms["melee_windup"]) >= 0.45 and float(ms["charge_windup"]) >= 0.45
+			if pat == "cast":
+				ok35 = ok35 and float(ms["cast_telegraph"]) >= 0.45
+			_check(ok35, "mob %s/%s attacks all carry >= 0.45 s windups" % [core, pat])
+	# Instance level: the ground marker and the readability scale.
+	var main35 := await _fresh_main()
+	var mob := Mob.new()
+	mob.spec = EnemyData.mob_spec("imp", "flame", "chase")
+	mob.position = Vector3(0, 0.1, 0)
+	main35.add_child(mob)
+	await _wait_frames(3)
+	_check(mob.has_ground_marker(), "the mob shows its attribute ground marker")
+	_check(mob.scale.x >= 0.6, "the mob scale is bumped for readability (%.2f)" % mob.scale.x)
+	# The windup really lasts, and standing in front really hurts.
+	mob.target = main35.player
+	main35.player.global_position = mob.global_position + Vector3(0, 0, 1.5)
+	mob._face_target()
+	mob._begin_melee()
+	var wframes := 0
+	while mob.motion_state() == "melee_windup" and wframes < 60:
+		await _wait_frames(1)
+		wframes += 1
+	_check(wframes >= 27, "the mob melee windup lasts >= 0.45 s (%d frames)" % wframes)
+	_check(main35.player.hp < main35.player.max_hp, "the mob strike hits a player who stays in front")
+	# Stepping behind during the windup is a guaranteed dodge:
+	# no re-aim, and the strike only lands in the frontal arc.
+	var mob2 := Mob.new()
+	mob2.spec = EnemyData.mob_spec("imp", "lightning", "chase")
+	mob2.position = Vector3(6, 0.1, 0)
+	main35.add_child(mob2)
+	mob2.target = main35.player
+	main35.player.hp = main35.player.max_hp
+	main35.player.global_position = mob2.global_position + Vector3(0, 0, 1.5)
+	mob2._face_target()
+	mob2._begin_melee()
+	await _wait_frames(5)
+	main35.player.global_position = mob2.global_position + mob2.global_transform.basis.z * 2.0
+	var guard35 := 0
+	while mob2.motion_state() == "melee_windup" and guard35 < 60:
+		await _wait_frames(1)
+		guard35 += 1
+	await _wait_frames(4)
+	_check(main35.player.hp >= main35.player.max_hp, "stepping behind during the windup dodges the mob strike")
+	main35.queue_free()
+	await _wait_frames(3)
+
+	# Boss slam: the same frontal-arc rule.
+	var main36 := await _fresh_main()
+	main36.debug_start_battle("ignis")
+	main36.start_battle()
+	main36.boss._skill_timer = 99999.0
+	main36.player.global_position = main36.boss.global_position + Vector3(0, 0.1, 2.6)
+	var guard36 := 0
+	while main36.boss.motion_state() != "melee_windup" and guard36 < 120:
+		await _wait_frames(1)
+		guard36 += 1
+	_check(main36.boss.motion_state() == "melee_windup", "the boss enters its melee windup")
+	main36.player.global_position = main36.boss.global_position + main36.boss.global_transform.basis.z * 2.8
+	guard36 = 0
+	while main36.boss.motion_state() == "melee_windup" and guard36 < 90:
+		await _wait_frames(1)
+		guard36 += 1
+	await _wait_frames(4)
+	_check(main36.player.hp >= main36.player.max_hp, "stepping behind the boss during its windup dodges the slam")
+	main36.queue_free()
+	await _wait_frames(3)
+
 	print("RESULT: passes=%d failures=%d" % [_passes, _failures])
 	get_tree().quit(1 if _failures > 0 else 0)
 

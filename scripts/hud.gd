@@ -11,6 +11,10 @@ signal map_chosen(enemy_id: String)
 signal next_pressed
 signal retry_pressed
 signal declare_chosen(rank: int)
+signal build_pressed
+signal build_closed
+signal build_owned_pressed(skill_id: String)
+signal build_slot_pressed(idx: int)
 
 var player_ref: Player
 
@@ -72,6 +76,13 @@ var _close_btn: Button
 var _next_btn: Button
 var _retry_btn: Button
 var _font: Font
+## v12 build screen (proposal ch.08): owned vs equipped skills.
+var _build_panel: CenterContainer
+var _build_slots: HBoxContainer
+var _build_owned: GridContainer
+var _build_synergy: Label
+var _map_build_btn: Button
+var _equip_label: Label  ## combat-HUD strip: the four equip slots
 
 # Touch controls
 var _touch_root: Control
@@ -97,6 +108,7 @@ func _ready() -> void:
 	_build_map()
 	_build_intro()
 	_build_result()
+	_build_build()
 	_build_touch()
 
 ## v11 guide layer: JUST banner, edge flashes, the hurt-direction
@@ -201,6 +213,11 @@ func _build_top_bar() -> void:
 	pbox.add_child(_label("プレイヤー", 15, Color(0.75, 0.85, 1.0)))
 	_player_bar = _bar(250, Color(0.3, 0.65, 1.0))
 	pbox.add_child(_player_bar)
+	# The equip strip (v12): which skill sits on Q/E/R/F right now,
+	# readable at a glance mid-fight. Driven by set_equip_display.
+	_equip_label = _label("", 13, Color(0.8, 0.88, 1.0))
+	_equip_label.visible = false
+	pbox.add_child(_equip_label)
 	top.add_child(pbox)
 
 	var sp1 := Control.new()
@@ -312,6 +329,9 @@ func _build_map() -> void:
 	_map_options = VBoxContainer.new()
 	_map_options.add_theme_constant_override("separation", 10)
 	vb.add_child(_map_options)
+	_map_build_btn = _panel_button("ビルド（装備の付け替え）", Vector2(360, 48), 17)
+	_map_build_btn.pressed.connect(func() -> void: emit_signal("build_pressed"))
+	vb.add_child(_map_build_btn)
 	_map_footer = _label("", 15, Color(0.8, 0.85, 0.95))
 	vb.add_child(_map_footer)
 	_map_panel = cc
@@ -338,6 +358,8 @@ func show_map(stage_title: String, intro: String, options: Array, footer: String
 		_map_options.add_child(btn)
 	_intro_panel.visible = false
 	_result_panel.visible = false
+	if _build_panel:
+		_build_panel.visible = false
 	_map_panel.visible = true
 
 func hide_map() -> void:
@@ -359,6 +381,9 @@ func _build_intro() -> void:
 	_declare_row.add_theme_constant_override("h_separation", 8)
 	_declare_row.add_theme_constant_override("v_separation", 8)
 	vb.add_child(_declare_row)
+	var build_btn := _panel_button("装備を付け替える", Vector2(260, 44), 16)
+	build_btn.pressed.connect(func() -> void: emit_signal("build_pressed"))
+	vb.add_child(build_btn)
 	var btn := _panel_button("戦闘開始")
 	btn.pressed.connect(func() -> void: emit_signal("start_pressed"))
 	vb.add_child(btn)
@@ -367,6 +392,8 @@ func _build_intro() -> void:
 
 func show_disclosure(title: String, body: String) -> void:
 	_map_panel.visible = false
+	if _build_panel:
+		_build_panel.visible = false
 	_disc_title.text = title
 	_disc_body.text = body
 	_intro_panel.visible = true
@@ -419,6 +446,103 @@ func _build_result() -> void:
 func _on_close_pressed() -> void:
 	_result_panel.visible = false
 	emit_signal("close_pressed")
+
+# ---------------------------------------------------------------- build (v12)
+
+## The build screen (proposal ch.08): owned skills are never lost;
+## only the four equipped ones can fire. Re-equipping happens here
+## -- on the map or at the disclosure -- never mid-fight. Buttons
+## are large enough to complete the whole flow by tap alone; main
+## also maps number keys / Q-E-R-F onto the same presses.
+func _build_build() -> void:
+	var pair := _panel_shell(10)
+	var cc := pair[0] as CenterContainer
+	var vb := pair[1] as VBoxContainer
+	var t := _label("ビルド — スキルの付け替え", 26, Color(1.0, 0.85, 0.4))
+	t.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(t)
+	var note := _label("奪った技は全て「所持」に残り、失われることはない。戦闘で使えるのは「装備」した4つまで。\n付け替えはマップと戦闘前だけ（戦闘中はできない）。キー操作：1〜8＝所持、Q/E/R/F＝枠、Esc＝閉じる", 14, Color(0.85, 0.88, 0.95))
+	vb.add_child(note)
+	vb.add_child(_label("装備（この4つだけが戦闘で発動する）", 16, Color(0.75, 0.85, 1.0)))
+	_build_slots = HBoxContainer.new()
+	_build_slots.add_theme_constant_override("separation", 8)
+	vb.add_child(_build_slots)
+	vb.add_child(_label("所持スキル（タップで付け外し／枠が満杯のときは選んでから枠をタップして入れ替え）", 16, Color(0.75, 0.85, 1.0)))
+	_build_owned = GridContainer.new()
+	_build_owned.columns = 2
+	_build_owned.add_theme_constant_override("h_separation", 8)
+	_build_owned.add_theme_constant_override("v_separation", 8)
+	vb.add_child(_build_owned)
+	_build_synergy = _label("", 15, Color(0.8, 0.95, 0.8))
+	vb.add_child(_build_synergy)
+	var close := _panel_button("閉じる", Vector2(200, 48), 18)
+	close.pressed.connect(func() -> void: emit_signal("build_closed"))
+	vb.add_child(close)
+	_build_panel = cc
+	_build_panel.visible = false
+
+## data (composed by main): {slots: [{key,id,name,element,
+## rank_label,candidate_armed}], owned: [{id,name,element,
+## rank_label,desc,slot,fresh,candidate}], synergy_lines}
+func show_build(data: Dictionary) -> void:
+	for c in _build_slots.get_children():
+		c.queue_free()
+	for c in _build_owned.get_children():
+		c.queue_free()
+	var slots: Array = data["slots"]
+	for i in slots.size():
+		var s: Dictionary = slots[i]
+		var b := _panel_button("", Vector2(168, 66), 14)
+		if String(s["id"]) == "":
+			b.text = "%s：（空き）" % s["key"]
+		else:
+			b.text = "%s：%s\n【%s／ランク%s】" % [s["key"], s["name"], s["element"], s["rank_label"]]
+			if bool(s["candidate_armed"]):
+				b.text += "\n（タップで入れ替え）"
+		var idx := i
+		b.pressed.connect(func() -> void: emit_signal("build_slot_pressed", idx))
+		_build_slots.add_child(b)
+	var owned: Array = data["owned"]
+	if owned.is_empty():
+		var l := _label("まだ技を奪っていない。ボスを条件を満たして倒すと、ここに溜まっていく。", 15, Color(0.8, 0.85, 0.95))
+		_build_owned.add_child(l)
+	for o in owned:
+		var od: Dictionary = o
+		var b := _panel_button("", Vector2(308, 80), 14)
+		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
+		var head := String(od["name"])
+		if bool(od["fresh"]):
+			head += "　【新着】"
+		var state := "タップで装備"
+		if int(od["slot"]) >= 0:
+			state = "装備中（枠%d）— タップで外す" % (int(od["slot"]) + 1)
+		elif bool(od["candidate"]):
+			state = "【入れ替え候補】— 装備枠をタップ"
+		b.text = "%s\n【%s／ランク%s】%s\n%s" % [head, od["element"], od["rank_label"], od["desc"], state]
+		if bool(od["candidate"]):
+			b.modulate = Color(1.35, 1.2, 0.75)
+		var sid := String(od["id"])
+		b.pressed.connect(func() -> void: emit_signal("build_owned_pressed", sid))
+		_build_owned.add_child(b)
+	_build_synergy.text = "\n".join(data["synergy_lines"])
+	_map_panel.visible = false
+	_intro_panel.visible = false
+	_result_panel.visible = false
+	_build_panel.visible = true
+
+func hide_build() -> void:
+	_build_panel.visible = false
+
+func is_build_visible() -> bool:
+	return _build_panel.visible
+
+## The map's build button advertises unreviewed steals.
+func set_build_button_fresh(count: int) -> void:
+	_map_build_btn.text = "ビルド（装備の付け替え）" + ("　【新着 %d】" % count if count > 0 else "")
+
+## The combat-HUD equip strip: one pre-formatted line per slot.
+func set_equip_display(lines: Array) -> void:
+	_equip_label.text = "\n".join(lines)
 
 # ---------------------------------------------------------------- touch
 
@@ -623,6 +747,7 @@ func set_combat_hud_visible(v: bool) -> void:
 	_boss_name_label.visible = v
 	_boss_wrap.visible = v
 	_condition_panel.visible = v
+	_equip_label.visible = v
 	if not v:
 		set_part_gauges([])
 
@@ -667,6 +792,8 @@ func banner(text: String, color := Color(1.0, 0.85, 0.3)) -> void:
 	_banner_alpha = 1.0
 
 func show_result(text: String, can_close: bool, can_next := false, next_text := "次の戦いへ", can_retry := false) -> void:
+	if _build_panel:
+		_build_panel.visible = false
 	_result_label.text = text
 	_close_btn.visible = can_close
 	_next_btn.visible = can_next

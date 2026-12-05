@@ -1173,6 +1173,14 @@ func _begin_melee_windup(duration: float) -> void:
 	_state = State.MELEE_WINDUP
 	_windup_duration = duration
 	_windup_timer = duration
+	# Aim once, here at the windup's start, then lock (v12): the
+	# boss visibly squares up to where the player stands NOW, and
+	# the facing never updates again until the strike is done --
+	# so a sidestep during the windup is a guaranteed dodge.
+	if target:
+		var look := Vector3(target.global_position.x, global_position.y, target.global_position.z)
+		if look.distance_to(global_position) > 0.05:
+			look_at(look, Vector3.UP)
 
 func _do_melee_strike(dist: float) -> void:
 	_state = State.MELEE_STRIKE
@@ -1181,12 +1189,27 @@ func _do_melee_strike(dist: float) -> void:
 	var hand_pos := global_position + -global_transform.basis.z * 2.6 + Vector3(0, 0.2, 0)
 	emit_signal("ground_slam", hand_pos)
 	emit_signal("melee_struck", hand_pos)
-	if dist <= _melee_range + 0.5:
+	if dist <= _melee_range + 0.5 and _target_in_front():
 		if target.has_method("take_damage"):
 			var dmg := _melee_damage
 			if _arm_broken["arm_r"] and _arm_broken["arm_l"]:
 				dmg *= 0.55  # no arms left to swing: the slam is weaker
 			target.take_damage(dmg, global_position)
+
+## The slam lands in a frontal arc only (v12): the boss never
+## re-aims once the windup starts (rotation happens in CHASE
+## only), so stepping beside or behind it during the windup is a
+## clean dodge -- the same rule the mobs follow.
+func _target_in_front() -> bool:
+	if target == null:
+		return false
+	var fwd := -global_transform.basis.z
+	fwd.y = 0.0
+	var to := target.global_position - global_position
+	to.y = 0.0
+	if fwd.length() < 0.01 or to.length() < 0.01:
+		return true
+	return fwd.normalized().dot(to.normalized()) >= 0.31
 
 func _clamp_to_arena() -> void:
 	global_position = MeshKit.clamp_to_radius(global_position, Vector3.ZERO, ARENA_RADIUS)
@@ -1400,6 +1423,11 @@ func _process(delta: float) -> void:
 			t_body.y = -0.38 * prog
 			t_body.x = -0.1 * prog
 			t_head.y = 0.2 * prog
+			# v12: the core visibly charges with the windup, the
+			# same cue language as the cast and the charge.
+			if not _core_exposed:
+				_core_mat.emission_energy_multiplier = lerpf(1.0, 3.2, prog)
+				_core_light.light_energy = lerpf(1.4, 4.2, prog)
 			blend = 14.0
 		"melee_strike":
 			# The slam: arm crashes down, torso pitches into it.

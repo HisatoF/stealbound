@@ -57,6 +57,13 @@ var _wet_center := Vector3.ZERO
 var _wet_timer := 0.0
 var _wet_respawn := 0.0
 
+## v12 build screen (proposal ch.08): owned vs equipped. The
+## screen is a base-layer UI -- it opens on the map or at the
+## disclosure (戦闘前), never mid-fight.
+var build_open := false
+var _build_return := "map"  ## "map" | "intro": where 閉じる returns to
+var _build_candidate := ""  ## owned skill armed for a slot swap
+
 var player: Player
 var boss: Boss
 var hud: HUD
@@ -163,6 +170,10 @@ func _ready() -> void:
 	hud.start_pressed.connect(start_battle)
 	hud.map_chosen.connect(choose_branch)
 	hud.declare_chosen.connect(set_declaration)
+	hud.build_pressed.connect(open_build)
+	hud.build_closed.connect(close_build)
+	hud.build_owned_pressed.connect(build_owned_pressed)
+	hud.build_slot_pressed.connect(build_slot_pressed)
 	hud.next_pressed.connect(advance_run)
 	hud.retry_pressed.connect(retry_stage)
 	hud.restart_pressed.connect(func() -> void: get_tree().reload_current_scene())
@@ -201,10 +212,18 @@ func _apply_debug_params() -> void:
 			_:
 				debug_start_battle(token)
 	if qs.contains("grant="):
-		# Screenshot/verification shortcut: hold a skill from the start.
+		# Screenshot/verification shortcut: hold skills from the
+		# start (comma-separated; overflow waits in 所持).
 		var gtoken := String(qs.split("grant=")[1].split("&")[0])
-		if EnemyData.SKILLS.has(gtoken):
-			player.unlock_skill(gtoken)
+		for g in gtoken.split(","):
+			if EnemyData.SKILLS.has(g):
+				player.unlock_skill(g)
+	if qs.contains("build=1"):
+		# v12 screenshot shortcut: five owned skills (one fresh and
+		# unequipped), the build screen open on the map.
+		for g in ["flame_dash", "brand_flare", "lightning_lance", "gravity_orb", "storm_judgment"]:
+			player.unlock_skill(g)
+		open_build()
 	if qs.contains("parts=1") and boss:
 		# Screenshot shortcut: the boss's part cores start broken.
 		for p in spec.get("parts", []):
@@ -296,6 +315,7 @@ func _show_map() -> void:
 			"skill_line": "奪える技：%s" % " ／ ".join(names),
 			"cond_line": String(sp["variations"][0]["desc"]),
 		})
+	hud.set_build_button_fresh(player.fresh_ids.size())
 	hud.show_map(title, intro, options, _map_footer_text())
 
 func _map_footer_text() -> String:
@@ -303,10 +323,14 @@ func _map_footer_text() -> String:
 	if player.skill_ids.is_empty():
 		lines.append("所持スキル：なし")
 	else:
+		var keys := ["Q", "E", "R", "F"]
 		var names := PackedStringArray()
-		for sid in player.skill_ids:
-			names.append(EnemyData.SKILLS[sid]["name"])
-		lines.append("所持スキル：%s（Q / E / R / F で発動）" % "、".join(names))
+		for i in player.equipped_ids.size():
+			names.append("[%s]%s" % [keys[i], EnemyData.SKILLS[player.equipped_ids[i]]["name"]])
+		var line := "装備中：%s" % ("、".join(names) if not names.is_empty() else "なし")
+		var un := player.skill_ids.size() - player.equipped_ids.size()
+		line += "（所持 %d種%s）" % [player.skill_ids.size(), "・未装備 %d種" % un if un > 0 else ""]
+		lines.append(line)
 	var stolen_total := 0
 	for sid in codex:
 		if int(codex[sid].get("stolen", 0)) > 0:
@@ -359,6 +383,128 @@ func retry_stage() -> void:
 	hud.hide_result()
 	_setup_battle(current_enemy_id)
 
+# ---------------------------------------------------------------- build (v12)
+
+## The build screen may open only at base: on the branch map or
+## at the pre-battle disclosure. Mid-fight re-equipping is locked
+## (proposal ch.08: 付け替えは拠点で).
+func can_edit_build() -> bool:
+	return phase == Phase.MAP or phase == Phase.INTRO
+
+func open_build() -> void:
+	if build_open or not can_edit_build():
+		return
+	build_open = true
+	_build_return = "intro" if phase == Phase.INTRO else "map"
+	_build_candidate = ""
+	_refresh_build_screen()
+
+func close_build() -> void:
+	if not build_open:
+		return
+	build_open = false
+	_build_candidate = ""
+	player.mark_fresh_seen()  # the 新着 flags have been seen now
+	hud.hide_build()
+	_refresh_equip_display()
+	if _build_return == "intro" and phase == Phase.INTRO:
+		var stage_title := "最終戦" if run_stage >= RUN_STAGES - 1 else "第%d戦" % (run_stage + 1)
+		hud.show_disclosure("%s — %s" % [stage_title, spec["place"]], _disclosure_text())
+	else:
+		_show_map()
+
+## One tap grammar for mouse, touch and keys alike: tapping an
+## owned skill equips it (free slot) or unequips it (equipped);
+## with all four slots full the tap instead arms it as the swap
+## candidate, and the next slot tap performs the swap.
+func build_owned_pressed(skill_id: String) -> void:
+	if not build_open:
+		return
+	if player.is_equipped(skill_id):
+		player.unequip_skill(skill_id)
+		if _build_candidate == skill_id:
+			_build_candidate = ""
+	elif player.equip_skill(skill_id):
+		_build_candidate = ""
+	else:
+		_build_candidate = "" if _build_candidate == skill_id else skill_id
+	_refresh_build_screen()
+	_refresh_equip_display()
+
+func build_slot_pressed(idx: int) -> void:
+	if not build_open:
+		return
+	if _build_candidate != "":
+		if player.swap_equip(idx, _build_candidate):
+			_build_candidate = ""
+	elif idx >= 0 and idx < player.equipped_ids.size():
+		player.unequip_skill(player.equipped_ids[idx])
+	_refresh_build_screen()
+	_refresh_equip_display()
+
+func _refresh_build_screen() -> void:
+	hud.show_build(_build_screen_data())
+
+func _build_screen_data() -> Dictionary:
+	var keys := ["Q", "E", "R", "F"]
+	var slots: Array = []
+	for i in 4:
+		var sid := player.equipped_skill(i)
+		var d := {"key": keys[i], "id": sid, "candidate_armed": _build_candidate != ""}
+		if sid != "":
+			d["name"] = EnemyData.SKILLS[sid]["name"]
+			d["element"] = EnemyData.skill_info(sid)["element"]
+			d["rank_label"] = EnemyData.rank_label(int(EnemyData.SKILLS[sid]["rank"]))
+		slots.append(d)
+	var owned: Array = []
+	for sid in player.skill_ids:
+		owned.append({
+			"id": sid,
+			"name": EnemyData.SKILLS[sid]["name"],
+			"element": EnemyData.skill_info(sid)["element"],
+			"rank_label": EnemyData.rank_label(int(EnemyData.SKILLS[sid]["rank"])),
+			"desc": EnemyData.skill_info(sid)["desc"],
+			"slot": player.equipped_ids.find(sid),
+			"fresh": player.fresh_ids.has(sid),
+			"candidate": sid == _build_candidate,
+		})
+	var syn_lines := PackedStringArray()
+	for s in EnemyData.synergy_states(player.equipped_ids):
+		if bool(s["active"]):
+			syn_lines.append("連携【成立中】%s：%s" % [s["name"], s["text"]])
+		else:
+			syn_lines.append("連携【未成立】%s：%s（%s）" % [s["name"], s["text"], s["need"]])
+	if syn_lines.is_empty():
+		syn_lines.append("連携：なし")
+	return {"slots": slots, "owned": owned, "synergy_lines": syn_lines}
+
+## The combat-HUD equip strip + the map button's fresh badge.
+func _refresh_equip_display() -> void:
+	var keys := ["Q", "E", "R", "F"]
+	var lines: Array = []
+	for i in 4:
+		var sid := player.equipped_skill(i)
+		lines.append("%s %s" % [keys[i], EnemyData.SKILLS[sid]["name"] if sid != "" else "（空き）"])
+	hud.set_equip_display(lines)
+	hud.set_build_button_fresh(player.fresh_ids.size())
+
+## Keyboard operation of the build screen: 1-8 tap owned skills,
+## Q/E/R/F tap slots, Esc closes. (Buttons also take focus, so
+## arrows + Enter work through the container navigation.)
+func _handle_build_key(keycode: int) -> void:
+	match keycode:
+		KEY_ESCAPE:
+			close_build()
+		KEY_Q: build_slot_pressed(0)
+		KEY_E: build_slot_pressed(1)
+		KEY_R: build_slot_pressed(2)
+		KEY_F: build_slot_pressed(3)
+		_:
+			if keycode >= KEY_1 and keycode <= KEY_8:
+				var idx := keycode - KEY_1
+				if idx < player.skill_ids.size():
+					build_owned_pressed(player.skill_ids[idx])
+
 # ---------------------------------------------------------------- codex
 
 func _load_codex() -> void:
@@ -392,10 +538,15 @@ func _codex_record_skill(sid: String, sname: String, stolen: bool) -> void:
 	_save_codex()
 
 ## G cycles the guide density (v11): full -> standard -> minimal.
+## While the build screen is open, keys drive it instead (v12).
 func _input(event: InputEvent) -> void:
 	if event is InputEventKey:
 		var k := event as InputEventKey
-		if k.pressed and not k.echo and k.keycode == KEY_G:
+		if not (k.pressed and not k.echo):
+			return
+		if build_open:
+			_handle_build_key(k.keycode)
+		elif k.keycode == KEY_G:
 			cycle_guide_level()
 
 func cycle_guide_level() -> void:
@@ -1137,6 +1288,7 @@ func _setup_battle(enemy_id: String) -> void:
 	hud.set_boss_name(spec["name"], Color(1.0, 0.9, 0.75))
 	hud.set_boss_fill(spec["bar_color"])
 	hud.set_boss_hp(boss.hp, boss.max_hp)
+	_refresh_equip_display()
 	_refresh_condition_hud(false)
 	var stage_title := "最終戦" if run_stage >= RUN_STAGES - 1 else "第%d戦" % (run_stage + 1)
 	hud.show_disclosure("%s — %s" % [stage_title, spec["place"]], _disclosure_text())
@@ -1157,7 +1309,7 @@ func _disclosure_text() -> String:
 	if spec.get("note", "") != "":
 		lines.append(spec["note"])
 	lines.append("操作：WASD 移動 ／ J・クリック 攻撃（3段・空中可）／ Space・右クリック 回避 ／ U ジャンプ")
-	lines.append("攻撃は入力方向へ向き直って振る。スキル：Q / E / R / F = 奪った技 1〜4つ目")
+	lines.append("攻撃は入力方向へ向き直って振る。スキル：Q / E / R / F = 装備中の技（最大4つ）。付け替えはマップかこの画面でのみ可能。")
 	return "\n".join(lines)
 
 ## Declaration (proposal ch.05): pick the one variation to hunt.
@@ -1411,6 +1563,12 @@ func _spawn_wave(i: int) -> void:
 		mob.charge_stopped.connect(_on_mob_charge_stopped)
 		mob.activate(player)
 		_mobs.append(mob)
+		# v12 spawn cue: a ring and a light flash in the mob's
+		# attribute colour, so an appearance registers even at the
+		# arena's dark edge.
+		_spawn_ring(mob.position, mob.spec["light_color"], 2.4, 0.45)
+		_flash_skill_light(mob.position + Vector3(0, 1.2, 0), 2.5)
+	sfx.play("zap", -12.0, 0.8)
 	hud.banner("道中 遭遇 %d / %d" % [i + 1, _road_waves.size()])
 
 func _on_mob_died(mob: Mob) -> void:
@@ -1771,7 +1929,12 @@ func _on_boss_died() -> void:
 		sfx.play("steal", -1.0)
 		hud.banner("スキル奪取！", Color(0.5, 1.0, 0.6))
 		_spawn_dummy()
+		_refresh_equip_display()
 		var text := "スキル奪取成功！\n\n%s（ランク%s）を奪った。\n" % [granted["skill_name"], EnemyData.rank_label(int(granted["rank"]))]
+		if not player.is_equipped(granted["skill_id"]):
+			# Slots were full: the skill waits in 所持, flagged 新着
+			# until the next build screen (v12, proposal ch.08).
+			text += "装備枠が満杯のため所持に入った。次のマップのビルド画面で付け替えできる（新着）。\n"
 		if not others.is_empty():
 			text += "\n他のバリエーション：\n%s\n" % "\n".join(others)
 		if last:

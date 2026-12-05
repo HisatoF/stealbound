@@ -45,6 +45,14 @@ var _cast_t0 := 0.0
 var _beam: MeshInstance3D
 var _lane: MeshInstance3D
 var _lane_mat: StandardMaterial3D
+## v12 visibility + telegraphs: attribute ground marker, the
+## core material (charges up during the melee windup), and the
+## strike flash that marks the firing instant.
+var _marker: MeshInstance3D
+var _core_mat: StandardMaterial3D
+var _core_energy := 3.4
+var _windup_duration := 0.5
+var _strike_flash := 0.0
 
 func _ready() -> void:
 	if spec.is_empty():
@@ -62,6 +70,7 @@ func _ready() -> void:
 	add_child(shape)
 	_build_body()
 	_build_fx()
+	_build_marker()
 
 func activate(t: Node3D) -> void:
 	target = t
@@ -109,6 +118,8 @@ func _die() -> void:
 	_dead_t = 0.0
 	remove_from_group("hostile")
 	_hide_fx()
+	if _marker:
+		_marker.visible = false
 	died.emit(self)
 	for child in get_children():
 		if child is CollisionShape3D:
@@ -225,16 +236,42 @@ func _face_target() -> void:
 
 func _begin_melee() -> void:
 	_state = State.MELEE_WINDUP
-	_t = float(spec["melee_windup"])
+	_windup_duration = float(spec["melee_windup"])
+	_t = _windup_duration
+	_face_target()  # aim once at the windup's start, then lock (v12)
 
 func _strike() -> void:
 	_state = State.CHASE
 	_attack_cd = float(spec["melee_cooldown"])
+	_strike_flash = 1.0  # the core flashes: "it comes NOW"
 	melee_struck.emit(self, global_position)
 	if target:
 		var d := global_position.distance_to(target.global_position)
-		if d <= float(spec["melee_range"]) + 0.7:
+		if d <= float(spec["melee_range"]) + 0.45 and _target_in_front():
 			target.take_damage(float(spec["melee_damage"]), global_position)
+
+## The strike lands in front only. Once the windup starts the mob
+## never re-aims (no _face_target outside CHASE), so stepping to
+## the side or behind during the windup is a guaranteed dodge --
+## v12 device feedback: windup-less hits could not be avoided.
+func _target_in_front() -> bool:
+	if target == null:
+		return false
+	var fwd := -global_transform.basis.z
+	fwd.y = 0.0
+	var to := target.global_position - global_position
+	to.y = 0.0
+	if fwd.length() < 0.01 or to.length() < 0.01:
+		return true
+	return fwd.normalized().dot(to.normalized()) >= 0.3
+
+## Test hooks (v12): the windup every normal attack must carry,
+## and whether the visibility marker is up.
+func melee_windup_time() -> float:
+	return float(spec["melee_windup"])
+
+func has_ground_marker() -> bool:
+	return _marker != null and _marker.visible
 
 func _begin_cast() -> void:
 	if String(spec["area_tag"]) == "":
@@ -265,7 +302,7 @@ func _fire_cast() -> void:
 
 func _begin_charge_windup() -> void:
 	_state = State.CHARGE_WINDUP
-	_t = 0.6
+	_t = float(spec.get("charge_windup", 0.6))
 	_face_target()
 	var to: Vector3 = target.global_position - global_position
 	to.y = 0.0
@@ -283,11 +320,11 @@ func _build_body() -> void:
 	add_child(_rig)
 	var body_mat := MeshKit.std_mat(spec["body_color"])
 	body_mat.emission_enabled = true
-	body_mat.emission = Color(1.0, 0.3, 0.2)
+	body_mat.emission = spec["core_color"]
 	body_mat.emission_energy_multiplier = 0.0
 	var trim_mat := MeshKit.std_mat(spec["trim_color"])
 	trim_mat.emission_enabled = true
-	trim_mat.emission = Color(1.0, 0.3, 0.2)
+	trim_mat.emission = spec["core_color"]
 	trim_mat.emission_energy_multiplier = 0.0
 	_body_mats = [body_mat, trim_mat]
 	# Preferred path: the Blender-built model for this part combo
@@ -295,7 +332,8 @@ func _build_body() -> void:
 	# on the same arm pivots the motion code poses.
 	if _attach_model(body_mat, trim_mat):
 		return
-	var core_mat := MeshKit.glow_mat(spec["core_color"], 2.6, 0.4)
+	var core_mat := MeshKit.glow_mat(spec["core_color"], 3.4, 0.4)
+	_core_mat = core_mat
 	var eye_mat := MeshKit.glow_mat(spec["eye_color"], 3.0, 0.4)
 	MeshKit.box(_rig, Vector3(0.34, 0.7, 0.4), Vector3(-0.24, 0.35, 0), trim_mat)
 	MeshKit.box(_rig, Vector3(0.34, 0.7, 0.4), Vector3(0.24, 0.35, 0), trim_mat)
@@ -377,15 +415,17 @@ func _attach_model(body_mat: StandardMaterial3D, trim_mat: StandardMaterial3D) -
 	var leather_mat := TexLib.pbr("leather", Color(0.92, 0.74, 0.55)).duplicate() as StandardMaterial3D
 	for extra in [metal_mat, cloth_mat, leather_mat]:
 		extra.emission_enabled = true
-		extra.emission = Color(1.0, 0.3, 0.2)
+		extra.emission = spec["core_color"]
 		extra.emission_energy_multiplier = 0.0
 		_body_mats.append(extra)
+	var core_glow := MeshKit.glow_mat(spec["core_color"], 3.4, 0.4)
+	_core_mat = core_glow
 	var mats := {
 		"stone": body_mat, "dark": trim_mat, "metal": metal_mat,
 		"cloth": cloth_mat, "leather": leather_mat,
-		"core": MeshKit.glow_mat(spec["core_color"], 2.6, 0.4),
+		"core": core_glow,
 		"eye": MeshKit.glow_mat(spec["eye_color"], 3.0, 0.4),
-		"glow": MeshKit.glow_mat(spec["core_color"], 2.2, 0.4),
+		"glow": MeshKit.glow_mat(spec["core_color"], 2.6, 0.4),
 	}
 	_rig.add_child(parts["Body"])
 	_arm_r = Node3D.new()
@@ -450,6 +490,35 @@ func _build_fx() -> void:
 	_lane.visible = false
 	fx_parent.add_child(_lane)
 
+## v12 visibility: a ground ring in the mob's attribute colour —
+## the enemy counterpart of the hero's cyan ring, in the colour
+## that says WHICH enemy this is — plus a small attribute light,
+## so a mob stays locatable in the dark arena before its body
+## resolves (device feedback: imps sank into the dark).
+func _build_marker() -> void:
+	var mat := MeshKit.glow_mat(spec["core_color"], 2.4, 0.5)
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	mat.albedo_color = Color(spec["core_color"], 0.6)
+	_marker = MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = 1.02
+	tm.outer_radius = 1.22
+	tm.rings = 40
+	tm.ring_segments = 6
+	_marker.mesh = tm
+	_marker.scale = Vector3(1.0, 0.15, 1.0)
+	_marker.position = Vector3(0, 0.1, 0)
+	_marker.material_override = mat
+	_marker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(_marker)
+	var light := OmniLight3D.new()
+	light.light_color = spec["light_color"]
+	light.light_energy = 1.15
+	light.omni_range = 3.4
+	light.position = Vector3(0, 1.6, 0)
+	add_child(light)
+
 ## Current world radius of the cast timing ring (-1 while hidden).
 func cast_ring_radius() -> float:
 	if _tele_ring == null or not _tele_ring.visible:
@@ -473,8 +542,19 @@ func _exit_tree() -> void:
 
 func _process(delta: float) -> void:
 	_flash = maxf(0.0, _flash - delta * 6.0)
+	# v12: a constant attribute sheen (0.3) keeps the body from
+	# sinking into the dark; the hit flash rides on top of it.
 	for m in _body_mats:
-		(m as StandardMaterial3D).emission_energy_multiplier = _flash * 1.6
+		(m as StandardMaterial3D).emission_energy_multiplier = 0.3 + _flash * 1.6
+	_strike_flash = maxf(0.0, _strike_flash - delta * 5.0)
+	if _core_mat:
+		var ce := _core_energy + _strike_flash * 3.0
+		if _state == State.MELEE_WINDUP:
+			# The core visibly charges as the windup progresses:
+			# brightness IS the timer.
+			var prog := 1.0 - clampf(_t / maxf(0.01, _windup_duration), 0.0, 1.0)
+			ce += prog * 3.2
+		_core_mat.emission_energy_multiplier = ce
 	if _beam_t > 0.0:
 		_beam_t -= delta
 		_beam.visible = _beam_t > 0.0
@@ -495,7 +575,10 @@ func _process(delta: float) -> void:
 				_arm_r.rotation.x = lerpf(_arm_r.rotation.x, 0.0, delta * 8.0)
 				_arm_l.rotation.x = lerpf(_arm_l.rotation.x, 0.0, delta * 8.0)
 		State.MELEE_WINDUP:
+			# Anticipation (v12): the arm rises AND the whole body
+			# leans back, so the windup reads at a glance.
 			_arm_r.rotation.x = lerpf(_arm_r.rotation.x, -2.4, delta * 14.0)
+			_rig.rotation.x = lerpf(_rig.rotation.x, -0.3, delta * 10.0)
 		State.CAST:
 			_arm_r.rotation.x = lerpf(_arm_r.rotation.x, -2.8, delta * 10.0)
 			_arm_l.rotation.x = lerpf(_arm_l.rotation.x, -2.8, delta * 10.0)
@@ -510,5 +593,5 @@ func _process(delta: float) -> void:
 			_rig.rotation.z = 0.0
 			_rig.rotation.x = lerpf(_rig.rotation.x, -PI * 0.5, delta * 7.0)
 			_rig.position.y = -_dead_t * 0.25
-	if _state != State.CHARGE and _state != State.CHARGE_WINDUP and _state != State.DEAD:
+	if _state != State.CHARGE and _state != State.CHARGE_WINDUP and _state != State.DEAD and _state != State.MELEE_WINDUP:
 		_rig.rotation.x = lerpf(_rig.rotation.x, 0.0, delta * 8.0)
