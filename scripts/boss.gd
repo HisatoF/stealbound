@@ -113,6 +113,7 @@ var _pillar: MeshInstance3D
 var _pillar_mat: ShaderMaterial
 var _pillar_timer := 0.0
 var _bolt: Node3D
+var _bolt_ribbons: Array = []  ## pooled ribbon nodes (see _regenerate_bolt)
 var _bolt_timer := 0.0
 var _bolt_core_mat: StandardMaterial3D
 var _bolt_glow_mat: StandardMaterial3D
@@ -185,22 +186,6 @@ func get_area_damage() -> float:
 func get_melee_range() -> float:
 	return _melee_range
 
-func _mat(color: Color, rough := 0.85) -> StandardMaterial3D:
-	var m := StandardMaterial3D.new()
-	m.albedo_color = color
-	m.roughness = rough
-	return m
-
-func _box(parent: Node, size: Vector3, pos: Vector3, mat: Material) -> MeshInstance3D:
-	var mi := MeshInstance3D.new()
-	var bm := BoxMesh.new()
-	bm.size = size
-	mi.mesh = bm
-	mi.material_override = mat
-	mi.position = pos
-	parent.add_child(mi)
-	return mi
-
 func _build_body() -> void:
 	var bulk := float(spec.get("bulk", 1.0))
 	var body_col: Color = spec.get("body_color", _body_color)
@@ -221,8 +206,8 @@ func _build_body() -> void:
 	_rig.scale = Vector3.ONE * float(spec.get("scale", 1.0))
 	add_child(_rig)
 
-	_body_mat = _mat(body_col)
-	var trim_mat := _mat(trim_col, 0.7)
+	_body_mat = MeshKit.std_mat(body_col)
+	var trim_mat := MeshKit.std_mat(trim_col, 0.7)
 	trim_mat.metallic = 0.35
 
 	_body_p = Node3D.new()
@@ -286,59 +271,43 @@ func _build_body() -> void:
 ## arms with emissive arc strips for lightning cores).
 func _build_body_primitives(bulk: float, trim_mat: Material, eye_col: Color) -> void:
 	var core_col: Color = spec.get("core_color", Color(1.0, 0.35, 0.03))
-	_box(_body_p, Vector3(1.9 * bulk + 0.35, 2.4, 1.2), Vector3(0, 0.9, 0), _body_mat)
-	_box(_body_p, Vector3(2.1 * bulk + 0.35, 0.35, 1.35), Vector3(0, 1.95, 0), trim_mat)  # shoulder slab
-	_box(_body_p, Vector3(2.0 * bulk + 0.35, 0.3, 1.3), Vector3(0, -0.15, 0), trim_mat)   # waist slab
+	MeshKit.box(_body_p, Vector3(1.9 * bulk + 0.35, 2.4, 1.2), Vector3(0, 0.9, 0), _body_mat)
+	MeshKit.box(_body_p, Vector3(2.1 * bulk + 0.35, 0.35, 1.35), Vector3(0, 1.95, 0), trim_mat)  # shoulder slab
+	MeshKit.box(_body_p, Vector3(2.0 * bulk + 0.35, 0.3, 1.3), Vector3(0, -0.15, 0), trim_mat)   # waist slab
 
-	var eye_mat := StandardMaterial3D.new()
-	eye_mat.albedo_color = eye_col
-	eye_mat.emission_enabled = true
-	eye_mat.emission = eye_col
-	eye_mat.emission_energy_multiplier = 3.0
-	_box(_head_p, Vector3(0.9, 0.7, 0.9), Vector3(0, 0.25, 0), _body_mat)
-	_box(_head_p, Vector3(0.6, 0.08, 0.05), Vector3(0, 0.3, -0.46), eye_mat)
+	var eye_mat := MeshKit.glow_mat(eye_col, 3.0, 1.0)
+	MeshKit.box(_head_p, Vector3(0.9, 0.7, 0.9), Vector3(0, 0.25, 0), _body_mat)
+	MeshKit.box(_head_p, Vector3(0.6, 0.08, 0.05), Vector3(0, 0.3, -0.46), eye_mat)
 	if spec.get("core_id", "flame") == "lightning":
 		# Twin lightning rods instead of the flame horn.
-		var rod_l := _box(_head_p, Vector3(0.09, 0.85, 0.09), Vector3(0.28, 0.85, 0), trim_mat)
+		var rod_l := MeshKit.box(_head_p, Vector3(0.09, 0.85, 0.09), Vector3(0.28, 0.85, 0), trim_mat)
 		rod_l.rotation.z = -0.22
-		var rod_r := _box(_head_p, Vector3(0.09, 0.85, 0.09), Vector3(-0.28, 0.85, 0), trim_mat)
+		var rod_r := MeshKit.box(_head_p, Vector3(0.09, 0.85, 0.09), Vector3(-0.28, 0.85, 0), trim_mat)
 		rod_r.rotation.z = 0.22
-		var tip_mat := StandardMaterial3D.new()
-		tip_mat.albedo_color = core_col
-		tip_mat.emission_enabled = true
-		tip_mat.emission = core_col
-		tip_mat.emission_energy_multiplier = 3.2
-		_box(_head_p, Vector3(0.14, 0.14, 0.14), Vector3(0.37, 1.25, 0), tip_mat)
-		_box(_head_p, Vector3(0.14, 0.14, 0.14), Vector3(-0.37, 1.25, 0), tip_mat)
+		var tip_mat := MeshKit.glow_mat(core_col, 3.2, 1.0)
+		MeshKit.box(_head_p, Vector3(0.14, 0.14, 0.14), Vector3(0.37, 1.25, 0), tip_mat)
+		MeshKit.box(_head_p, Vector3(0.14, 0.14, 0.14), Vector3(-0.37, 1.25, 0), tip_mat)
 	elif spec.get("core_id", "flame") == "gravity":
 		# A floating crystal shard above the brow (primitive fallback).
-		var cry_mat := StandardMaterial3D.new()
-		cry_mat.albedo_color = core_col
-		cry_mat.emission_enabled = true
-		cry_mat.emission = core_col
-		cry_mat.emission_energy_multiplier = 2.8
-		var cry := _box(_head_p, Vector3(0.2, 0.42, 0.2), Vector3(0, 0.95, 0), cry_mat)
+		var cry_mat := MeshKit.glow_mat(core_col, 2.8, 1.0)
+		var cry := MeshKit.box(_head_p, Vector3(0.2, 0.42, 0.2), Vector3(0, 0.95, 0), cry_mat)
 		cry.rotation = Vector3(0.3, 0.4, 0.3)
 	else:
-		_box(_head_p, Vector3(0.16, 0.5, 0.16), Vector3(0.3, 0.75, 0), trim_mat)  # horn
+		MeshKit.box(_head_p, Vector3(0.16, 0.5, 0.16), Vector3(0.3, 0.75, 0), trim_mat)  # horn
 
 	# Arms hang from the shoulder pivots. Lightning builds get
 	# emissive arc strips along the arms: the core shows.
 	var arc_mat: StandardMaterial3D = null
 	if spec.get("core_id", "flame") == "lightning":
-		arc_mat = StandardMaterial3D.new()
-		arc_mat.albedo_color = core_col
-		arc_mat.emission_enabled = true
-		arc_mat.emission = core_col
-		arc_mat.emission_energy_multiplier = 2.4
+		arc_mat = MeshKit.glow_mat(core_col, 2.4, 1.0)
 	for side in [-1.0, 1.0]:
 		var pivot := _arm_l if side < 0.0 else _arm_r
-		_box(pivot, Vector3(0.55, 1.9, 0.55), Vector3(0, -0.9, 0), _body_mat)
-		_box(pivot, Vector3(0.68, 0.5, 0.68), Vector3(0, -1.95, 0), trim_mat)  # fist
-		_box(pivot, Vector3(0.7, 0.4, 0.7), Vector3(0, -0.1, 0), trim_mat)     # shoulder guard
+		MeshKit.box(pivot, Vector3(0.55, 1.9, 0.55), Vector3(0, -0.9, 0), _body_mat)
+		MeshKit.box(pivot, Vector3(0.68, 0.5, 0.68), Vector3(0, -1.95, 0), trim_mat)  # fist
+		MeshKit.box(pivot, Vector3(0.7, 0.4, 0.7), Vector3(0, -0.1, 0), trim_mat)     # shoulder guard
 		if arc_mat:
-			_box(pivot, Vector3(0.6, 0.1, 0.6), Vector3(0, -0.55, 0), arc_mat)
-			_box(pivot, Vector3(0.6, 0.1, 0.6), Vector3(0, -1.3, 0), arc_mat)
+			MeshKit.box(pivot, Vector3(0.6, 0.1, 0.6), Vector3(0, -0.55, 0), arc_mat)
+			MeshKit.box(pivot, Vector3(0.6, 0.1, 0.6), Vector3(0, -1.3, 0), arc_mat)
 
 ## Primitive core sphere (fallback path, and insurance if a model
 ## ships without a CoreMesh part).
@@ -411,8 +380,6 @@ func _make_arc_emitter(count: int) -> GPUParticles3D:
 
 # ------------------------------------------------------------- 3D model
 
-var _noise_albedo: Texture2D
-var _noise_normal: Texture2D
 var _heat_tex: Texture2D
 var _flash_extra: Array = []  ## [{mat, base}] extra mats joining the hit flash
 var _flash_on := false
@@ -435,40 +402,6 @@ func _ensure_heat() -> void:
 			var g := clampf(0.12 + v * 1.2, 0.0, 1.0)
 			img.set_pixel(x, y, Color(g, g, g))
 	_heat_tex = ImageTexture.create_from_image(img)
-
-## Procedural stone grain, shared by every textured material of the
-## model path: a fractal-noise albedo multiplier plus a normal map
-## derived from the same noise.
-func _ensure_noise() -> void:
-	if _noise_albedo != null:
-		return
-	var noise := FastNoiseLite.new()
-	noise.seed = 7717
-	noise.frequency = 0.055
-	noise.fractal_type = FastNoiseLite.FRACTAL_FBM
-	noise.fractal_octaves = 4
-	var img := Image.create(256, 256, false, Image.FORMAT_RGB8)
-	for y in 256:
-		for x in 256:
-			var v := noise.get_noise_2d(float(x), float(y)) * 0.5 + 0.5
-			var g := clampf(0.8 + v * 0.22, 0.0, 1.0)
-			img.set_pixel(x, y, Color(g, g, g))
-	_noise_albedo = ImageTexture.create_from_image(img)
-	var nimg := img.duplicate() as Image
-	nimg.bump_map_to_normal_map(1.6)
-	_noise_normal = ImageTexture.create_from_image(nimg)
-
-func _textured_mat(color: Color, rough: float, metallic := 0.0, grain := 0.55) -> StandardMaterial3D:
-	_ensure_noise()
-	var m := StandardMaterial3D.new()
-	m.albedo_color = color
-	m.albedo_texture = _noise_albedo
-	m.normal_enabled = true
-	m.normal_texture = _noise_normal
-	m.normal_scale = grain
-	m.roughness = rough
-	m.metallic = metallic
-	return m
 
 ## Loads models/<model_id>.glb and hangs its parts (Body / Head /
 ## ArmR / ArmL / Base) on the rig pivots, remapping the Blender
@@ -508,16 +441,8 @@ func _attach_model(model_id: String, trim_col: Color, core_col: Color, eye_col: 
 	var metal_mat := TexLib.pbr("metal", trim_col.lerp(Color(0.62, 0.66, 0.75), 0.6)).duplicate() as StandardMaterial3D
 	var cloth_mat := TexLib.pbr("cloth", trim_col.lerp(Color(0.30, 0.36, 0.58), 0.45)).duplicate() as StandardMaterial3D
 	var leather_mat := TexLib.pbr("leather", Color(0.92, 0.74, 0.55)).duplicate() as StandardMaterial3D
-	var eye_mat := StandardMaterial3D.new()
-	eye_mat.albedo_color = eye_col
-	eye_mat.emission_enabled = true
-	eye_mat.emission = eye_col
-	eye_mat.emission_energy_multiplier = 3.0
-	var glow_mat := StandardMaterial3D.new()
-	glow_mat.albedo_color = core_col
-	glow_mat.emission_enabled = true
-	glow_mat.emission = core_col
-	glow_mat.emission_energy_multiplier = 2.2
+	var eye_mat := MeshKit.glow_mat(eye_col, 3.0, 1.0)
+	var glow_mat := MeshKit.glow_mat(core_col, 2.2, 1.0)
 	# Red-hot metal (flame core heating its armour from inside):
 	# the baked metal set underneath, its emission broken into
 	# mottled hot patches by the heat-noise texture.
@@ -545,7 +470,9 @@ func _attach_model(model_id: String, trim_col: Color, core_col: Color, eye_col: 
 	_arm_l.add_child(parts["ArmL"])
 	_rig.add_child(parts["Base"])
 	for pname in parts:
-		_map_model_materials(parts[pname], mats)
+		var core_found := MeshKit.map_materials(parts[pname], mats)
+		if core_found != null:
+			_core = core_found as MeshInstance3D
 	# The core's armour shutters (modelled closed, origins on their
 	# hinges): set_core_exposed swings them open.
 	_cover_l = _find_named(parts["Body"], "CoreCoverL")
@@ -565,39 +492,6 @@ func _find_named(node: Node, target: String) -> Node3D:
 		if hit != null:
 			return hit
 	return null
-
-func _map_model_materials(node: Node, mats: Dictionary) -> void:
-	if node is MeshInstance3D:
-		var mi := node as MeshInstance3D
-		if mi.mesh != null:
-			for i in mi.mesh.get_surface_count():
-				var sm := mi.mesh.surface_get_material(i)
-				var key := sm.resource_name if sm != null else ""
-				var repl: Material = null
-				if key.begins_with("Core"):
-					repl = mats["core"]
-				elif key.begins_with("Eye"):
-					repl = mats["eye"]
-				elif key.begins_with("Glow"):
-					repl = mats["glow"]
-				elif key.begins_with("Hot"):
-					repl = mats["hot"]
-				elif key.begins_with("Metal"):
-					repl = mats["metal"]
-				elif key.begins_with("Cloth"):
-					repl = mats["cloth"]
-				elif key.begins_with("Leather"):
-					repl = mats["leather"]
-				elif key.begins_with("StoneDark"):
-					repl = mats["dark"]
-				elif key.begins_with("Stone"):
-					repl = mats["stone"]
-				if repl != null:
-					mi.set_surface_override_material(i, repl)
-				if mi.name == "CoreMesh" and key.begins_with("Core"):
-					_core = mi
-	for c in node.get_children():
-		_map_model_materials(c, mats)
 
 func _apply_flash(on: bool) -> void:
 	_flash_on = on
@@ -780,8 +674,9 @@ void fragment() {
 
 ## One ribbon strip along `pts`: a triangle strip whose width runs
 ## along `side_axis`, so two crossed strips (+X and +Z) read as a
-## volumetric arc from any gameplay angle.
-func _bolt_ribbon(pts: Array, width: float, mat: Material, side_axis: Vector3) -> MeshInstance3D:
+## volumetric arc from any gameplay angle. Geometry only -- the
+## ribbon nodes themselves are pooled (see _regenerate_bolt).
+func _ribbon_mesh(pts: Array, width: float, side_axis: Vector3) -> ImmediateMesh:
 	var im := ImmediateMesh.new()
 	im.surface_begin(Mesh.PRIMITIVE_TRIANGLE_STRIP)
 	for i in pts.size():
@@ -798,19 +693,23 @@ func _bolt_ribbon(pts: Array, width: float, mat: Material, side_axis: Vector3) -
 		im.surface_add_vertex(p - side)
 		im.surface_add_vertex(p + side)
 	im.surface_end()
-	var mi := MeshInstance3D.new()
-	mi.mesh = im
-	mi.material_override = mat
-	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	return mi
+	return im
 
 ## Rebuild the lightning bolt: a jagged main channel from the sky
 ## to the telegraph centre (mid-displacement random walk) plus two
 ## shorter branches. Called at build time and at every strike, so
 ## no two bolts share a silhouette.
 func _regenerate_bolt() -> void:
-	for c in _bolt.get_children():
-		(c as Node).queue_free()
+	# The eight ribbon nodes are created once and reused; only the
+	# (inherently random) ImmediateMesh geometry is rebuilt per
+	# strike, so a cast no longer frees/allocates a node set.
+	if _bolt_ribbons.is_empty():
+		for i in 8:
+			var mi := MeshInstance3D.new()
+			mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			_bolt.add_child(mi)
+			_bolt_ribbons.append(mi)
+	var jobs: Array = []  # [pts, width, mat, side_axis] in node order
 	var pts: Array = []
 	var n := 8
 	var pos := Vector3(0, 5.0, 0)
@@ -822,8 +721,8 @@ func _regenerate_bolt() -> void:
 		pts.append(pos)
 	pts[pts.size() - 1] = Vector3(0, -5.0, 0)
 	for axis in [Vector3.RIGHT, Vector3.FORWARD]:
-		_bolt.add_child(_bolt_ribbon(pts, 0.16, _bolt_core_mat, axis))
-		_bolt.add_child(_bolt_ribbon(pts, 0.62, _bolt_glow_mat, axis))
+		jobs.append([pts, 0.16, _bolt_core_mat, axis])
+		jobs.append([pts, 0.62, _bolt_glow_mat, axis])
 	for b in 2:
 		var start_i := 2 + b * 2
 		var bp: Array = [pts[start_i]]
@@ -833,7 +732,12 @@ func _regenerate_bolt() -> void:
 			bp_pos += bdir * randf_range(0.7, 1.2) + Vector3(randf_range(-0.2, 0.2), 0, randf_range(-0.2, 0.2))
 			bp.append(bp_pos)
 		for axis in [Vector3.RIGHT, Vector3.FORWARD]:
-			_bolt.add_child(_bolt_ribbon(bp, 0.07, _bolt_core_mat, axis))
+			jobs.append([bp, 0.07, _bolt_core_mat, axis])
+	for i in jobs.size():
+		var job: Array = jobs[i]
+		var rmi := _bolt_ribbons[i] as MeshInstance3D
+		rmi.mesh = _ribbon_mesh(job[0], job[1], job[3])
+		rmi.material_override = job[2]
 
 ## The missed steal, staged (v8): the core does not just go dark --
 ## it SHATTERS. Bright shards burst out of the housing, tumble,
@@ -1114,11 +1018,7 @@ func _do_melee_strike(dist: float) -> void:
 			target.take_damage(_melee_damage)
 
 func _clamp_to_arena() -> void:
-	var p := global_position
-	p.y = 0.0
-	if p.length() > ARENA_RADIUS:
-		p = p.normalized() * ARENA_RADIUS
-		global_position = Vector3(p.x, global_position.y, p.z)
+	global_position = MeshKit.clamp_to_radius(global_position, Vector3.ZERO, ARENA_RADIUS)
 
 # ---------------------------------------------------------------- skill
 

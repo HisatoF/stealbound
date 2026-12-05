@@ -158,7 +158,10 @@ func _build_banner() -> void:
 	_banner.modulate.a = 0.0
 	add_child(_banner)
 
-func _panel_box(title: String, title_color: Color) -> VBoxContainer:
+## The shared modal-panel scaffold (v9): centred dark panel with
+## the standard style; returns [CenterContainer, VBoxContainer].
+## Every full-screen panel (map / disclosure / result) uses it.
+func _panel_shell(separation := 14) -> Array:
 	var cc := CenterContainer.new()
 	cc.set_anchors_preset(Control.PRESET_FULL_RECT)
 	add_child(cc)
@@ -172,20 +175,25 @@ func _panel_box(title: String, title_color: Color) -> VBoxContainer:
 	pc.add_theme_stylebox_override("panel", sb)
 	cc.add_child(pc)
 	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 14)
+	vb.add_theme_constant_override("separation", separation)
 	pc.add_child(vb)
+	cc.visible = false
+	return [cc, vb]
+
+func _panel_box(title: String, title_color: Color) -> VBoxContainer:
+	var pair := _panel_shell(14)
+	var vb := pair[1] as VBoxContainer
 	var t := _label(title, 30, title_color)
 	t.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	vb.add_child(t)
-	cc.visible = false
 	return vb
 
-func _panel_button(text: String, min_size := Vector2(220, 52)) -> Button:
+func _panel_button(text: String, min_size := Vector2(220, 52), font_size := 20) -> Button:
 	var btn := Button.new()
 	btn.text = text
 	btn.custom_minimum_size = min_size
 	btn.add_theme_font_override("font", _font)
-	btn.add_theme_font_size_override("font_size", 20)
+	btn.add_theme_font_size_override("font_size", font_size)
 	return btn
 
 ## The skill-hunting map (proposal ch.07): shown at run start and
@@ -193,21 +201,9 @@ func _panel_button(text: String, min_size := Vector2(220, 52)) -> Button:
 ## can be stolen, and under which conditions — the map IS the build
 ## choice. Options are rebuilt per stage by show_map().
 func _build_map() -> void:
-	var cc := CenterContainer.new()
-	cc.set_anchors_preset(Control.PRESET_FULL_RECT)
-	add_child(cc)
-	var pc := PanelContainer.new()
-	var sb := StyleBoxFlat.new()
-	sb.bg_color = Color(0.06, 0.07, 0.1, 0.95)
-	sb.set_corner_radius_all(12)
-	sb.set_content_margin_all(26)
-	sb.set_border_width_all(1)
-	sb.border_color = Color(1, 1, 1, 0.2)
-	pc.add_theme_stylebox_override("panel", sb)
-	cc.add_child(pc)
-	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 12)
-	pc.add_child(vb)
+	var pair := _panel_shell(12)
+	var cc := pair[0] as CenterContainer
+	var vb := pair[1] as VBoxContainer
 	_map_title = _label("技の狩猟マップ", 30, Color(1.0, 0.85, 0.4))
 	_map_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	vb.add_child(_map_title)
@@ -249,21 +245,9 @@ func hide_map() -> void:
 
 func _build_intro() -> void:
 	# Per-battle disclosure: title/body are filled by show_disclosure().
-	var cc := CenterContainer.new()
-	cc.set_anchors_preset(Control.PRESET_FULL_RECT)
-	add_child(cc)
-	var pc := PanelContainer.new()
-	var sb := StyleBoxFlat.new()
-	sb.bg_color = Color(0.06, 0.07, 0.1, 0.95)
-	sb.set_corner_radius_all(12)
-	sb.set_content_margin_all(26)
-	sb.set_border_width_all(1)
-	sb.border_color = Color(1, 1, 1, 0.2)
-	pc.add_theme_stylebox_override("panel", sb)
-	cc.add_child(pc)
-	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 14)
-	pc.add_child(vb)
+	var pair := _panel_shell(14)
+	var cc := pair[0] as CenterContainer
+	var vb := pair[1] as VBoxContainer
 	_disc_title = _label("", 30, Color(1.0, 0.85, 0.4))
 	_disc_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	vb.add_child(_disc_title)
@@ -290,32 +274,16 @@ func _build_result() -> void:
 	row.add_theme_constant_override("separation", 12)
 	row.alignment = BoxContainer.ALIGNMENT_CENTER
 	vb.add_child(row)
-	_next_btn = Button.new()
-	_next_btn.text = "次の戦いへ"
-	_next_btn.custom_minimum_size = Vector2(180, 48)
-	_next_btn.add_theme_font_override("font", _font)
-	_next_btn.add_theme_font_size_override("font_size", 18)
+	_next_btn = _panel_button("次の戦いへ", Vector2(180, 48), 18)
 	_next_btn.pressed.connect(func() -> void: emit_signal("next_pressed"))
 	row.add_child(_next_btn)
-	_retry_btn = Button.new()
-	_retry_btn.text = "ステージ頭から再挑戦"
-	_retry_btn.custom_minimum_size = Vector2(220, 48)
-	_retry_btn.add_theme_font_override("font", _font)
-	_retry_btn.add_theme_font_size_override("font_size", 18)
+	_retry_btn = _panel_button("ステージ頭から再挑戦", Vector2(220, 48), 18)
 	_retry_btn.pressed.connect(func() -> void: emit_signal("retry_pressed"))
 	row.add_child(_retry_btn)
-	var restart := Button.new()
-	restart.text = "リスタート"
-	restart.custom_minimum_size = Vector2(180, 48)
-	restart.add_theme_font_override("font", _font)
-	restart.add_theme_font_size_override("font_size", 18)
+	var restart := _panel_button("リスタート", Vector2(180, 48), 18)
 	restart.pressed.connect(func() -> void: emit_signal("restart_pressed"))
 	row.add_child(restart)
-	_close_btn = Button.new()
-	_close_btn.text = "閉じて技を試す"
-	_close_btn.custom_minimum_size = Vector2(200, 48)
-	_close_btn.add_theme_font_override("font", _font)
-	_close_btn.add_theme_font_size_override("font_size", 18)
+	_close_btn = _panel_button("閉じて技を試す", Vector2(200, 48), 18)
 	_close_btn.pressed.connect(_on_close_pressed)
 	row.add_child(_close_btn)
 

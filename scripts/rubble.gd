@@ -41,14 +41,8 @@ func setup(boss: Boss, from: Vector3, to: Vector3, flight := 0.8) -> void:
 func _build_visual() -> void:
 	_mesh_root = Node3D.new()
 	add_child(_mesh_root)
-	var stone := StandardMaterial3D.new()
-	stone.albedo_color = Color(0.23, 0.20, 0.30)
-	stone.roughness = 0.95
-	var glow := StandardMaterial3D.new()
-	glow.albedo_color = Color(0.78, 0.32, 1.0)
-	glow.emission_enabled = true
-	glow.emission = Color(0.72, 0.3, 1.0)
-	glow.emission_energy_multiplier = 2.4
+	var stone := MeshKit.std_mat(Color(0.23, 0.20, 0.30), 0.95)
+	var glow := MeshKit.lit_mat(Color(0.78, 0.32, 1.0), 1.0, Color(0.72, 0.3, 1.0), 2.4)
 	_mats = [stone, glow]
 	var chunks := [
 		[Vector3(0.62, 0.5, 0.58), Vector3.ZERO, Vector3(0.2, 0.4, 0.1), stone],

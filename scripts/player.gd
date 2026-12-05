@@ -17,7 +17,6 @@ const SPEED := 6.0
 const DODGE_SPEED := 17.0
 const DODGE_TIME := 0.22
 const DODGE_COOLDOWN := 0.55
-const ATTACK_DAMAGE := 12.0  ## legacy single value; combo table below rules
 const ATTACK_RANGE := 2.5
 const SKILL_DAMAGE := 26.0
 const SKILL_SPEED := 21.0
@@ -99,6 +98,7 @@ var _leg_l: Node3D
 var _leg_r: Node3D
 var _cape: Node3D
 var _torso_mat: StandardMaterial3D
+var _torso_base_color := Color(0.28, 0.35, 0.52)  ## captured at build; the hurt flash restores this
 var _hand: Node3D  ## primitive-path sword anchor (trail fallback)
 var _sword_base: Node3D  ## model-path trail markers (in ArmR)
 var _sword_tip: Node3D
@@ -126,32 +126,28 @@ var _ghost_timer := 0.0
 var _ghosts: Array = []  ## [{node, life}]
 var _trail_parts: Array = []  ## [{node, life}]
 
+## Pooled short-lived FX (v9 commonisation): dash trail pieces,
+## dodge ghosts and fire zones recycle hidden nodes instead of an
+## alloc/free per spawn. Sizes, colours and lifetimes are unchanged;
+## ghosts/zones keep a private material each (their alpha animates),
+## trail pieces share meshes and cache one material per dash kind.
+var _trail_pool: Array = []
+var _trail_mesh_spark: BoxMesh
+var _trail_mesh_cube: BoxMesh
+var _trail_mat_cache: Dictionary = {}
+var _ghost_pool: Array = []
+var _ghost_mesh: CapsuleMesh
+var _zone_pool: Array = []
+var _zone_mesh: CylinderMesh
+
 func _ready() -> void:
 	add_to_group("player")
 	_build_body()
+	if _torso_mat != null:
+		_torso_base_color = _torso_mat.albedo_color
 	hp = max_hp
 
 # ---------------------------------------------------------------- rig build
-
-func _mat(color: Color, rough := 0.6, emission := Color.BLACK, e_energy := 0.0) -> StandardMaterial3D:
-	var m := StandardMaterial3D.new()
-	m.albedo_color = color
-	m.roughness = rough
-	if e_energy > 0.0:
-		m.emission_enabled = true
-		m.emission = emission
-		m.emission_energy_multiplier = e_energy
-	return m
-
-func _box(parent: Node, size: Vector3, pos: Vector3, mat: Material) -> MeshInstance3D:
-	var mi := MeshInstance3D.new()
-	var bm := BoxMesh.new()
-	bm.size = size
-	mi.mesh = bm
-	mi.material_override = mat
-	mi.position = pos
-	parent.add_child(mi)
-	return mi
 
 func _build_body() -> void:
 	var col := CollisionShape3D.new()
@@ -240,19 +236,19 @@ func _build_body() -> void:
 ## The pre-v8 primitive body, kept as the fallback when the model
 ## file is missing. Poses identically -- same pivots, same cape.
 func _build_primitives() -> void:
-	var armor := _mat(Color(0.24, 0.31, 0.47), 0.45)
-	var armor_dark := _mat(Color(0.15, 0.19, 0.30), 0.6)
-	var cyan := _mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 3.4)
+	var armor := MeshKit.std_mat(Color(0.24, 0.31, 0.47), 0.45)
+	var armor_dark := MeshKit.std_mat(Color(0.15, 0.19, 0.30), 0.6)
+	var cyan := MeshKit.lit_mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 3.4)
 	_glow_mats = [{"mat": cyan, "emission": cyan.emission, "albedo": cyan.albedo_color,
 		"energy": cyan.emission_energy_multiplier}]
 
 	# Legs on hip pivots.
 	for pair in [[_leg_l, -1.0], [_leg_r, 1.0]]:
 		var pivot := pair[0] as Node3D
-		_box(pivot, Vector3(0.22, 0.9, 0.24), Vector3(0, -0.45, 0), armor_dark)
-		_box(pivot, Vector3(0.24, 0.14, 0.34), Vector3(0, -0.88, -0.04), armor)
+		MeshKit.box(pivot, Vector3(0.22, 0.9, 0.24), Vector3(0, -0.45, 0), armor_dark)
+		MeshKit.box(pivot, Vector3(0.24, 0.14, 0.34), Vector3(0, -0.88, -0.04), armor)
 
-	_torso_mat = _mat(Color(0.28, 0.35, 0.52), 0.42)
+	_torso_mat = MeshKit.std_mat(Color(0.28, 0.35, 0.52), 0.42)
 	var torso_mesh := MeshInstance3D.new()
 	var cap_mesh := CapsuleMesh.new()
 	cap_mesh.radius = 0.34
@@ -262,9 +258,9 @@ func _build_primitives() -> void:
 	torso_mesh.position.y = 0.48
 	_torso.add_child(torso_mesh)
 	# Glowing chest slit (the hero's cyan accent).
-	_box(_torso, Vector3(0.3, 0.07, 0.05), Vector3(0, 0.62, -0.31), cyan)
+	MeshKit.box(_torso, Vector3(0.3, 0.07, 0.05), Vector3(0, 0.62, -0.31), cyan)
 	# Cape behind the back.
-	_cape = _box(_torso, Vector3(0.78, 1.22, 0.07), Vector3(0, 0.22, 0.31), _mat(Color(0.11, 0.14, 0.24), 0.9))
+	_cape = MeshKit.box(_torso, Vector3(0.78, 1.22, 0.07), Vector3(0, 0.22, 0.31), MeshKit.std_mat(Color(0.11, 0.14, 0.24), 0.9))
 	_cape.rotation.x = 0.35
 
 	# Head on its (pre-built) pivot.
@@ -276,11 +272,11 @@ func _build_primitives() -> void:
 	head_mesh.material_override = armor_dark
 	head_mesh.position.y = 0.14
 	_head.add_child(head_mesh)
-	_box(_head, Vector3(0.3, 0.06, 0.05), Vector3(0, 0.16, -0.21), cyan)  # visor
+	MeshKit.box(_head, Vector3(0.3, 0.06, 0.05), Vector3(0, 0.16, -0.21), cyan)  # visor
 	# Hood: a dark shell over the head with a point leaning back, so
 	# the silhouette reads as the hooded figure of the key visual and
 	# the visor glows out from under the brim.
-	var hood_mat := _mat(Color(0.08, 0.09, 0.15), 0.95)
+	var hood_mat := MeshKit.std_mat(Color(0.08, 0.09, 0.15), 0.95)
 	var hood := MeshInstance3D.new()
 	var hs := SphereMesh.new()
 	hs.radius = 0.27
@@ -304,15 +300,15 @@ func _build_primitives() -> void:
 	# Arms on their (pre-built) shoulder pivots.
 	for pair in [[_arm_l, -1.0], [_arm_r, 1.0]]:
 		var pivot := pair[0] as Node3D
-		_box(pivot, Vector3(0.19, 0.62, 0.19), Vector3(0, -0.28, 0), armor)
-		_box(pivot, Vector3(0.21, 0.16, 0.21), Vector3(0, 0.02, 0), armor_dark)  # pauldron
+		MeshKit.box(pivot, Vector3(0.19, 0.62, 0.19), Vector3(0, -0.28, 0), armor)
+		MeshKit.box(pivot, Vector3(0.21, 0.16, 0.21), Vector3(0, 0.02, 0), armor_dark)  # pauldron
 
 	# Sword in the right hand.
 	var hand := Node3D.new()
 	hand.position = Vector3(0, -0.58, 0)
 	_arm_r.add_child(hand)
 	_hand = hand
-	var sword_mat := _mat(Color(0.85, 0.9, 0.95), 0.22)
+	var sword_mat := MeshKit.std_mat(Color(0.85, 0.9, 0.95), 0.22)
 	sword_mat.metallic = 0.75
 	var sword := MeshInstance3D.new()
 	var sm := BoxMesh.new()
@@ -321,7 +317,7 @@ func _build_primitives() -> void:
 	sword.material_override = sword_mat
 	sword.position = Vector3(0, 0, -0.5)
 	hand.add_child(sword)
-	_box(hand, Vector3(0.2, 0.05, 0.05), Vector3(0, 0, 0.04), cyan)  # guard glow
+	MeshKit.box(hand, Vector3(0.2, 0.05, 0.05), Vector3(0, 0, 0.04), cyan)  # guard glow
 
 ## Loads models/player.glb (tools/blender/build_player.py) and
 ## hangs its parts on the rig pivots, remapping Blender material
@@ -353,8 +349,8 @@ func _attach_model() -> bool:
 	var stone_mat := TexLib.pbr("stone", Color(0.55, 0.57, 0.66), 0.0, 1.0, 0.8).duplicate() as StandardMaterial3D
 	var cloth_mat := TexLib.pbr("cloth", Color(0.40, 0.48, 0.85)).duplicate() as StandardMaterial3D
 	var leather_mat := TexLib.pbr("leather", Color(0.95, 0.78, 0.60)).duplicate() as StandardMaterial3D
-	var glow_mat := _mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 3.4)
-	var gem_mat := _mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 2.6)
+	var glow_mat := MeshKit.lit_mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 3.4)
+	var gem_mat := MeshKit.lit_mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 2.6)
 	_glow_mats = [
 		{"mat": glow_mat, "emission": glow_mat.emission, "albedo": glow_mat.albedo_color, "energy": 3.4},
 		{"mat": gem_mat, "emission": gem_mat.emission, "albedo": gem_mat.albedo_color, "energy": 2.6},
@@ -368,7 +364,7 @@ func _attach_model() -> bool:
 	_arm_r.add_child(parts["ArmR"])
 	_arm_l.add_child(parts["ArmL"])
 	for pname in parts:
-		_map_model_materials(parts[pname], mats)
+		MeshKit.map_materials(parts[pname], mats)
 	_cape = (parts["Torso"] as Node3D).get_node_or_null("Cape") as Node3D
 	if _cape == null:
 		_cape = Node3D.new()
@@ -376,33 +372,6 @@ func _attach_model() -> bool:
 	_sword_base = (parts["ArmR"] as Node3D).get_node_or_null("SwordBase") as Node3D
 	_sword_tip = (parts["ArmR"] as Node3D).get_node_or_null("SwordTip") as Node3D
 	return true
-
-func _map_model_materials(node: Node, mats: Dictionary) -> void:
-	if node is MeshInstance3D:
-		var mi := node as MeshInstance3D
-		if mi.mesh != null:
-			for i in mi.mesh.get_surface_count():
-				var sm := mi.mesh.surface_get_material(i)
-				var key := sm.resource_name if sm != null else ""
-				var repl: Material = null
-				if key.begins_with("Core"):
-					repl = mats["core"]
-				elif key.begins_with("Glow"):
-					repl = mats["glow"]
-				elif key.begins_with("Metal"):
-					repl = mats["metal"]
-				elif key.begins_with("Cloth"):
-					repl = mats["cloth"]
-				elif key.begins_with("Leather"):
-					repl = mats["leather"]
-				elif key.begins_with("StoneDark"):
-					repl = mats["dark"]
-				elif key.begins_with("Stone"):
-					repl = mats["stone"]
-				if repl != null:
-					mi.set_surface_override_material(i, repl)
-	for c in node.get_children():
-		_map_model_materials(c, mats)
 
 # ---------------------------------------------------------------- sword trail + ignite
 
@@ -544,11 +513,7 @@ func _physics_process(delta: float) -> void:
 	_update_ghosts(delta)
 
 func _clamp_to_arena() -> void:
-	var p := global_position - arena_center
-	p.y = 0.0
-	if p.length() > ARENA_RADIUS:
-		p = p.normalized() * ARENA_RADIUS
-		global_position = Vector3(arena_center.x + p.x, global_position.y, arena_center.z + p.z)
+	global_position = MeshKit.clamp_to_radius(global_position, arena_center, ARENA_RADIUS)
 
 # ---------------------------------------------------------------- aiming
 
@@ -876,41 +841,63 @@ func _update_skill_dash(delta: float) -> void:
 	_trail_timer -= delta
 	if _trail_timer <= 0.0:
 		_trail_timer = 0.03
-		var piece := MeshInstance3D.new()
-		var bm := BoxMesh.new()
-		bm.size = Vector3(0.5, 1.2, 0.5) if _dash_trail == "spark" else Vector3(0.8, 1.1, 0.8)
-		piece.mesh = bm
+		var piece := _acquire_trail_piece()
+		piece.global_position = global_position + Vector3(0, 0.6, 0)
+		_trail_parts.append({"node": piece, "life": 0.25 if _dash_trail == "spark" else 0.45})
+		if _dash_trail == "fire_zone":
+			_spawn_zone(global_position)
+
+func _acquire_trail_piece() -> MeshInstance3D:
+	if _trail_mesh_spark == null:
+		_trail_mesh_spark = BoxMesh.new()
+		_trail_mesh_spark.size = Vector3(0.5, 1.2, 0.5)
+		_trail_mesh_cube = BoxMesh.new()
+		_trail_mesh_cube.size = Vector3(0.8, 1.1, 0.8)
+	var key := _dash_trail + "|" + str(_dash_color)
+	if not _trail_mat_cache.has(key):
 		var m := StandardMaterial3D.new()
 		m.albedo_color = Color(_dash_color.r, _dash_color.g, _dash_color.b, 0.75)
 		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		m.emission_enabled = true
 		m.emission = _dash_color
 		m.emission_energy_multiplier = 2.6 if _dash_trail == "spark" else 2.0
-		piece.material_override = m
+		_trail_mat_cache[key] = m
+	var piece: MeshInstance3D
+	if _trail_pool.is_empty():
+		piece = MeshInstance3D.new()
 		get_parent().add_child(piece)
-		piece.global_position = global_position + Vector3(0, 0.6, 0)
-		_trail_parts.append({"node": piece, "life": 0.25 if _dash_trail == "spark" else 0.45})
-		if _dash_trail == "fire_zone":
-			_spawn_zone(global_position)
+	else:
+		piece = _trail_pool.pop_back()
+	piece.mesh = _trail_mesh_spark if _dash_trail == "spark" else _trail_mesh_cube
+	piece.material_override = _trail_mat_cache[key]
+	piece.scale = Vector3.ONE
+	piece.visible = true
+	return piece
 
 ## Nokoribi Dash: the trail stays behind as burning ground that keeps
 ## damaging anything standing in it for a few seconds.
 func _spawn_zone(at: Vector3) -> void:
-	var zone := MeshInstance3D.new()
-	var cm := CylinderMesh.new()
-	cm.top_radius = 0.95
-	cm.bottom_radius = 0.95
-	cm.height = 0.9
-	zone.mesh = cm
-	var m := StandardMaterial3D.new()
-	m.albedo_color = Color(1.0, 0.5, 0.12, 0.32)
-	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	m.emission_enabled = true
-	m.emission = Color(1.0, 0.42, 0.05)
-	m.emission_energy_multiplier = 1.6
-	zone.material_override = m
-	zone.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	get_parent().add_child(zone)
+	var zone: MeshInstance3D
+	if _zone_pool.is_empty():
+		if _zone_mesh == null:
+			_zone_mesh = CylinderMesh.new()
+			_zone_mesh.top_radius = 0.95
+			_zone_mesh.bottom_radius = 0.95
+			_zone_mesh.height = 0.9
+		zone = MeshInstance3D.new()
+		zone.mesh = _zone_mesh
+		var m := StandardMaterial3D.new()
+		m.albedo_color = Color(1.0, 0.5, 0.12, 0.32)
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.emission_enabled = true
+		m.emission = Color(1.0, 0.42, 0.05)
+		m.emission_energy_multiplier = 1.6
+		zone.material_override = m
+		zone.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		get_parent().add_child(zone)
+	else:
+		zone = _zone_pool.pop_back()
+	zone.visible = true
 	zone.global_position = Vector3(at.x, 0.5, at.z)
 	_zones.append({"node": zone, "life": 2.5, "tick": 0.0})
 
@@ -921,7 +908,8 @@ func _update_zones(delta: float) -> void:
 		e["tick"] = float(e["tick"]) - delta
 		var n: MeshInstance3D = e["node"]
 		if float(e["life"]) <= 0.0:
-			n.queue_free()
+			n.visible = false
+			_zone_pool.append(n)
 			_zones.remove_at(i)
 			continue
 		if float(e["tick"]) <= 0.0:
@@ -945,7 +933,8 @@ func _update_trail(delta: float) -> void:
 		e["life"] = float(e["life"]) - delta
 		var n: MeshInstance3D = e["node"]
 		if float(e["life"]) <= 0.0:
-			n.queue_free()
+			n.visible = false
+			_trail_pool.append(n)
 			_trail_parts.remove_at(i)
 		else:
 			var s := clampf(float(e["life"]) / 0.45, 0.05, 1.0)
@@ -955,17 +944,23 @@ func _update_trail(delta: float) -> void:
 # ---------------------------------------------------------------- ghosts (dodge afterimages)
 
 func _spawn_ghost() -> void:
-	var g := MeshInstance3D.new()
-	var cm := CapsuleMesh.new()
-	cm.radius = 0.36
-	cm.height = 1.3
-	g.mesh = cm
-	var m := StandardMaterial3D.new()
-	m.albedo_color = Color(0.35, 0.75, 1.0, 0.4)
-	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	g.material_override = m
-	get_parent().add_child(g)
+	var g: MeshInstance3D
+	if _ghost_pool.is_empty():
+		if _ghost_mesh == null:
+			_ghost_mesh = CapsuleMesh.new()
+			_ghost_mesh.radius = 0.36
+			_ghost_mesh.height = 1.3
+		g = MeshInstance3D.new()
+		g.mesh = _ghost_mesh
+		var m := StandardMaterial3D.new()
+		m.albedo_color = Color(0.35, 0.75, 1.0, 0.4)
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		g.material_override = m
+		get_parent().add_child(g)
+	else:
+		g = _ghost_pool.pop_back()
+	g.visible = true
 	g.global_position = global_position + Vector3(0, 0.85, 0)
 	g.rotation.y = _facing
 	_ghosts.append({"node": g, "life": 0.3})
@@ -981,7 +976,8 @@ func _update_ghosts(delta: float) -> void:
 		e["life"] = float(e["life"]) - delta
 		var n: MeshInstance3D = e["node"]
 		if float(e["life"]) <= 0.0:
-			n.queue_free()
+			n.visible = false
+			_ghost_pool.append(n)
 			_ghosts.remove_at(i)
 		else:
 			var m := n.material_override as StandardMaterial3D
@@ -1146,7 +1142,7 @@ func take_damage(amount: float) -> void:
 	_torso_mat.albedo_color = Color(0.9, 0.35, 0.3)
 	var tw := create_tween()
 	tw.tween_interval(0.09)
-	tw.tween_callback(func() -> void: _torso_mat.albedo_color = Color(0.28, 0.35, 0.52))
+	tw.tween_callback(func() -> void: _torso_mat.albedo_color = _torso_base_color)
 	if hp <= 0.0:
 		emit_signal("died")
 

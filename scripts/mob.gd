@@ -193,11 +193,7 @@ func _physics_process(delta: float) -> void:
 	_clamp_arena()
 
 func _clamp_arena() -> void:
-	var flat := Vector2(global_position.x, global_position.z)
-	if flat.length() > ARENA_LIMIT:
-		flat = flat.normalized() * ARENA_LIMIT
-		global_position.x = flat.x
-		global_position.z = flat.y
+	global_position = MeshKit.clamp_to_radius(global_position, Vector3.ZERO, ARENA_LIMIT)
 
 func _face_target() -> void:
 	if not target:
@@ -255,34 +251,14 @@ func _begin_charge_windup() -> void:
 
 # ------------------------------------------------------------------ visuals
 
-func _mat(color: Color, emission := 0.0, rough := 0.85) -> StandardMaterial3D:
-	var m := StandardMaterial3D.new()
-	m.albedo_color = color
-	m.roughness = rough
-	if emission > 0.0:
-		m.emission_enabled = true
-		m.emission = color
-		m.emission_energy_multiplier = emission
-	return m
-
-func _box(parent: Node, size: Vector3, pos: Vector3, mat: Material) -> MeshInstance3D:
-	var mi := MeshInstance3D.new()
-	var bm := BoxMesh.new()
-	bm.size = size
-	mi.mesh = bm
-	mi.material_override = mat
-	mi.position = pos
-	parent.add_child(mi)
-	return mi
-
 func _build_body() -> void:
 	_rig = Node3D.new()
 	add_child(_rig)
-	var body_mat := _mat(spec["body_color"])
+	var body_mat := MeshKit.std_mat(spec["body_color"])
 	body_mat.emission_enabled = true
 	body_mat.emission = Color(1.0, 0.3, 0.2)
 	body_mat.emission_energy_multiplier = 0.0
-	var trim_mat := _mat(spec["trim_color"])
+	var trim_mat := MeshKit.std_mat(spec["trim_color"])
 	trim_mat.emission_enabled = true
 	trim_mat.emission = Color(1.0, 0.3, 0.2)
 	trim_mat.emission_energy_multiplier = 0.0
@@ -292,11 +268,11 @@ func _build_body() -> void:
 	# on the same arm pivots the motion code poses.
 	if _attach_model(body_mat, trim_mat):
 		return
-	var core_mat := _mat(spec["core_color"], 2.6, 0.4)
-	var eye_mat := _mat(spec["eye_color"], 3.0, 0.4)
-	_box(_rig, Vector3(0.34, 0.7, 0.4), Vector3(-0.24, 0.35, 0), trim_mat)
-	_box(_rig, Vector3(0.34, 0.7, 0.4), Vector3(0.24, 0.35, 0), trim_mat)
-	_box(_rig, Vector3(1.15, 0.95, 0.62), Vector3(0, 1.18, 0), body_mat)
+	var core_mat := MeshKit.glow_mat(spec["core_color"], 2.6, 0.4)
+	var eye_mat := MeshKit.glow_mat(spec["eye_color"], 3.0, 0.4)
+	MeshKit.box(_rig, Vector3(0.34, 0.7, 0.4), Vector3(-0.24, 0.35, 0), trim_mat)
+	MeshKit.box(_rig, Vector3(0.34, 0.7, 0.4), Vector3(0.24, 0.35, 0), trim_mat)
+	MeshKit.box(_rig, Vector3(1.15, 0.95, 0.62), Vector3(0, 1.18, 0), body_mat)
 	# Chest core: the mob's small attribute light.
 	var gem := MeshInstance3D.new()
 	var sm := SphereMesh.new()
@@ -306,51 +282,28 @@ func _build_body() -> void:
 	gem.material_override = core_mat
 	gem.position = Vector3(0, 1.28, -0.33)
 	_rig.add_child(gem)
-	_box(_rig, Vector3(0.56, 0.52, 0.56), Vector3(0, 1.95, 0), body_mat)
-	_box(_rig, Vector3(0.1, 0.07, 0.05), Vector3(-0.14, 1.98, -0.29), eye_mat)
-	_box(_rig, Vector3(0.1, 0.07, 0.05), Vector3(0.14, 1.98, -0.29), eye_mat)
+	MeshKit.box(_rig, Vector3(0.56, 0.52, 0.56), Vector3(0, 1.95, 0), body_mat)
+	MeshKit.box(_rig, Vector3(0.1, 0.07, 0.05), Vector3(-0.14, 1.98, -0.29), eye_mat)
+	MeshKit.box(_rig, Vector3(0.1, 0.07, 0.05), Vector3(0.14, 1.98, -0.29), eye_mat)
 	match String(spec["core_id"]):
 		"lightning":
-			var rod_l := _box(_rig, Vector3(0.07, 0.6, 0.07), Vector3(-0.2, 2.45, 0), core_mat)
+			var rod_l := MeshKit.box(_rig, Vector3(0.07, 0.6, 0.07), Vector3(-0.2, 2.45, 0), core_mat)
 			rod_l.rotation.z = 0.25
-			var rod_r := _box(_rig, Vector3(0.07, 0.6, 0.07), Vector3(0.2, 2.45, 0), core_mat)
+			var rod_r := MeshKit.box(_rig, Vector3(0.07, 0.6, 0.07), Vector3(0.2, 2.45, 0), core_mat)
 			rod_r.rotation.z = -0.25
 		"flame":
-			var crest := _box(_rig, Vector3(0.12, 0.42, 0.3), Vector3(0, 2.4, 0), core_mat)
+			var crest := MeshKit.box(_rig, Vector3(0.12, 0.42, 0.3), Vector3(0, 2.4, 0), core_mat)
 			crest.rotation.x = -0.2
 	_arm_r = Node3D.new()
 	_arm_r.position = Vector3(-0.74, 1.55, 0)
 	_rig.add_child(_arm_r)
-	_box(_arm_r, Vector3(0.3, 0.95, 0.3), Vector3(0, -0.42, 0), body_mat)
+	MeshKit.box(_arm_r, Vector3(0.3, 0.95, 0.3), Vector3(0, -0.42, 0), body_mat)
 	_arm_l = Node3D.new()
 	_arm_l.position = Vector3(0.74, 1.55, 0)
 	_rig.add_child(_arm_l)
-	_box(_arm_l, Vector3(0.3, 0.95, 0.3), Vector3(0, -0.42, 0), body_mat)
+	MeshKit.box(_arm_l, Vector3(0.3, 0.95, 0.3), Vector3(0, -0.42, 0), body_mat)
 
 # ------------------------------------------------------------- 3D model
-
-var _noise_albedo: Texture2D
-var _noise_normal: Texture2D
-
-## Same procedural stone grain as the boss path (boss.gd).
-func _ensure_noise() -> void:
-	if _noise_albedo != null:
-		return
-	var noise := FastNoiseLite.new()
-	noise.seed = 7717
-	noise.frequency = 0.055
-	noise.fractal_type = FastNoiseLite.FRACTAL_FBM
-	noise.fractal_octaves = 4
-	var img := Image.create(256, 256, false, Image.FORMAT_RGB8)
-	for y in 256:
-		for x in 256:
-			var v := noise.get_noise_2d(float(x), float(y)) * 0.5 + 0.5
-			var g := clampf(0.8 + v * 0.22, 0.0, 1.0)
-			img.set_pixel(x, y, Color(g, g, g))
-	_noise_albedo = ImageTexture.create_from_image(img)
-	var nimg := img.duplicate() as Image
-	nimg.bump_map_to_normal_map(1.6)
-	_noise_normal = ImageTexture.create_from_image(nimg)
 
 ## Loads models/<model_id>.glb and hangs its parts (Body / ArmR /
 ## ArmL) on the rig, remapping Blender material names onto the
@@ -403,9 +356,9 @@ func _attach_model(body_mat: StandardMaterial3D, trim_mat: StandardMaterial3D) -
 	var mats := {
 		"stone": body_mat, "dark": trim_mat, "metal": metal_mat,
 		"cloth": cloth_mat, "leather": leather_mat,
-		"core": _mat(spec["core_color"], 2.6, 0.4),
-		"eye": _mat(spec["eye_color"], 3.0, 0.4),
-		"glow": _mat(spec["core_color"], 2.2, 0.4),
+		"core": MeshKit.glow_mat(spec["core_color"], 2.6, 0.4),
+		"eye": MeshKit.glow_mat(spec["eye_color"], 3.0, 0.4),
+		"glow": MeshKit.glow_mat(spec["core_color"], 2.2, 0.4),
 	}
 	_rig.add_child(parts["Body"])
 	_arm_r = Node3D.new()
@@ -417,41 +370,12 @@ func _attach_model(body_mat: StandardMaterial3D, trim_mat: StandardMaterial3D) -
 	_rig.add_child(_arm_l)
 	_arm_l.add_child(parts["ArmL"])
 	for pname in parts:
-		_map_model_materials(parts[pname], mats)
+		MeshKit.map_materials(parts[pname], mats)
 	return true
-
-func _map_model_materials(node: Node, mats: Dictionary) -> void:
-	if node is MeshInstance3D:
-		var mi := node as MeshInstance3D
-		if mi.mesh != null:
-			for i in mi.mesh.get_surface_count():
-				var sm := mi.mesh.surface_get_material(i)
-				var key := sm.resource_name if sm != null else ""
-				var repl: Material = null
-				if key.begins_with("Core"):
-					repl = mats["core"]
-				elif key.begins_with("Eye"):
-					repl = mats["eye"]
-				elif key.begins_with("Glow"):
-					repl = mats["glow"]
-				elif key.begins_with("Metal"):
-					repl = mats["metal"]
-				elif key.begins_with("Cloth"):
-					repl = mats["cloth"]
-				elif key.begins_with("Leather"):
-					repl = mats["leather"]
-				elif key.begins_with("StoneDark"):
-					repl = mats["dark"]
-				elif key.begins_with("Stone"):
-					repl = mats["stone"]
-				if repl != null:
-					mi.set_surface_override_material(i, repl)
-	for c in node.get_children():
-		_map_model_materials(c, mats)
 
 func _build_fx() -> void:
 	var fx_parent := get_parent()
-	_tele_mat = _mat(spec["tele_color"], 1.8, 0.5)
+	_tele_mat = MeshKit.glow_mat(spec["tele_color"], 1.8, 0.5)
 	_tele_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	_tele_mat.albedo_color = Color(spec["tele_color"], 0.5)
 	_tele_disc = MeshInstance3D.new()
@@ -463,7 +387,7 @@ func _build_fx() -> void:
 	_tele_disc.material_override = _tele_mat
 	_tele_disc.visible = false
 	fx_parent.add_child(_tele_disc)
-	var beam_mat := _mat(spec["core_color"], 3.2, 0.4)
+	var beam_mat := MeshKit.glow_mat(spec["core_color"], 3.2, 0.4)
 	_beam = MeshInstance3D.new()
 	var cm := CylinderMesh.new()
 	cm.top_radius = 0.5
@@ -473,7 +397,7 @@ func _build_fx() -> void:
 	_beam.material_override = beam_mat
 	_beam.visible = false
 	fx_parent.add_child(_beam)
-	_lane_mat = _mat(spec["tele_color"], 1.6, 0.5)
+	_lane_mat = MeshKit.glow_mat(spec["tele_color"], 1.6, 0.5)
 	_lane_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	_lane_mat.albedo_color = Color(spec["tele_color"], 0.4)
 	_lane = MeshInstance3D.new()

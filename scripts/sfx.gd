@@ -35,7 +35,6 @@ func _ready() -> void:
 	_streams["step"] = _make_hit(65.0, 0.07, 0.35)
 	_streams["thunder"] = _make_thunder()
 	_streams["zap"] = _make_zap()
-	_streams["chargeup"] = _make_chargeup()
 	_streams["counter"] = _make_counter()
 
 func play(sound_name: String, vol_db := 0.0, pitch := 1.0) -> void:
@@ -227,21 +226,6 @@ func _make_zap() -> AudioStreamWAV:
 	return _wav(out)
 
 ## Rising charge-up sweep while the boss coils for its charge.
-func _make_chargeup() -> AudioStreamWAV:
-	var dur := 0.7
-	var n := int(RATE * dur)
-	var out := PackedFloat32Array()
-	out.resize(n)
-	var phase := 0.0
-	for i in n:
-		var k := float(i) / float(n)
-		var freq := lerpf(160.0, 980.0, k * k)
-		phase += TAU * freq / RATE
-		var trem := 0.75 + 0.25 * sin(TAU * 30.0 * k * dur)
-		out[i] = (sin(phase) * 0.5 + sin(phase * 2.0) * 0.18) * trem * sin(PI * clampf(k * 1.05, 0.0, 1.0)) * 0.6
-	return _wav(out)
-
-## Metallic clang for stopping the charge with a counter hit.
 func _make_counter() -> AudioStreamWAV:
 	var dur := 0.4
 	var n := int(RATE * dur)

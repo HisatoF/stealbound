@@ -69,6 +69,9 @@ var _embers_mat: StandardMaterial3D
 var _ring_mat: StandardMaterial3D
 var _accent := Color(1.0, 0.45, 0.1)  ## current boss's attribute color
 var _orbs: Array = []  ## steal light-stream orbs {node, t, from, ctrl}
+var _orb_pool: Array = []  ## pooled orb nodes (v9); one shared mesh + material
+var _orb_mesh: SphereMesh
+var _orb_mat: StandardMaterial3D
 var _burst_debris: GPUParticles3D  ## dark stone chips on hits (v8)
 var _rings: Array = []  ## shockwave ring pool {node, mat, t, dur, max_r}
 var _ring_tex: Texture2D
@@ -669,11 +672,6 @@ func _build_environment() -> void:
 	rim.light_energy = 0.55
 	rim.shadow_enabled = false
 	add_child(rim)
-
-func _stone_mat(color: Color, rough := 0.9) -> StandardMaterial3D:
-	# Baked stone set (v8) under the caller's tint.
-	var m := TexLib.pbr("stone", color, 0.0, rough, 0.85).duplicate() as StandardMaterial3D
-	return m
 
 ## The arena's stone paving: the Blender-baked paving set (v8) --
 ## big weathered slabs, thin grout, micro-cracks -- under the
@@ -1313,20 +1311,30 @@ func _start_steal_fx(from: Vector3) -> void:
 	_steal_from = from
 	_steal_ignited = false
 	_spawn_ring(from, _accent, 3.2, 0.5)
+	# The 26 stream orbs are pooled (v9): nodes, the sphere mesh and
+	# the (uniformly accented) material are shared and recycled;
+	# only positions/control points are rolled per steal.
+	if _orb_mesh == null:
+		_orb_mesh = SphereMesh.new()
+		_orb_mesh.radius = 0.09
+		_orb_mesh.height = 0.18
+		_orb_mat = StandardMaterial3D.new()
+		_orb_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		_orb_mat.emission_enabled = true
+		_orb_mat.emission_energy_multiplier = 3.5
+	_orb_mat.albedo_color = _accent
+	_orb_mat.emission = _accent
 	for i in 26:
-		var orb := MeshInstance3D.new()
-		var sm := SphereMesh.new()
-		sm.radius = 0.09
-		sm.height = 0.18
-		orb.mesh = sm
-		var m := StandardMaterial3D.new()
-		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		m.albedo_color = _accent
-		m.emission_enabled = true
-		m.emission = _accent
-		m.emission_energy_multiplier = 3.5
-		orb.material_override = m
-		add_child(orb)
+		var orb: MeshInstance3D
+		if _orb_pool.is_empty():
+			orb = MeshInstance3D.new()
+			orb.mesh = _orb_mesh
+			orb.material_override = _orb_mat
+			add_child(orb)
+		else:
+			orb = _orb_pool.pop_back()
+		orb.scale = Vector3.ONE
+		orb.visible = true
 		var start := from + Vector3(randf_range(-0.5, 0.5), randf_range(-0.5, 0.5), randf_range(-0.5, 0.5))
 		orb.global_position = start
 		_orbs.append({
@@ -1350,7 +1358,8 @@ func _update_orbs(delta: float) -> void:
 				player.ignite(_accent)
 				_spawn_ring(player.global_position, _accent, 2.8, 0.45)
 				_flash_skill_light(player.global_position + Vector3(0, 1.4, 0), 4.0)
-			n.queue_free()
+			n.visible = false
+			_orb_pool.append(n)
 			_orbs.remove_at(i)
 			continue
 		if t > 0.0:
