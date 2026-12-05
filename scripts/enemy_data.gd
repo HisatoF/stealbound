@@ -143,10 +143,112 @@ const RANK_LABELS := ["I", "II", "III", "IV"]
 const SKILLS := {
 	"flame_dash": {"name": "フレイムダッシュ", "rank": 1},
 	"flame_dash_2": {"name": "残り火ダッシュ", "rank": 2},
-	"lightning_dash": {"name": "ライトニングダッシュ", "rank": 2},
+	"brand_flare": {"name": "刻印フレア", "rank": 3},
+	"ignis_form": {"name": "イグニスフォーム", "rank": 4},
+	"lightning_dash": {"name": "ライトニングダッシュ", "rank": 2},  # legacy (pre-STEP5 Volt reward)
+	"lightning_lance": {"name": "ライトニングランス", "rank": 1},
+	"lightning_step": {"name": "落雷ステップ", "rank": 2},
+	"storm_judgment": {"name": "嵐の裁き", "rank": 3},
 	"gravity_orb": {"name": "グラビティオーブ", "rank": 1},
 	"gravity_orb_2": {"name": "反重力オーブ", "rank": 2},
+	"anti_gravity_field": {"name": "反重力フィールド", "rank": 2},
+	"heaven_drop": {"name": "天落とし", "rank": 3},
 }
+
+## Steal variations per base boss (proposal ch.03 / ch.06): one
+## enemy offers 1-4 skills; which one is granted is decided at the
+## killing moment -- the HIGHEST rank whose condition is fulfilled
+## wins, and only one skill is granted per fight. A variation's
+## condition is a bundle of components:
+##   layers       event counters (just dodges / counters / reflects)
+##   parts        breakable part cores that must all be destroyed
+##   air_exposed  air attacks landed while the core is exposed
+##   air_float    air attacks landed on the floating boss (topples her)
+##   needs_downed the boss must have been knocked down first
+##   finish       the killing blow itself must satisfy this context
+##                ("air_exposed" / "electrocuted" / "flipped")
+##   max_hits     the player may be hit at most this many times
+##   all_lower    every lower rank's components must also be filled
+const VARIATIONS := {
+	"ignis": [
+		{"rank": 1, "skill_id": "flame_dash",
+			"layers": [{"source": "pillar", "needed": 3, "text": "炎柱の瞬間、範囲内でジャスト回避"}],
+			"desc": "炎柱の瞬間、範囲内でジャスト回避 ×3"},
+		{"rank": 2, "skill_id": "flame_dash_2", "parts": 2,
+			"desc": "両腕のコアを破壊してから倒す"},
+		{"rank": 3, "skill_id": "brand_flare", "air_exposed": 5, "finish": "air_exposed",
+			"desc": "コア露出中に空中攻撃を5回当て、空中でとどめ"},
+		{"rank": 4, "skill_id": "ignis_form", "all_lower": true, "max_hits": 3,
+			"desc": "被弾3回以内で、I〜IIIの条件を全て段階達成する"},
+	],
+	"volt": [
+		{"rank": 1, "skill_id": "lightning_lance",
+			"layers": [{"source": "charge", "needed": 3, "text": "雷槍の突進を攻撃で迎え撃ち、止めろ"}],
+			"desc": "雷槍の突進をカウンターで3回止める"},
+		{"rank": 2, "skill_id": "lightning_step", "parts": 1,
+			"desc": "雷槍の穂先のコアを破壊してから倒す"},
+		{"rank": 3, "skill_id": "storm_judgment", "finish": "electrocuted",
+			"desc": "濡れ地面への落雷を誘導して自らを感電させ、その状態でとどめ"},
+	],
+	"gravia": [
+		{"rank": 1, "skill_id": "gravity_orb",
+			"layers": [{"source": "rubble", "needed": 3, "text": "投げられた瓦礫を攻撃で弾き返し、命中させろ"}],
+			"desc": "投げられた瓦礫を攻撃で弾き返し、命中させろ ×3"},
+		{"rank": 2, "skill_id": "anti_gravity_field", "air_float": 5, "needs_downed": true,
+			"desc": "浮遊中に空中攻撃を5回当てて落下させ、倒す"},
+		{"rank": 3, "skill_id": "heaven_drop", "finish": "flipped",
+			"desc": "彼女の重力反転を利用し、天井側からとどめ"},
+	],
+}
+
+## Breakable part cores per base boss (proposal ch.04: 装甲・弱点).
+## attach: which boss rig pivot carries the part core.
+const PARTS := {
+	"ignis": [
+		{"id": "arm_r", "label": "右腕のコア", "hp": 60.0, "attach": "arm_r"},
+		{"id": "arm_l", "label": "左腕のコア", "hp": 60.0, "attach": "arm_l"},
+	],
+	"volt": [
+		{"id": "spear", "label": "雷槍の穂先", "hp": 50.0, "attach": "spear"},
+	],
+	"gravia": [],
+}
+
+static func variations_for(base_id: String) -> Array:
+	return VARIATIONS.get(base_id, [])
+
+static func parts_for(base_id: String) -> Array:
+	return PARTS.get(base_id, [])
+
+## Fresh, mutable runtime state for a spec's variations: layer
+## counters, part-break counts and air-hit counts all start at 0.
+static func variation_states(spec: Dictionary) -> Array:
+	var out: Array = []
+	for v in spec.get("variations", []):
+		var layers: Array = []
+		for l in v.get("layers", []):
+			layers.append({"source": l["source"], "needed": int(l["needed"]),
+				"text": l["text"], "count": 0})
+		var air_kind := ""
+		var air_needed := 0
+		if v.has("air_exposed"):
+			air_kind = "exposed"
+			air_needed = int(v["air_exposed"])
+		elif v.has("air_float"):
+			air_kind = "float"
+			air_needed = int(v["air_float"])
+		out.append({
+			"rank": int(v["rank"]), "skill_id": v["skill_id"],
+			"skill_name": SKILLS[v["skill_id"]]["name"],
+			"desc": v["desc"], "layers": layers,
+			"parts_needed": int(v.get("parts", 0)), "parts_broken": 0,
+			"air_kind": air_kind, "air_needed": air_needed, "air_count": 0,
+			"needs_downed": bool(v.get("needs_downed", false)),
+			"finish": String(v.get("finish", "")),
+			"max_hits": int(v.get("max_hits", -1)),
+			"all_lower": bool(v.get("all_lower", false)),
+		})
+	return out
 
 ## The three base bosses a run is built from. A run fights each base
 ## at most once: stage 1 picks one of two, stage 2 offers the third
@@ -226,6 +328,24 @@ static func compose(frame_id: String, core_id: String, pattern_id: String, rank:
 	return spec
 
 static func enemy_spec(enemy_id: String) -> Dictionary:
+	var spec := _enemy_spec_raw(enemy_id)
+	# STEP5: every encounter of a base boss offers that base's full
+	# variation list (proposal ch.03); the encounter tier only scales
+	# stats. The spec's headline skill is the rank I variation, and
+	# "conditions" mirrors its layers for older readers.
+	var base := String(spec.get("base_id", enemy_id))
+	var vars := variations_for(base)
+	spec["variations"] = vars
+	spec["parts"] = parts_for(base)
+	if not vars.is_empty():
+		var v1: Dictionary = vars[0]
+		spec["skill_id"] = v1["skill_id"]
+		spec["skill_name"] = SKILLS[v1["skill_id"]]["name"]
+		spec["skill_rank"] = int(v1["rank"])
+		spec["conditions"] = v1.get("layers", [])
+	return spec
+
+static func _enemy_spec_raw(enemy_id: String) -> Dictionary:
 	match enemy_id:
 		"ignis":
 			return compose("colossus", "flame", "siege", 1, "ignis",
@@ -240,7 +360,7 @@ static func enemy_spec(enemy_id: String) -> Dictionary:
 				[{"source": "pillar", "needed": 3, "text": "炎柱の瞬間、範囲内でジャスト回避"},
 				 {"source": "melee", "needed": 2, "text": "近接の振り下ろしをジャスト回避"}],
 				"紅蓮のイグニスが怒りに燃える！",
-				"上位個体：条件が2層になっている。近接の振り下ろしも回避で読め。",
+				"上位個体：本人の数値が上がっている。狙うバリエーションは戦闘前に宣言できる。",
 				"ignis_elite", "炎の工廠", "ignis")
 		"ignis_iii":
 			return compose("colossus", "flame", "siege", 3, "ignis_iii",
@@ -248,7 +368,7 @@ static func enemy_spec(enemy_id: String) -> Dictionary:
 				[{"source": "pillar", "needed": 3, "text": "炎柱の瞬間、範囲内でジャスト回避"},
 				 {"source": "melee", "needed": 3, "text": "近接の振り下ろしをジャスト回避"}],
 				"真紅蓮のイグニスが怒りに燃える！",
-				"最終戦の上位個体：ランクIII。炎柱と振り下ろし、両方の読みが試される。",
+				"最終戦の上位個体：最も硬い。どのバリエーションを狙うかは戦闘前に宣言できる。",
 				"ignis_elite", "炎の工廠", "ignis")
 		"volt":
 			return compose("colossus", "lightning", "storm", 2, "volt",
@@ -264,7 +384,7 @@ static func enemy_spec(enemy_id: String) -> Dictionary:
 				[{"source": "strike", "needed": 3, "text": "落雷の瞬間、範囲内でジャスト回避"},
 				 {"source": "charge", "needed": 1, "text": "雷の突進を攻撃で迎え撃ち、止めろ"}],
 				"蒼嵐のヴォルトの雷が荒れ狂う！",
-				"上位個体：ランクIII。落雷の要求回数が増え、予告も速い。",
+				"上位個体：数値が上がり、予告も速い。狙うバリエーションは戦闘前に宣言できる。",
 				"volt", "嵐の尖塔", "volt")
 		"gravia":
 			return compose("float", "gravity", "orbit", 1, "gravia",
@@ -279,7 +399,7 @@ static func enemy_spec(enemy_id: String) -> Dictionary:
 				[{"source": "rubble", "needed": 3, "text": "投げられた瓦礫を攻撃で弾き返し、命中させろ"},
 				 {"source": "melee", "needed": 2, "text": "近接の振り下ろしをジャスト回避"}],
 				"真重力のグラヴィアの重力が乱れる！",
-				"上位個体：条件が2層。瓦礫の弾き返しに加えて、接近戦の読みも要る。",
+				"上位個体：数値が上がっている。狙うバリエーションは戦闘前に宣言できる。",
 				"gravia", "重力の庭園", "gravia")
 	return compose("colossus", "flame", "siege", 1, enemy_id)
 

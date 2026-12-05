@@ -40,7 +40,30 @@ const SKILL_SPECS := {
 		"color": Color(0.74, 0.36, 1.0), "radius": 3.2, "pull": 5.5},
 	"gravity_orb_2": {"kind": "orb", "speed": 14.0, "time": 1.35, "damage": 42.0, "cooldown": 1.5,
 		"color": Color(0.86, 0.48, 1.0), "radius": 3.9, "pull": 7.5},
+	# STEP5 skills. "element" drives the brand synergy (proposal
+	# ch.08): 刻印フレア brands what it touches; lightning-element
+	# skills detonate brands for bonus damage.
+	"brand_flare": {"kind": "dash", "speed": 21.0, "time": 0.30, "damage": 30.0, "cooldown": 1.3,
+		"color": Color(1.0, 0.5, 0.08), "trail": "fire", "multi": false, "element": "brand"},
+	"ignis_form": {"kind": "form", "damage": 0.0, "cooldown": 1.0,
+		"color": Color(1.0, 0.42, 0.05), "element": "fire"},
+	"lightning_lance": {"kind": "dash", "speed": 40.0, "time": 0.20, "damage": 34.0, "cooldown": 0.8,
+		"color": Color(0.5, 0.92, 1.0), "trail": "spark", "multi": true, "element": "lightning"},
+	"lightning_step": {"kind": "step", "damage": 24.0, "cooldown": 0.9,
+		"color": Color(0.5, 0.92, 1.0), "element": "lightning"},
+	"storm_judgment": {"kind": "judgment", "damage": 40.0, "cooldown": 2.2,
+		"color": Color(0.55, 0.95, 1.0), "element": "lightning"},
+	"anti_gravity_field": {"kind": "field", "damage": 9.0, "cooldown": 2.4,
+		"color": Color(0.8, 0.45, 1.0), "element": "gravity"},
+	"heaven_drop": {"kind": "drop", "damage": 55.0, "cooldown": 2.6,
+		"color": Color(0.85, 0.55, 1.0), "element": "gravity"},
 }
+const GRAVITY := 24.0
+const JUMP_VELOCITY := 9.0
+const FLIP_CEILING := 3.4  ## where the "floor" is while Gravia's flip lasts
+const BRAND_TIME := 12.0
+const BRAND_BURST := 30.0
+const FORM_TIME := 12.0
 const ARENA_RADIUS := 15.5
 const HURT_TIME := 0.22
 
@@ -73,6 +96,21 @@ var _dodge_timer := 0.0
 var _dodge_cooldown := 0.0
 var _skill_timer := 0.0
 var _skill_cooldown := 0.0
+
+# STEP5: vertical motion (jump / air attacks / gravity flip), brands,
+# the Ignis form, the anti-gravity field and the heaven drop.
+var gravity_flip := false  ## set by main while the boss's flip lasts
+var _vy := 0.0
+var _on_ceiling := false
+var _coyote := 0.0  ## grace window after leaving the ground
+var _dash_element := ""
+var _brands: Dictionary = {}  ## instance_id -> {node, visual, t}
+var _form_t := 0.0
+var _form_aura: GPUParticles3D
+var _fields: Array = []  ## [{node, t, tick, spec}]
+var _drop_phase := ""  ## "" / "rise" / "slam"
+var _drop_t := 0.0
+var _drop_target := Vector3.ZERO
 var _trail_timer := 0.0
 var _facing := 0.0  ## yaw radians
 var last_dodge_start_msec := -100000
@@ -146,6 +184,32 @@ func _ready() -> void:
 	if _torso_mat != null:
 		_torso_base_color = _torso_mat.albedo_color
 	hp = max_hp
+	# Ignis Form aura: a crown of flame that only burns while formed.
+	_form_aura = GPUParticles3D.new()
+	_form_aura.amount = 26
+	_form_aura.lifetime = 0.7
+	_form_aura.emitting = false
+	var pm := ParticleProcessMaterial.new()
+	pm.direction = Vector3(0, 1, 0)
+	pm.spread = 28.0
+	pm.initial_velocity_min = 1.6
+	pm.initial_velocity_max = 2.8
+	pm.gravity = Vector3(0, 2.0, 0)
+	pm.scale_min = 0.6
+	pm.scale_max = 1.3
+	_form_aura.process_material = pm
+	var bm := BoxMesh.new()
+	bm.size = Vector3(0.09, 0.16, 0.09)
+	var bmat := StandardMaterial3D.new()
+	bmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	bmat.albedo_color = Color(1.0, 0.5, 0.1)
+	bmat.emission_enabled = true
+	bmat.emission = Color(1.0, 0.45, 0.08)
+	bmat.emission_energy_multiplier = 3.0
+	bm.material = bmat
+	_form_aura.draw_pass_1 = bm
+	_form_aura.position.y = 0.7
+	add_child(_form_aura)
 
 # ---------------------------------------------------------------- rig build
 
@@ -460,6 +524,10 @@ func _physics_process(delta: float) -> void:
 	_skill_cooldown = maxf(0.0, _skill_cooldown - delta)
 	_attack_end_cooldown = maxf(0.0, _attack_end_cooldown - delta)
 	_hurt_t = maxf(0.0, _hurt_t - delta)
+	if is_on_floor() or _on_ceiling:
+		_coyote = 0.12
+	else:
+		_coyote = maxf(0.0, _coyote - delta)
 
 	var input_dir := Vector2.ZERO
 	if input_enabled:
@@ -468,12 +536,16 @@ func _physics_process(delta: float) -> void:
 			try_attack()
 		if Input.is_action_just_pressed("dodge"):
 			try_dodge()
+		if Input.is_action_just_pressed("jump"):
+			try_jump()
 		if Input.is_action_just_pressed("skill"):
 			try_skill_slot(0)
 		if Input.is_action_just_pressed("skill2"):
 			try_skill_slot(1)
 		if Input.is_action_just_pressed("skill3"):
 			try_skill_slot(2)
+		if Input.is_action_just_pressed("skill4"):
+			try_skill_slot(3)
 
 	var move_dir := Vector3(input_dir.x, 0.0, input_dir.y)
 	if move_dir.length() > 1.0:
@@ -484,8 +556,23 @@ func _physics_process(delta: float) -> void:
 
 	_update_combo(delta)
 
+	var airborne := is_airborne()
 	var planar := Vector3.ZERO
-	if _skill_timer > 0.0:
+	if _drop_phase == "rise":
+		# Heaven Drop ascent: locked onto the target, climbing fast.
+		_drop_t -= delta
+		global_position.x = lerpf(global_position.x, _drop_target.x, clampf(delta * 7.0, 0.0, 1.0))
+		global_position.z = lerpf(global_position.z, _drop_target.z, clampf(delta * 7.0, 0.0, 1.0))
+		_vy = 14.0
+		if _drop_t <= 0.0:
+			_drop_phase = "slam"
+			_drop_t = 0.34
+	elif _drop_phase == "slam":
+		_drop_t -= delta
+		_vy = -34.0
+		if is_on_floor() or _drop_t <= 0.0:
+			_finish_drop()
+	elif _skill_timer > 0.0:
 		_skill_timer -= delta
 		planar = -global_transform.basis.z * _dash_speed
 		_update_skill_dash(delta)
@@ -495,22 +582,47 @@ func _physics_process(delta: float) -> void:
 		if move_dir.length() > 0.05:
 			planar = move_dir * DODGE_SPEED
 	elif _combo_stage > 0:
-		# Root motion: a step-in during the strike window.
+		# Root motion: a step-in during the strike window. In the air
+		# the lunge is cut -- air combos hold their line instead.
 		var st := _combo_stage - 1
 		var tw: float = COMBO_HIT_AT[st]
-		if _combo_t >= tw - 0.05 and _combo_t <= tw + 0.13:
+		if not airborne and _combo_t >= tw - 0.05 and _combo_t <= tw + 0.13:
 			planar = -global_transform.basis.z * COMBO_LUNGE[st]
 	else:
-		planar = move_dir * SPEED
+		planar = move_dir * (SPEED * (0.9 if airborne else 1.0))
 	_planar_speed = planar.length()
 
-	velocity = Vector3(planar.x, -9.8 if not is_on_floor() else 0.0, planar.z)
+	# Vertical: real gravity, a jump, and Gravia's flipped sky --
+	# while the flip lasts, "down" is up and the ceiling is a floor.
+	if _drop_phase == "":
+		if gravity_flip:
+			_vy += GRAVITY * delta
+			_vy = minf(_vy, 16.0)
+		else:
+			_vy -= GRAVITY * delta
+			_vy = maxf(_vy, -22.0)
+		if _combo_stage > 0 and airborne:
+			_vy = maxf(_vy, -2.2)  # air combos hang for a breath
+	velocity = Vector3(planar.x, _vy, planar.z)
 	move_and_slide()
+	if gravity_flip:
+		if global_position.y >= FLIP_CEILING:
+			global_position.y = FLIP_CEILING
+			if _vy > 0.0:
+				_vy = 0.0
+			_on_ceiling = true
+		else:
+			_on_ceiling = false
+	else:
+		_on_ceiling = false
+		if is_on_floor() and _vy < 0.0:
+			_vy = 0.0
 	_clamp_to_arena()
 	_update_trail(delta)
 	_update_zones(delta)
 	_update_orbs(delta)
 	_update_ghosts(delta)
+	_update_step5(delta)
 
 func _clamp_to_arena() -> void:
 	global_position = MeshKit.clamp_to_radius(global_position, arena_center, ARENA_RADIUS)
@@ -597,15 +709,38 @@ func _update_combo(delta: float) -> void:
 
 func _apply_combo_hit(st: int) -> void:
 	var forward := -global_transform.basis.z
+	var dmg: float = COMBO_DMG[st] * (2.2 if _form_t > 0.0 else 1.0)
+	var airborne := is_airborne()
 	var hit_any := false
 	for node in get_tree().get_nodes_in_group("hostile"):
 		if not is_instance_valid(node):
 			continue
 		var to: Vector3 = (node as Node3D).global_position - global_position
 		to.y = 0.0
-		if to.length() <= ATTACK_RANGE and forward.dot(to.normalized()) > 0.2:
-			if node.has_method("take_damage"):
-				node.take_damage(COMBO_DMG[st])
+		var in_body := to.length() <= ATTACK_RANGE and to.length() > 0.05 \
+			and forward.dot(to.normalized()) > 0.2
+		# Part targeting (STEP5): a breakable part core can be struck
+		# even from outside body range, and wins over the body when it
+		# sits closer to the player -- position is the aiming.
+		var part_hit := ""
+		var part_dist := 1e9
+		if node.has_method("part_positions"):
+			var parts: Dictionary = node.part_positions()
+			for pid in parts:
+				var pp: Vector3 = parts[pid]
+				var pv := Vector3(pp.x - global_position.x, 0.0, pp.z - global_position.z)
+				if pv.length() <= ATTACK_RANGE + 0.5 and pv.length() > 0.05 \
+						and forward.dot(pv.normalized()) > 0.2 and pv.length() < part_dist:
+					part_hit = pid
+					part_dist = pv.length()
+		if part_hit != "" and (not in_body or part_dist < to.length()):
+			node.set_hit_context(airborne)
+			node.damage_part(part_hit, dmg)
+			if not hit_any:
+				hit_any = true
+				emit_signal("hit_connected", (node as Node3D).global_position + Vector3(0, 1.4, 0), st == 2)
+		elif in_body:
+			_damage_enemy(node, dmg, "fire" if _form_t > 0.0 else "")
 			if not hit_any:
 				hit_any = true
 				emit_signal("hit_connected", (node as Node3D).global_position + Vector3(0, 1.4, 0), st == 2)
@@ -640,7 +775,140 @@ func try_dodge() -> void:
 	last_dodge_start_msec = Time.get_ticks_msec()
 
 func is_invincible() -> bool:
-	return _dodge_timer > 0.0 or _skill_timer > 0.0
+	return _dodge_timer > 0.0 or _skill_timer > 0.0 or _drop_phase != ""
+
+## Off the ground (and not standing on the flipped ceiling)?
+## Air attacks and the bosses' air conditions read this.
+func is_airborne() -> bool:
+	return not is_on_floor() and not _on_ceiling
+
+func try_jump() -> void:
+	if not input_enabled or hp <= 0.0 or _drop_phase != "":
+		return
+	if gravity_flip:
+		if _on_ceiling:
+			_vy = -JUMP_VELOCITY
+			_on_ceiling = false
+			_coyote = 0.0
+	elif is_on_floor() or _coyote > 0.0:
+		_vy = JUMP_VELOCITY
+		_coyote = 0.0
+
+## Touch button entry (HUD).
+func touch_jump() -> void:
+	try_jump()
+
+## The single funnel for player-caused enemy damage: stamps the
+## hit context (airborne?) the bosses' conditions read, applies
+## the damage, then resolves the brand synergy -- a "brand" hit
+## brands the target, a "lightning" hit detonates any brand.
+func _damage_enemy(node: Node, dmg: float, element := "") -> void:
+	if node == null or not is_instance_valid(node):
+		return
+	if node.has_method("set_hit_context"):
+		node.set_hit_context(is_airborne())
+	if node.has_method("take_damage"):
+		node.take_damage(dmg)
+	if element == "lightning":
+		_detonate_brand(node)
+	elif element == "brand":
+		_apply_brand(node)
+
+func is_branded(node: Node) -> bool:
+	return node != null and _brands.has(node.get_instance_id())
+
+func _apply_brand(node: Node) -> void:
+	if node == null or not is_instance_valid(node) or not (node is Node3D):
+		return
+	_detonate_brand(node, true)  # re-branding refreshes silently
+	var n3 := node as Node3D
+	var vis := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 0.34
+	sm.height = 0.68
+	vis.mesh = sm
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	m.albedo_color = Color(1.0, 0.45, 0.05, 0.55)
+	m.emission_enabled = true
+	m.emission = Color(1.0, 0.4, 0.04)
+	m.emission_energy_multiplier = 2.4
+	vis.material_override = m
+	vis.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	n3.add_child(vis)
+	vis.position = Vector3(0, 2.0, 0)
+	_brands[n3.get_instance_id()] = {"node": n3, "visual": vis, "t": BRAND_TIME}
+
+func _detonate_brand(node: Node, silent := false) -> void:
+	if node == null or not _brands.has(node.get_instance_id()):
+		return
+	var e: Dictionary = _brands[node.get_instance_id()]
+	_brands.erase(node.get_instance_id())
+	var vis := e["visual"] as Node
+	if is_instance_valid(vis):
+		vis.queue_free()
+	if silent or not is_instance_valid(node):
+		return
+	# The detonation itself is element-neutral (no chain reactions).
+	if node.has_method("take_damage"):
+		node.take_damage(BRAND_BURST)
+	emit_signal("hit_connected", (node as Node3D).global_position + Vector3(0, 1.6, 0), true)
+
+func is_formed() -> bool:
+	return _form_t > 0.0
+
+func _update_step5(delta: float) -> void:
+	# Brands burn down and fade.
+	for id in _brands.keys():
+		var e: Dictionary = _brands[id]
+		e["t"] = float(e["t"]) - delta
+		var n: Node = e["node"]
+		if float(e["t"]) <= 0.0 or not is_instance_valid(n) \
+				or (n is Node3D and (n as Node3D).is_queued_for_deletion()):
+			_detonate_brand(n, true)
+		else:
+			var vis := e["visual"] as MeshInstance3D
+			if is_instance_valid(vis):
+				var s := 1.0 + 0.18 * sin(_time * 9.0)
+				vis.scale = Vector3(s, s, s)
+			_brands[id] = e
+	# Ignis Form timer.
+	if _form_t > 0.0:
+		_form_t = maxf(0.0, _form_t - delta)
+		if _form_t <= 0.0:
+			_end_form()
+	# Anti-gravity fields: ticking domes of reversed weight.
+	for i in range(_fields.size() - 1, -1, -1):
+		var f: Dictionary = _fields[i]
+		f["t"] = float(f["t"]) - delta
+		f["tick"] = float(f["tick"]) - delta
+		var fn := f["node"] as Node3D
+		if float(f["t"]) <= 0.0 or not is_instance_valid(fn):
+			if is_instance_valid(fn):
+				fn.queue_free()
+			_fields.remove_at(i)
+			continue
+		fn.rotation.y += delta * 0.7
+		if float(f["tick"]) <= 0.0:
+			f["tick"] = 0.5
+			var sp: Dictionary = f["spec"]
+			for node in get_tree().get_nodes_in_group("hostile"):
+				if not is_instance_valid(node):
+					continue
+				var to: Vector3 = (node as Node3D).global_position - fn.global_position
+				to.y = 0.0
+				if to.length() <= 3.6:
+					_damage_enemy(node, float(sp["damage"]), "gravity")
+					if node.has_method("apply_slow"):
+						node.apply_slow(0.35, 0.6)
+		_fields[i] = f
+
+func _end_form() -> void:
+	_form_t = 0.0
+	if _form_aura != null:
+		_form_aura.emitting = false
 
 ## Milliseconds since the current/last dodge started (large if never dodged).
 func msec_since_dodge_start() -> int:
@@ -652,7 +920,7 @@ func try_skill() -> void:
 		return
 	_start_dash(skill_ids[skill_ids.size() - 1])
 
-## Use the skill in the given acquisition slot (Q = slot 0, E = slot 1).
+## Use the skill in the given acquisition slot (Q/E/R/F = slots 0-3).
 func try_skill_slot(idx: int) -> void:
 	if idx < 0 or idx >= skill_ids.size():
 		# Fall back to the newest skill so a single-skill build always works.
@@ -663,21 +931,58 @@ func try_skill_slot(idx: int) -> void:
 func _start_dash(skill_id: String) -> void:
 	if not input_enabled or not has_skill:
 		return
-	if _skill_cooldown > 0.0 or _skill_timer > 0.0 or _dodge_timer > 0.0:
+	if _skill_cooldown > 0.0 or _skill_timer > 0.0 or _dodge_timer > 0.0 or _drop_phase != "":
 		return
 	var sp: Dictionary = SKILL_SPECS.get(skill_id, SKILL_SPECS["flame_dash"])
 	current_skill = skill_id
-	if String(sp.get("kind", "dash")) == "orb":
-		_skill_cooldown = float(sp["cooldown"])
-		_combo_stage = 0
-		_spawn_orb(sp)
-		emit_signal("skill_used")
-		return
+	match String(sp.get("kind", "dash")):
+		"orb":
+			_skill_cooldown = float(sp["cooldown"])
+			_combo_stage = 0
+			_spawn_orb(sp)
+			emit_signal("skill_used")
+			return
+		"form":
+			_skill_cooldown = float(sp["cooldown"])
+			_combo_stage = 0
+			if _form_t > 0.0:
+				_cast_form_pillar(sp)
+			else:
+				_form_t = FORM_TIME
+				_form_aura.emitting = true
+				ignite(Color(1.0, 0.5, 0.1))
+			emit_signal("skill_used")
+			return
+		"step":
+			_skill_cooldown = float(sp["cooldown"])
+			_combo_stage = 0
+			_cast_lightning_step(sp)
+			emit_signal("skill_used")
+			return
+		"judgment":
+			_skill_cooldown = float(sp["cooldown"])
+			_combo_stage = 0
+			_cast_storm_judgment(sp)
+			emit_signal("skill_used")
+			return
+		"field":
+			_skill_cooldown = float(sp["cooldown"])
+			_combo_stage = 0
+			_cast_field(sp)
+			emit_signal("skill_used")
+			return
+		"drop":
+			_skill_cooldown = float(sp["cooldown"])
+			_combo_stage = 0
+			_start_drop(sp)
+			emit_signal("skill_used")
+			return
 	_dash_speed = float(sp["speed"])
 	_dash_damage = float(sp["damage"])
 	_dash_trail = sp["trail"]
 	_dash_color = sp["color"]
 	_dash_multi = bool(sp["multi"])
+	_dash_element = String(sp.get("element", ""))
 	_skill_timer = float(sp["time"])
 	_skill_cooldown = float(sp["cooldown"])
 	_skill_hit_done = false
@@ -685,6 +990,238 @@ func _start_dash(skill_id: String) -> void:
 	_trail_timer = 0.0
 	_combo_stage = 0
 	emit_signal("skill_used")
+
+# ---------------------------------------------------------------- STEP5 skills
+
+## Ignis Form, recast while formed: the colossus's own flame pillar
+## technique, called down on the nearest enemy.
+func _cast_form_pillar(sp: Dictionary) -> void:
+	var target: Node3D = null
+	var best := 9.0
+	for node in get_tree().get_nodes_in_group("hostile"):
+		if not is_instance_valid(node):
+			continue
+		var d := Vector2((node as Node3D).global_position.x - global_position.x,
+			(node as Node3D).global_position.z - global_position.z).length()
+		if d < best:
+			best = d
+			target = node as Node3D
+	if target == null:
+		return
+	var at := target.global_position
+	# Telegraph ring, then the pillar: a fair, readable half second.
+	var ring := MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = 2.2
+	tm.outer_radius = 2.5
+	tm.rings = 40
+	tm.ring_segments = 6
+	ring.mesh = tm
+	ring.scale.y = 0.12
+	var rmat := StandardMaterial3D.new()
+	rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	rmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	rmat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	rmat.albedo_color = Color(1.0, 0.45, 0.08, 0.75)
+	ring.material_override = rmat
+	ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	get_parent().add_child(ring)
+	ring.global_position = at + Vector3(0, 0.12, 0)
+	var tw := create_tween()
+	tw.tween_interval(0.5)
+	tw.tween_callback(func() -> void:
+		ring.queue_free()
+		var col: Color = sp["color"]
+		var pil := MeshInstance3D.new()
+		var cm2 := CylinderMesh.new()
+		cm2.top_radius = 2.5
+		cm2.bottom_radius = 2.9
+		cm2.height = 7.0
+		pil.mesh = cm2
+		var pm2 := StandardMaterial3D.new()
+		pm2.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		pm2.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		pm2.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+		pm2.albedo_color = Color(col.r, col.g, col.b, 0.5)
+		pm2.emission_enabled = true
+		pm2.emission = col
+		pm2.emission_energy_multiplier = 3.0
+		pil.material_override = pm2
+		pil.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		get_parent().add_child(pil)
+		pil.global_position = at + Vector3(0, 3.5, 0)
+		for node in get_tree().get_nodes_in_group("hostile"):
+			if not is_instance_valid(node):
+				continue
+			var d := Vector2((node as Node3D).global_position.x - at.x,
+				(node as Node3D).global_position.z - at.z).length()
+			if d <= 2.6:
+				_damage_enemy(node, 34.0, "fire")
+		emit_signal("hit_connected", at + Vector3(0, 1.5, 0), true)
+		var tw2 := create_tween()
+		tw2.tween_interval(0.4)
+		tw2.tween_callback(func() -> void: pil.queue_free()))
+
+## Lightning Step: a blink along the facing, striking both ends.
+func _cast_lightning_step(sp: Dictionary) -> void:
+	_strike_area(global_position, 2.4, float(sp["damage"]), "lightning")
+	var fwd := -global_transform.basis.z
+	fwd.y = 0.0
+	var from := global_position
+	global_position = MeshKit.clamp_to_radius(
+		global_position + fwd.normalized() * 6.0, arena_center, ARENA_RADIUS)
+	for i in 5:
+		var piece := _acquire_trail_piece()
+		piece.global_position = from.lerp(global_position, float(i) / 4.0) + Vector3(0, 0.6, 0)
+		_trail_parts.append({"node": piece, "life": 0.22})
+	_strike_area(global_position, 2.4, float(sp["damage"]), "lightning")
+
+func _strike_area(at: Vector3, radius: float, dmg: float, element: String) -> void:
+	for node in get_tree().get_nodes_in_group("hostile"):
+		if not is_instance_valid(node):
+			continue
+		var to: Vector3 = (node as Node3D).global_position - at
+		to.y = 0.0
+		if to.length() <= radius:
+			_damage_enemy(node, dmg, element)
+			emit_signal("hit_connected", (node as Node3D).global_position + Vector3(0, 1.2, 0), true)
+
+## Storm Judgment: after a breath, lightning falls on every enemy
+## in reach (up to five) -- the sky itself passes sentence.
+func _cast_storm_judgment(sp: Dictionary) -> void:
+	var targets: Array = []
+	for node in get_tree().get_nodes_in_group("hostile"):
+		if not is_instance_valid(node):
+			continue
+		var d := Vector2((node as Node3D).global_position.x - global_position.x,
+			(node as Node3D).global_position.z - global_position.z).length()
+		if d <= 9.5:
+			targets.append(node)
+	targets.sort_custom(func(a: Node, b: Node) -> bool:
+		return global_position.distance_squared_to((a as Node3D).global_position) \
+			< global_position.distance_squared_to((b as Node3D).global_position))
+	if targets.size() > 5:
+		targets.resize(5)
+	var dmg := float(sp["damage"])
+	var col: Color = sp["color"]
+	var tw := create_tween()
+	tw.tween_interval(0.5)
+	tw.tween_callback(func() -> void:
+		for t in targets:
+			if not is_instance_valid(t):
+				continue
+			var at := (t as Node3D).global_position
+			# A jagged bolt: three stacked, jittered segments.
+			for s in 3:
+				var seg := MeshInstance3D.new()
+				var bm := BoxMesh.new()
+				bm.size = Vector3(0.16, 2.4, 0.16)
+				seg.mesh = bm
+				var smat := StandardMaterial3D.new()
+				smat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+				smat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+				smat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+				smat.albedo_color = Color(col.r, col.g, col.b, 0.85)
+				smat.emission_enabled = true
+				smat.emission = col
+				smat.emission_energy_multiplier = 3.4
+				seg.material_override = smat
+				seg.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				get_parent().add_child(seg)
+				seg.global_position = at + Vector3(randf_range(-0.3, 0.3),
+					1.2 + 2.4 * float(s), randf_range(-0.3, 0.3))
+				seg.rotation.z = randf_range(-0.22, 0.22)
+				var tw3 := create_tween()
+				tw3.tween_interval(0.22)
+				tw3.tween_callback(func() -> void: seg.queue_free())
+			_damage_enemy(t, dmg, "lightning")
+			emit_signal("hit_connected", at + Vector3(0, 1.6, 0), true))
+
+## Anti-Gravity Field: a dome where weight reverses -- enemies
+## inside are slowed and ground down, tick by tick.
+func _cast_field(sp: Dictionary) -> void:
+	var col: Color = sp["color"]
+	var node := Node3D.new()
+	var dome := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 3.6
+	sm.height = 7.2
+	dome.mesh = sm
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	m.albedo_color = Color(col.r, col.g, col.b, 0.16)
+	dome.material_override = m
+	dome.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	node.add_child(dome)
+	var ring := MeshInstance3D.new()
+	var rm := TorusMesh.new()
+	rm.inner_radius = 3.3
+	rm.outer_radius = 3.6
+	rm.rings = 48
+	rm.ring_segments = 6
+	ring.mesh = rm
+	ring.scale.y = 0.12
+	var rmat := StandardMaterial3D.new()
+	rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	rmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	rmat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	rmat.albedo_color = Color(col.r, col.g, col.b, 0.55)
+	ring.material_override = rmat
+	ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	ring.position.y = 0.15
+	node.add_child(ring)
+	get_parent().add_child(node)
+	node.global_position = global_position + Vector3(0, 0.1, 0)
+	_fields.append({"node": node, "t": 5.0, "tick": 0.0, "spec": sp})
+
+## Heaven Drop: rocket up over the nearest enemy, hang, and fall
+## on them like the sky itself. Untouchable throughout.
+func _start_drop(sp: Dictionary) -> void:
+	var target: Node3D = null
+	var best := 11.0
+	for node in get_tree().get_nodes_in_group("hostile"):
+		if not is_instance_valid(node):
+			continue
+		var d := Vector2((node as Node3D).global_position.x - global_position.x,
+			(node as Node3D).global_position.z - global_position.z).length()
+		if d < best:
+			best = d
+			target = node as Node3D
+	_drop_target = target.global_position if target != null else global_position
+	_drop_phase = "rise"
+	_drop_t = 0.42
+	_vy = 0.0
+
+func _finish_drop() -> void:
+	_drop_phase = ""
+	_vy = 0.0
+	_strike_area(global_position, 3.4, 55.0, "gravity")
+	_spawn_shock_ring(global_position, Color(0.85, 0.55, 1.0))
+
+func _spawn_shock_ring(at: Vector3, col: Color) -> void:
+	var ring := MeshInstance3D.new()
+	var rm := TorusMesh.new()
+	rm.inner_radius = 0.9
+	rm.outer_radius = 1.0
+	rm.rings = 40
+	rm.ring_segments = 6
+	ring.mesh = rm
+	ring.scale.y = 0.12
+	var rmat := StandardMaterial3D.new()
+	rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	rmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	rmat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	rmat.albedo_color = Color(col.r, col.g, col.b, 0.8)
+	ring.material_override = rmat
+	ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	get_parent().add_child(ring)
+	ring.global_position = Vector3(at.x, 0.15, at.z)
+	var tw := create_tween()
+	tw.tween_property(ring, "scale", Vector3(3.4, 0.12, 3.4), 0.4)
+	tw.parallel().tween_property(rmat, "albedo_color:a", 0.0, 0.4)
+	tw.tween_callback(func() -> void: ring.queue_free())
 
 # ---------------------------------------------------------------- gravity orb
 
@@ -833,8 +1370,7 @@ func _update_skill_dash(delta: float) -> void:
 		to.y = 0.0
 		if to.length() <= 1.9:
 			_dash_hit_set[node.get_instance_id()] = true
-			if node.has_method("take_damage"):
-				node.take_damage(_dash_damage)
+			_damage_enemy(node, _dash_damage, _dash_element)
 			emit_signal("hit_connected", (node as Node3D).global_position + Vector3(0, 1.2, 0), true)
 			_skill_hit_done = true
 	# Spawn trail pieces in the dash's element color.
@@ -997,6 +1533,8 @@ func motion_state() -> String:
 		return "dodge"
 	if _combo_stage > 0:
 		return "attack"
+	if is_airborne():
+		return "air"
 	if _hurt_t > 0.0:
 		return "hurt"
 	if _planar_speed > 0.6:
@@ -1056,6 +1594,14 @@ func _process(delta: float) -> void:
 			t_leg_r = -0.4
 			t_cape = 1.0
 			blend = 26.0
+		"air":
+			# Airborne: legs trail, sword arm stays ready.
+			t_leg_l = 0.35
+			t_leg_r = -0.2
+			t_arm_r = Vector3(0.5, 0, -0.3)
+			t_torso.x = 0.12
+			t_cape = 0.7
+			blend = 16.0
 		"hurt":
 			var f := clampf(_hurt_t / HURT_TIME, 0.0, 1.0)
 			rig_rot_x = 0.3 * f
@@ -1070,6 +1616,10 @@ func _process(delta: float) -> void:
 
 	_rig.rotation.x = rig_rot_x
 	_rig.position.y = rig_y
+	# Ignis Form: the hero swells toward the colossus's frame.
+	var form_scale := 1.32 if _form_t > 0.0 else 1.0
+	_rig.scale = _rig.scale.lerp(Vector3(form_scale, form_scale, form_scale),
+		clampf(delta * 6.0, 0.0, 1.0))
 	var w := clampf(delta * blend, 0.0, 1.0)
 	_p_torso = Vector3(lerp_angle(_p_torso.x, t_torso.x, w), lerp_angle(_p_torso.y, t_torso.y, w), lerp_angle(_p_torso.z, t_torso.z, w))
 	_p_head = Vector3(lerp_angle(_p_head.x, t_head.x, w), lerp_angle(_p_head.y, t_head.y, w), lerp_angle(_p_head.z, t_head.z, w))
@@ -1135,6 +1685,8 @@ func _combo_pose() -> Dictionary:
 func take_damage(amount: float) -> void:
 	if is_invincible() or hp <= 0.0:
 		return
+	if _form_t > 0.0:
+		amount *= 0.65  # the colossus's frame shrugs off a third
 	hp = maxf(0.0, hp - amount)
 	emit_signal("hp_changed", hp, max_hp)
 	_hurt_t = HURT_TIME
@@ -1153,6 +1705,10 @@ func unlock_skill(skill_id := "flame_dash") -> void:
 
 func reset_hp() -> void:
 	hp = max_hp
+	_vy = 0.0
+	gravity_flip = false
+	_on_ceiling = false
+	_drop_phase = ""
 	emit_signal("hp_changed", hp, max_hp)
 
 func reset_full() -> void:
@@ -1160,4 +1716,16 @@ func reset_full() -> void:
 	has_skill = false
 	skill_ids.clear()
 	current_skill = ""
+	_vy = 0.0
+	gravity_flip = false
+	_on_ceiling = false
+	_drop_phase = ""
+	_end_form()
+	for id in _brands.keys():
+		_detonate_brand(_brands[id]["node"], true)
+	for f in _fields:
+		var fn := f["node"] as Node
+		if is_instance_valid(fn):
+			fn.queue_free()
+	_fields.clear()
 	emit_signal("hp_changed", hp, max_hp)

@@ -77,6 +77,14 @@ func motion_state() -> String:
 
 # ------------------------------------------------------------------ combat
 
+var _slow_t := 0.0
+var _slow_factor := 1.0
+
+## Anti-gravity field and similar: a timed speed multiplier.
+func apply_slow(factor: float, dur: float) -> void:
+	_slow_factor = factor
+	_slow_t = maxf(_slow_t, dur)
+
 func take_damage(amount: float) -> void:
 	if _state == State.DEAD:
 		return
@@ -145,8 +153,10 @@ func _physics_process(delta: float) -> void:
 						move = dir
 					if dist <= float(spec["melee_range"]) and _attack_cd <= 0.0:
 						_begin_melee()
-			velocity.x = move.x * float(spec["speed"])
-			velocity.z = move.z * float(spec["speed"])
+			_slow_t = maxf(0.0, _slow_t - delta)
+			var spd := float(spec["speed"]) * (_slow_factor if _slow_t > 0.0 else 1.0)
+			velocity.x = move.x * spd
+			velocity.z = move.z * spd
 		State.MELEE_WINDUP:
 			velocity.x = 0.0
 			velocity.z = 0.0

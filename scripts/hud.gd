@@ -10,6 +10,7 @@ signal close_pressed
 signal map_chosen(enemy_id: String)
 signal next_pressed
 signal retry_pressed
+signal declare_chosen(rank: int)
 
 var player_ref: Player
 
@@ -29,6 +30,9 @@ var _map_footer: Label
 var _intro_panel: CenterContainer
 var _disc_title: Label
 var _disc_body: Label
+var _declare_row: GridContainer
+var _declare_buttons: Dictionary = {}  ## rank -> Button
+var _declare_names: Dictionary = {}  ## rank -> skill name
 var _result_panel: CenterContainer
 var _result_label: Label
 var _close_btn: Button
@@ -248,11 +252,17 @@ func _build_intro() -> void:
 	var pair := _panel_shell(14)
 	var cc := pair[0] as CenterContainer
 	var vb := pair[1] as VBoxContainer
-	_disc_title = _label("", 30, Color(1.0, 0.85, 0.4))
+	_disc_title = _label("", 27, Color(1.0, 0.85, 0.4))
 	_disc_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	vb.add_child(_disc_title)
-	_disc_body = _label("", 17)
+	_disc_body = _label("", 15)
 	vb.add_child(_disc_body)
+	_declare_row = GridContainer.new()
+	_declare_row.columns = 2
+	_declare_row.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	_declare_row.add_theme_constant_override("h_separation", 8)
+	_declare_row.add_theme_constant_override("v_separation", 8)
+	vb.add_child(_declare_row)
 	var btn := _panel_button("戦闘開始")
 	btn.pressed.connect(func() -> void: emit_signal("start_pressed"))
 	vb.add_child(btn)
@@ -264,6 +274,29 @@ func show_disclosure(title: String, body: String) -> void:
 	_disc_title.text = title
 	_disc_body.text = body
 	_intro_panel.visible = true
+
+## Declaration buttons (proposal ch.05): one per variation of the
+## upcoming boss. Pressing emits declare_chosen; main owns the
+## state and calls set_declared back to refresh the marks.
+func setup_declarations(variations: Array) -> void:
+	for c in _declare_row.get_children():
+		c.queue_free()
+	_declare_buttons.clear()
+	_declare_names.clear()
+	for v in variations:
+		var rank := int(v["rank"])
+		_declare_names[rank] = String(v["skill_name"])
+		var b := _panel_button("", Vector2(170, 40), 15)
+		b.pressed.connect(func() -> void: emit_signal("declare_chosen", rank))
+		_declare_row.add_child(b)
+		_declare_buttons[rank] = b
+	set_declared(0)
+
+func set_declared(rank: int) -> void:
+	for r in _declare_buttons:
+		var b := _declare_buttons[r] as Button
+		var label := "宣言：ランク%s %s" % [EnemyData.rank_label(int(r)), _declare_names[r]]
+		b.text = ("★ " + label) if int(r) == rank else label
 
 func _build_result() -> void:
 	var vb := _panel_box("結果", Color.WHITE)
@@ -310,9 +343,11 @@ func _build_touch() -> void:
 
 	_make_touch_button("攻撃", Vector2(-96, -116), _on_touch_attack)
 	_make_touch_button("回避", Vector2(-196, -96), _on_touch_dodge)
+	_make_touch_button("跳躍", Vector2(-296, -96), _on_touch_jump)
 	_make_touch_button("技1", Vector2(-106, -216), _on_touch_skill)
 	_make_touch_button("技2", Vector2(-216, -216), func() -> void: _on_touch_skill_slot(1))
 	_make_touch_button("技3", Vector2(-316, -116), func() -> void: _on_touch_skill_slot(2))
+	_make_touch_button("技4", Vector2(-106, -316), func() -> void: _on_touch_skill_slot(3))
 
 	var show := DisplayServer.is_touchscreen_available() or OS.has_feature("android") or OS.has_feature("ios")
 	_touch_root.visible = show
@@ -324,6 +359,10 @@ func _on_touch_attack() -> void:
 func _on_touch_dodge() -> void:
 	if player_ref:
 		player_ref.try_dodge()
+
+func _on_touch_jump() -> void:
+	if player_ref:
+		player_ref.touch_jump()
 
 func _on_touch_skill() -> void:
 	if player_ref:

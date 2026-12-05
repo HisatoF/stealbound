@@ -44,7 +44,18 @@ var _wave_index := 0
 var _mobs: Array = []
 var _counter_taught := false
 var spec: Dictionary = {}
-var layers: Array = []  ## [{source, needed, text, count}]
+var layers: Array = []  ## alias of variations[0]["layers"] (rank I)
+
+# STEP5: per-battle variation state (proposal ch.03/05/06). The
+# granted skill is decided at the killing moment: the highest rank
+# whose condition bundle is fulfilled, and only that one.
+var variations: Array = []  ## runtime states from EnemyData.variation_states
+var declared_rank := 0  ## 0 = no declaration; else the declared rank
+var player_hits := 0  ## times the player was hurt this battle (rank IV gate)
+var _wet_zone: Node3D = null  ## Volt's arena: a rain pool that conducts
+var _wet_center := Vector3.ZERO
+var _wet_timer := 0.0
+var _wet_respawn := 0.0
 
 var player: Player
 var boss: Boss
@@ -106,7 +117,10 @@ func _ready() -> void:
 	player.hit_connected.connect(_on_player_hit_connected)
 	player.hurt.connect(func() -> void:
 		_add_shake(0.32)
-		sfx.play("hurt", -3.0))
+		sfx.play("hurt", -3.0)
+		if phase == Phase.BATTLE:
+			player_hits += 1  # the rank IV gate counts real hits taken
+			_refresh_condition_hud(false))
 	player.skill_used.connect(func() -> void:
 		if player.current_skill == "lightning_dash":
 			sfx.play("zap", -2.0, 1.35)
@@ -116,6 +130,7 @@ func _ready() -> void:
 			sfx.play("dodge", -2.0, 1.35))
 	hud.start_pressed.connect(start_battle)
 	hud.map_chosen.connect(choose_branch)
+	hud.declare_chosen.connect(set_declaration)
 	hud.next_pressed.connect(advance_run)
 	hud.retry_pressed.connect(retry_stage)
 	hud.restart_pressed.connect(func() -> void: get_tree().reload_current_scene())
@@ -153,6 +168,15 @@ func _apply_debug_params() -> void:
 				debug_start_battle("volt", ["flame_dash"])
 			_:
 				debug_start_battle(token)
+	if qs.contains("grant="):
+		# Screenshot/verification shortcut: hold a skill from the start.
+		var gtoken := String(qs.split("grant=")[1].split("&")[0])
+		if EnemyData.SKILLS.has(gtoken):
+			player.unlock_skill(gtoken)
+	if qs.contains("parts=1") and boss:
+		# Screenshot shortcut: the boss's part cores start broken.
+		for p in spec.get("parts", []):
+			boss.damage_part(String(p["id"]), 99999.0)
 	if qs.contains("summary=1"):
 		_debug_show_summary()
 		return
@@ -208,15 +232,15 @@ func _show_map() -> void:
 	var options: Array = []
 	for eid in current_options:
 		var sp := EnemyData.enemy_spec(eid)
-		var conds := PackedStringArray()
-		for l in EnemyData.condition_layers(sp):
-			conds.append("%s ×%d" % [l["text"], int(l["needed"])])
+		var names := PackedStringArray()
+		for v in sp["variations"]:
+			names.append("%s %s" % [EnemyData.rank_label(int(v["rank"])), EnemyData.SKILLS[v["skill_id"]]["name"]])
 		options.append({
 			"id": eid,
 			"place": sp["place"],
 			"boss": sp["name"],
-			"skill_line": "奪える技：%s（ランク%s）" % [sp["skill_name"], EnemyData.rank_label(sp["skill_rank"])],
-			"cond_line": " ／ ".join(conds),
+			"skill_line": "奪える技：%s" % " ／ ".join(names),
+			"cond_line": String(sp["variations"][0]["desc"]),
 		})
 	hud.show_map(title, intro, options, _map_footer_text())
 
@@ -228,7 +252,7 @@ func _map_footer_text() -> String:
 		var names := PackedStringArray()
 		for sid in player.skill_ids:
 			names.append(EnemyData.SKILLS[sid]["name"])
-		lines.append("所持スキル：%s（Q / E / R で発動）" % "、".join(names))
+		lines.append("所持スキル：%s（Q / E / R / F で発動）" % "、".join(names))
 	var stolen_total := 0
 	for sid in codex:
 		if int(codex[sid].get("stolen", 0)) > 0:
@@ -300,11 +324,13 @@ func _save_codex() -> void:
 		f.store_string(JSON.stringify(codex))
 
 func _codex_record(spec: Dictionary, stolen: bool) -> void:
-	var sid := String(spec.get("skill_id", ""))
+	_codex_record_skill(String(spec.get("skill_id", "")), String(spec.get("skill_name", "")), stolen)
+
+func _codex_record_skill(sid: String, sname: String, stolen: bool) -> void:
 	if sid == "":
 		return
-	var e: Dictionary = codex.get(sid, {"name": spec["skill_name"], "stolen": 0, "seen": false})
-	e["name"] = spec["skill_name"]
+	var e: Dictionary = codex.get(sid, {"name": sname, "stolen": 0, "seen": false})
+	e["name"] = sname
 	e["seen"] = true
 	if stolen:
 		e["stolen"] = int(e.get("stolen", 0)) + 1
@@ -330,11 +356,12 @@ func _process(delta: float) -> void:
 	_update_orbs(delta)
 	_update_rings(delta)
 	_update_scorches(delta)
+	_update_wet_zone(delta)
 	if _camera and player:
 		var focus := player.global_position
 		if boss and boss.hp > 0.0 and phase == Phase.BATTLE:
 			focus = player.global_position * 0.6 + boss.global_position * 0.4
-		focus.y = 0.0
+		focus.y = player.global_position.y * 0.55  # follow jumps and the flipped ceiling
 		var desired := focus + CAMERA_OFFSET
 		if _debug_closeup:
 			# Screenshot framing: tight on the hero, front three-quarter.
@@ -901,10 +928,16 @@ func _setup_battle(enemy_id: String) -> void:
 		remove_child(boss)
 		boss.queue_free()
 	spec = EnemyData.enemy_spec(enemy_id)
-	layers = EnemyData.condition_layers(spec)
-	_codex_record(spec, false)
+	variations = EnemyData.variation_states(spec)
+	layers = variations[0]["layers"] if not variations.is_empty() else []
+	declared_rank = 0
+	player_hits = 0
+	for v in variations:
+		_codex_record_skill(v["skill_id"], v["skill_name"], false)
 	counter_count = 0
 	steal_ready = false
+	_clear_wet_zone()
+	player.gravity_flip = false
 	phase = Phase.INTRO
 
 	boss = Boss.new()
@@ -930,6 +963,16 @@ func _setup_battle(enemy_id: String) -> void:
 	boss.charge_started.connect(_on_charge_started)
 	boss.charge_stopped.connect(_on_charge_stopped)
 	boss.rubble_reflected.connect(_on_rubble_reflected)
+	boss.hit_registered.connect(_on_boss_hit_registered)
+	boss.part_broken.connect(_on_boss_part_broken)
+	boss.toppled.connect(_on_boss_toppled)
+	boss.electrocuted.connect(_on_boss_electrocuted)
+	boss.gravity_flip_warning.connect(func() -> void:
+		if phase == Phase.BATTLE:
+			hud.banner("重力が逆転する…！ 天井に備えろ", Color(0.85, 0.6, 1.0))
+			sfx.play("zap", -4.0, 0.6))
+	boss.gravity_flip_started.connect(_on_gravity_flip_started)
+	boss.gravity_flip_ended.connect(_on_gravity_flip_ended)
 
 	player.global_position = Vector3(0, 0.1, 8)
 	player.reset_hp()
@@ -957,39 +1000,178 @@ func _setup_battle(enemy_id: String) -> void:
 	_refresh_condition_hud(false)
 	var stage_title := "最終戦" if run_stage >= RUN_STAGES - 1 else "第%d戦" % (run_stage + 1)
 	hud.show_disclosure("%s — %s" % [stage_title, spec["place"]], _disclosure_text())
+	hud.setup_declarations(variations)
 
 func _disclosure_text() -> String:
 	var lines := PackedStringArray()
 	lines.append("中ボス：%s" % spec["name"])
 	lines.append("")
-	lines.append("奪えるスキル：%s（ランク%s）" % [spec["skill_name"], EnemyData.rank_label(spec["skill_rank"])])
-	lines.append("奪取条件【ランク%s】" % spec["rank_label"])
-	for l in layers:
-		lines.append("・%s ×%d回" % [l["text"], int(l["needed"])])
+	lines.append("奪えるスキルは %d 種。倒した瞬間に満たしていた最上位ランクが優先され、奪えるのは1戦で1種だけ。" % variations.size())
+	for v in variations:
+		lines.append("【ランク%s】%s" % [EnemyData.rank_label(int(v["rank"])), v["skill_name"]])
+		lines.append("　条件：%s" % v["desc"])
 	lines.append("")
-	lines.append("全ての条件を満たしてから倒せばスキルを奪える。")
+	lines.append("下のボタンで狙うバリエーションを宣言できる（任意・宣言なしでも最上位優先で奪える）。宣言中は進捗表示が詳しくなる。")
 	lines.append("満たさずに倒すと、その周回では二度と奪えない。")
-	lines.append("")
-	lines.append("まずは道中：雑魚を倒して進む。雑魚の技はこのボスの小型版——予習になる。")
-	lines.append("ボス戦の開始時にHPは回復する。")
+	lines.append("まずは道中（雑魚はボスの小型版＝予習）。ボス戦の開始時にHPは回復する。")
 	if spec.get("note", "") != "":
-		lines.append("")
 		lines.append(spec["note"])
-	lines.append("")
-	lines.append("操作：WASD 移動 ／ J・クリック 攻撃（3段コンボ）／ Space・右クリック 回避")
-	lines.append("攻撃は入力方向へ向き直って振る。無入力なら正面の敵へ軽く照準が合う。")
-	lines.append("スキル：Q = 奪った技1つ目 ／ E = 2つ目 ／ R = 3つ目")
+	lines.append("操作：WASD 移動 ／ J・クリック 攻撃（3段・空中可）／ Space・右クリック 回避 ／ U ジャンプ")
+	lines.append("攻撃は入力方向へ向き直って振る。スキル：Q / E / R / F = 奪った技 1〜4つ目")
 	return "\n".join(lines)
 
+## Declaration (proposal ch.05): pick the one variation to hunt.
+## Declaring is optional and never gates the steal -- it only buys
+## the detailed progress display. Choosing the declared rank again
+## withdraws the declaration.
+func set_declaration(rank: int) -> void:
+	declared_rank = 0 if declared_rank == rank else rank
+	hud.set_declared(declared_rank)
+	_refresh_condition_hud(false)
+	if declared_rank > 0:
+		for v in variations:
+			if int(v["rank"]) == declared_rank:
+				hud.banner("宣言：ランク%s「%s」を狙う" % [EnemyData.rank_label(declared_rank), v["skill_name"]], Color(1.0, 0.85, 0.4))
+				break
+
+## Are a variation's non-finish components all fulfilled?
+func _components_met(v: Dictionary) -> bool:
+	for l in v["layers"]:
+		if int(l["count"]) < int(l["needed"]):
+			return false
+	if int(v["parts_broken"]) < int(v["parts_needed"]):
+		return false
+	if int(v["air_count"]) < int(v["air_needed"]):
+		return false
+	if bool(v["needs_downed"]) and not bool(v.get("downed_done", false)):
+		return false
+	return true
+
+func _hits_ok(v: Dictionary) -> bool:
+	return int(v["max_hits"]) < 0 or player_hits <= int(v["max_hits"])
+
+## Full fulfilment at the killing moment, including the finishing
+## context and (for the top rank) every lower rank's components.
+func _variation_met(v: Dictionary, ctx: Dictionary) -> bool:
+	if not _components_met(v) or not _hits_ok(v):
+		return false
+	match String(v["finish"]):
+		"air_exposed":
+			if not (bool(ctx["airborne_kill"]) and bool(ctx["exposed"])):
+				return false
+		"electrocuted":
+			if not bool(ctx["electrocuted"]):
+				return false
+		"flipped":
+			if not bool(ctx["flipped"]):
+				return false
+	if bool(v["all_lower"]):
+		for o in variations:
+			if int(o["rank"]) < int(v["rank"]) and not _components_met(o):
+				return false
+	return true
+
+## Why a variation was NOT granted -- for the result screen and the
+## run summary (proposal ch.05: misses are explained, never silent).
+func _variation_unmet_reason(v: Dictionary, ctx: Dictionary) -> String:
+	var bits := PackedStringArray()
+	for l in v["layers"]:
+		if int(l["count"]) < int(l["needed"]):
+			bits.append("%s %d/%d" % [l["text"], int(l["count"]), int(l["needed"])])
+	if int(v["parts_broken"]) < int(v["parts_needed"]):
+		bits.append("部位破壊 %d/%d" % [int(v["parts_broken"]), int(v["parts_needed"])])
+	if int(v["air_count"]) < int(v["air_needed"]):
+		var what := "露出中の空中攻撃" if String(v["air_kind"]) == "exposed" else "浮遊への空中攻撃"
+		bits.append("%s %d/%d" % [what, int(v["air_count"]), int(v["air_needed"])])
+	if bool(v["needs_downed"]) and not bool(v.get("downed_done", false)):
+		bits.append("落下させていない")
+	if not _hits_ok(v):
+		bits.append("被弾 %d回（上限 %d）" % [player_hits, int(v["max_hits"])])
+	if bool(v["all_lower"]):
+		for o in variations:
+			if int(o["rank"]) < int(v["rank"]) and not _components_met(o):
+				bits.append("ランク%sの条件が未達" % EnemyData.rank_label(int(o["rank"])))
+	match String(v["finish"]):
+		"air_exposed":
+			if _components_met(v) and not (bool(ctx["airborne_kill"]) and bool(ctx["exposed"])):
+				bits.append("とどめが空中＋露出中ではなかった")
+		"electrocuted":
+			if _components_met(v) and not bool(ctx["electrocuted"]):
+				bits.append("感電状態でのとどめではなかった")
+		"flipped":
+			if _components_met(v) and not bool(ctx["flipped"]):
+				bits.append("重力反転中のとどめではなかった")
+	return "、".join(bits) if not bits.is_empty() else "条件は満たしていたが上位が優先された"
+
 func _refresh_condition_hud(pop: bool) -> void:
-	var header := "奪取条件【ランク%s】\n%s" % [spec["rank_label"], spec["skill_name"]]
+	var header := "奪取条件 — %s" % spec["name"]
 	var lines := PackedStringArray()
-	for l in layers:
-		var mark := "✓" if int(l["count"]) >= int(l["needed"]) else "・"
-		lines.append("%s %s %d / %d" % [mark, l["text"], int(l["count"]), int(l["needed"])])
+	for v in variations:
+		var rlabel := EnemyData.rank_label(int(v["rank"]))
+		var met := _components_met(v)
+		if int(v["rank"]) == declared_rank:
+			# Declared: the full component breakdown (the bonus).
+			lines.append("★宣言中【%s】%s" % [rlabel, v["skill_name"]])
+			for l in v["layers"]:
+				var mark := "●" if int(l["count"]) >= int(l["needed"]) else "・"
+				lines.append("　%s %s %d / %d" % [mark, l["text"], int(l["count"]), int(l["needed"])])
+			if int(v["parts_needed"]) > 0 and boss != null:
+				for p in spec.get("parts", []):
+					var pid := String(p["id"])
+					if boss.part_is_broken(pid):
+						lines.append("　✓ %s 破壊" % p["label"])
+					else:
+						lines.append("　・%s HP %d / %d" % [p["label"], int(boss.part_hp(pid)), int(p["hp"])])
+			if int(v["air_needed"]) > 0:
+				var what := "露出中の空中攻撃" if String(v["air_kind"]) == "exposed" else "浮遊への空中攻撃"
+				var mark2 := "●" if int(v["air_count"]) >= int(v["air_needed"]) else "・"
+				lines.append("　%s %s %d / %d" % [mark2, what, int(v["air_count"]), int(v["air_needed"])])
+			if bool(v["needs_downed"]):
+				var dmark := "●" if bool(v.get("downed_done", false)) else "・"
+				lines.append("　%s 落下させる" % dmark)
+			if int(v["max_hits"]) >= 0:
+				var hmark := "●" if _hits_ok(v) else "×"
+				lines.append("　%s 被弾 %d / %d 回まで" % [hmark, player_hits, int(v["max_hits"])])
+			if String(v["finish"]) != "":
+				lines.append("　・とどめ：%s" % v["desc"].split("、")[-1])
+		else:
+			var prog := _variation_progress_text(v)
+			# Display honesty: a finish-only variation has no
+			# components to "achieve", and the top rank is only as
+			# met as its lower ranks + hit limit.
+			var trivial: bool = v["layers"].is_empty() and int(v["parts_needed"]) == 0 \
+				and int(v["air_needed"]) == 0 and not bool(v["needs_downed"]) \
+				and not bool(v["all_lower"])
+			var dmet := met
+			if bool(v["all_lower"]):
+				dmet = met and _hits_ok(v)
+				for o in variations:
+					if int(o["rank"]) < int(v["rank"]) and not _components_met(o):
+						dmet = false
+			var tail := ""
+			if trivial:
+				tail = "（とどめ条件のみ）"
+			elif dmet and String(v["finish"]) != "":
+				tail = "（条件達成・とどめ待ち）"
+			elif dmet:
+				tail = "（条件達成）"
+			lines.append("%s【%s】%s %s%s" % ["●" if dmet and not trivial else "・", rlabel, v["skill_name"], prog, tail])
 	hud.set_conditions(header, lines, steal_ready)
 	if pop:
 		hud.pop_condition()
+
+## One-line progress for an undeclared variation.
+func _variation_progress_text(v: Dictionary) -> String:
+	var bits := PackedStringArray()
+	for l in v["layers"]:
+		bits.append("%d/%d" % [int(l["count"]), int(l["needed"])])
+	if int(v["parts_needed"]) > 0:
+		bits.append("部位 %d/%d" % [int(v["parts_broken"]), int(v["parts_needed"])])
+	if int(v["air_needed"]) > 0:
+		bits.append("空中 %d/%d" % [int(v["air_count"]), int(v["air_needed"])])
+	if int(v["max_hits"]) >= 0:
+		bits.append("被弾 %d/%d" % [player_hits, int(v["max_hits"])])
+	return " ".join(bits)
 
 func start_battle() -> void:
 	if phase == Phase.MAP and not current_options.is_empty():
@@ -1008,11 +1190,16 @@ func start_battle() -> void:
 func _begin_boss_fight() -> void:
 	phase = Phase.BATTLE
 	player.reset_hp()
+	player_hits = 0
 	hud.set_player_hp(player.hp, player.max_hp)
 	_refresh_condition_hud(false)
 	hud.banner("%s が現れた！" % spec["name"], Color(1.0, 0.6, 0.3))
 	sfx.play("enrage", -3.0)
 	boss.activate(player)
+	# Volt's arena is rain-slick: a standing pool waits to conduct
+	# his own lightning back into him (his rank III condition).
+	if String(spec.get("base_id", "")) == "volt":
+		_wet_respawn = 1.2
 
 # ---------------------------------------------------------------- road section
 
@@ -1089,25 +1276,28 @@ func _on_mob_charge_stopped(_mob: Mob) -> void:
 
 # ---------------------------------------------------------------- condition events
 
-## Fill every layer matching `source`; returns true if any advanced.
+## Fill every matching layer across ALL variations (one just dodge
+## can feed several ranks at once); returns true if any advanced.
 func _advance_layers(source: String) -> bool:
 	var advanced := false
-	for l in layers:
-		if l["source"] == source and int(l["count"]) < int(l["needed"]):
-			l["count"] = int(l["count"]) + 1
-			counter_count += 1
-			advanced = true
+	for v in variations:
+		for l in v["layers"]:
+			if l["source"] == source and int(l["count"]) < int(l["needed"]):
+				l["count"] = int(l["count"]) + 1
+				counter_count += 1
+				advanced = true
 	if advanced:
 		_refresh_condition_hud(true)
 		_check_steal_ready()
 	return advanced
 
+## The core exposes when the rank I variation's components are met
+## (proposal ch.10) -- exposure is also rank III's stage.
 func _check_steal_ready() -> void:
-	if steal_ready:
+	if steal_ready or variations.is_empty():
 		return
-	for l in layers:
-		if int(l["count"]) < int(l["needed"]):
-			return
+	if not _components_met(variations[0]):
+		return
 	steal_ready = true
 	boss.set_core_exposed(true)
 	_refresh_condition_hud(false)
@@ -1128,6 +1318,16 @@ func _on_boss_skill_fired(center: Vector3, radius: float, tag: String) -> void:
 		_spawn_ring(center, _accent, radius + 0.6, 0.45)
 		_burst(_burst_debris, center + Vector3(0, 0.4, 0))
 		_burst(_burst_dust, center + Vector3(0, 0.4, 0))
+	if tag == "strike" and _wet_zone != null and is_instance_valid(_wet_zone):
+		# Volt III, staged: his bolt lands in the rain pool while he
+		# stands in it -- the water conducts it straight back.
+		var bd := Vector2(boss.global_position.x - _wet_center.x,
+			boss.global_position.z - _wet_center.z).length()
+		var sd := Vector2(center.x - _wet_center.x, center.z - _wet_center.z).length()
+		if bd <= 3.4 and sd <= 3.6:
+			_clear_wet_zone()
+			_wet_respawn = 6.0
+			boss.electrocute()
 	var to: Vector3 = player.global_position - center
 	to.y = 0.0
 	var inside := to.length() <= radius + AREA_MARGIN
@@ -1189,6 +1389,140 @@ func _on_charge_stopped() -> void:
 	if _advance_layers("charge") and not steal_ready:
 		hud.banner("突進を止めた！")
 
+# ---------------------------------------------------------------- STEP5 trackers
+
+## Every landed hit reports its context. Airborne hits feed the
+## air components: on Ignis they count only while his core is
+## exposed; on Gravia they count toward knocking her down.
+func _on_boss_hit_registered(airborne: bool) -> void:
+	if phase != Phase.BATTLE or not airborne:
+		return
+	var changed := false
+	for v in variations:
+		if String(v["air_kind"]) == "exposed" and steal_ready:
+			if int(v["air_count"]) < int(v["air_needed"]):
+				v["air_count"] = int(v["air_count"]) + 1
+				changed = true
+		elif String(v["air_kind"]) == "float":
+			if int(v["air_count"]) < int(v["air_needed"]):
+				v["air_count"] = int(v["air_count"]) + 1
+				changed = true
+	if changed:
+		_refresh_condition_hud(true)
+		_check_steal_ready()
+
+func _on_boss_part_broken(part_id: String) -> void:
+	if phase != Phase.BATTLE:
+		return
+	sfx.play("counter", -1.0, 0.7)
+	_add_shake(0.3)
+	for v in variations:
+		if int(v["parts_needed"]) > 0:
+			v["parts_broken"] = mini(int(v["parts_broken"]) + 1, int(v["parts_needed"]))
+	var label := part_id
+	for p in spec.get("parts", []):
+		if String(p["id"]) == part_id:
+			label = String(p["label"])
+			break
+	hud.banner("%sを破壊した！" % label, Color(1.0, 0.8, 0.4))
+	_refresh_condition_hud(true)
+	_check_steal_ready()
+
+func _on_boss_toppled() -> void:
+	if phase != Phase.BATTLE:
+		return
+	sfx.play("counter", -1.0, 0.6)
+	_add_shake(0.4)
+	for v in variations:
+		if bool(v["needs_downed"]):
+			v["downed_done"] = true
+	hud.banner("落下させた！ 今が好機だ", Color(0.85, 0.6, 1.0))
+	_refresh_condition_hud(true)
+	_check_steal_ready()
+
+func _on_boss_electrocuted() -> void:
+	if phase != Phase.BATTLE:
+		return
+	sfx.play("thunder", -1.0, 0.7)
+	_add_shake(0.4)
+	_burst(_burst_sparks, boss.global_position + Vector3(0, 1.6, 0))
+	hud.banner("感電した！ その状態でとどめを刺せ！", Color(0.55, 0.95, 1.0))
+	_refresh_condition_hud(false)
+
+func _on_gravity_flip_started() -> void:
+	player.gravity_flip = true
+	if phase == Phase.BATTLE:
+		hud.banner("重力反転！ 天井が床になる", Color(0.85, 0.6, 1.0))
+		sfx.play("zap", -3.0, 0.5)
+
+func _on_gravity_flip_ended() -> void:
+	player.gravity_flip = false
+
+# ---------------------------------------------------------------- wet ground (Volt III)
+
+func _clear_wet_zone() -> void:
+	if _wet_zone != null and is_instance_valid(_wet_zone):
+		_wet_zone.queue_free()
+	_wet_zone = null
+	_wet_timer = 0.0
+	_wet_respawn = 0.0
+
+## A rain pool appears somewhere fightable. Public: the condition
+## is staged through this in verification, exactly as in play.
+func _spawn_wet_zone(at: Vector3) -> void:
+	_clear_wet_zone()
+	_wet_center = Vector3(at.x, 0.0, at.z)
+	var node := Node3D.new()
+	var disc := MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.top_radius = 2.6
+	cm.bottom_radius = 2.6
+	cm.height = 0.03
+	disc.mesh = cm
+	var m := StandardMaterial3D.new()
+	m.albedo_color = Color(0.35, 0.55, 0.75)
+	m.metallic = 0.85
+	m.roughness = 0.08
+	disc.material_override = m
+	disc.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	node.add_child(disc)
+	var rim := MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = 2.45
+	tm.outer_radius = 2.6
+	tm.rings = 40
+	tm.ring_segments = 6
+	rim.mesh = tm
+	rim.scale.y = 0.1
+	var rmat := StandardMaterial3D.new()
+	rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	rmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	rmat.albedo_color = Color(0.6, 0.85, 1.0, 0.5)
+	rim.material_override = rmat
+	rim.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	rim.position.y = 0.03
+	node.add_child(rim)
+	add_child(node)
+	node.global_position = _wet_center + Vector3(0, 0.09, 0)
+	_wet_zone = node
+	_wet_timer = 11.0
+
+func _update_wet_zone(delta: float) -> void:
+	if phase != Phase.BATTLE or String(spec.get("base_id", "")) != "volt":
+		return
+	if _wet_zone != null and is_instance_valid(_wet_zone):
+		_wet_timer -= delta
+		if _wet_timer <= 0.0:
+			_clear_wet_zone()
+			_wet_respawn = 2.5
+	elif _wet_respawn > 0.0:
+		_wet_respawn -= delta
+		if _wet_respawn <= 0.0 and boss != null and boss.hp > 0.0:
+			var ang := randf() * TAU
+			var at := boss.global_position + Vector3(cos(ang), 0, sin(ang)) * randf_range(2.0, 5.0)
+			at = MeshKit.clamp_to_radius(at, Vector3.ZERO, 12.5)
+			_spawn_wet_zone(at)
+
 # ---------------------------------------------------------------- outcomes
 
 func _progress_summary() -> String:
@@ -1211,17 +1545,44 @@ func _on_boss_died() -> void:
 	var base := String(spec.get("base_id", current_enemy_id))
 	if not fought.has(base):
 		fought.append(base)
-	if steal_ready:
+	# The killing moment decides (proposal ch.03): the highest rank
+	# whose condition bundle is fulfilled RIGHT NOW is granted --
+	# and only that one. The context is captured before anything
+	# else touches the corpse.
+	var ctx := {
+		"airborne_kill": player.is_airborne(),
+		"electrocuted": boss.is_electrocuted(),
+		"flipped": boss.is_flipped(),
+		"exposed": steal_ready,
+	}
+	player.gravity_flip = false
+	var granted: Dictionary = {}
+	for v in variations:
+		if _variation_met(v, ctx):
+			if granted.is_empty() or int(v["rank"]) > int(granted["rank"]):
+				granted = v
+	if not granted.is_empty():
 		phase = Phase.WON
-		player.unlock_skill(spec["skill_id"])
-		_codex_record(spec, true)
-		run_results.append({"name": spec["name"], "skill_name": spec["skill_name"],
-			"outcome": "stolen", "reason": ""})
+		player.unlock_skill(granted["skill_id"])
+		_codex_record_skill(granted["skill_id"], granted["skill_name"], true)
+		var others := PackedStringArray()
+		for v in variations:
+			if v["skill_id"] == granted["skill_id"]:
+				continue
+			if _variation_met(v, ctx):
+				others.append("・ランク%s %s も条件を満たしていたが、最上位優先で今回は奪えない" % [EnemyData.rank_label(int(v["rank"])), v["skill_name"]])
+			else:
+				others.append("・ランク%s %s：%s" % [EnemyData.rank_label(int(v["rank"])), v["skill_name"], _variation_unmet_reason(v, ctx)])
+		run_results.append({"name": spec["name"], "skill_name": granted["skill_name"],
+			"outcome": "stolen",
+			"reason": "他バリエーション：%s" % "／".join(others) if not others.is_empty() else ""})
 		_start_steal_fx(boss.core_world_position())
 		sfx.play("steal", -1.0)
 		hud.banner("スキル奪取！", Color(0.5, 1.0, 0.6))
 		_spawn_dummy()
-		var text := "スキル奪取成功！\n\n%s（ランク%s）を奪った。\n" % [spec["skill_name"], EnemyData.rank_label(spec["skill_rank"])]
+		var text := "スキル奪取成功！\n\n%s（ランク%s）を奪った。\n" % [granted["skill_name"], EnemyData.rank_label(int(granted["rank"]))]
+		if not others.is_empty():
+			text += "\n他のバリエーション：\n%s\n" % "\n".join(others)
 		if last:
 			text += "\n全ての戦いを終えた！ 周回の結果を見よう。"
 		else:
@@ -1231,10 +1592,13 @@ func _on_boss_died() -> void:
 		phase = Phase.MISSED
 		boss.extinguish_core()  # the unclaimed core shatters dark
 		player.input_enabled = false
+		var reasons := PackedStringArray()
+		for v in variations:
+			reasons.append("ランク%s %s：%s" % [EnemyData.rank_label(int(v["rank"])), v["skill_name"], _variation_unmet_reason(v, ctx)])
 		run_results.append({"name": spec["name"], "skill_name": spec["skill_name"],
 			"outcome": "missed",
-			"reason": "条件未達のまま撃破（%s）" % _progress_summary()})
-		var text := "取り逃がし…\n\n条件未達（%s）のまま倒したため、\n%sは失われた。\nアーケード式：この周回では二度と奪えない。\n" % [_progress_summary(), spec["skill_name"]]
+			"reason": "どのバリエーションも未達（%s）" % "／".join(reasons)})
+		var text := "取り逃がし…\n\nどのバリエーションの条件も満たさないまま倒したため、技は全て失われた。\n%s\nアーケード式：この周回では二度と奪えない。\n" % "\n".join(reasons)
 		if last:
 			text += "\n全ての戦いを終えた。周回の結果を見よう。"
 		else:

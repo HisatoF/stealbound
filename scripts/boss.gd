@@ -19,6 +19,13 @@ signal melee_struck(at: Vector3)
 signal charge_started
 signal charge_stopped
 signal rubble_reflected
+signal hit_registered(airborne: bool)  ## a hit landed; airborne = struck from the air
+signal part_broken(part_id: String)
+signal toppled                       ## Gravia: knocked out of the sky by air attacks
+signal electrocuted                  ## Volt: his own strike conducted through wet ground
+signal gravity_flip_warning
+signal gravity_flip_started
+signal gravity_flip_ended
 
 ## Ignis defaults, kept for compatibility with older callers/tests.
 const MAX_HP := 300.0
@@ -31,7 +38,13 @@ const CHARGE_TIME := 1.25
 const STAGGER_COUNTER := 2.0
 const STAGGER_WALL := 0.9
 
-enum State { INACTIVE, CHASE, MELEE_WINDUP, MELEE_STRIKE, TELEGRAPH, CHARGE_WINDUP, CHARGE, STAGGER }
+enum State { INACTIVE, CHASE, MELEE_WINDUP, MELEE_STRIKE, TELEGRAPH, CHARGE_WINDUP, CHARGE, STAGGER, DOWNED }
+
+## Air attacks needed to knock the floating frame out of the sky.
+const TOPPLE_HITS := 5
+const DOWNED_TIME := 4.5
+const FLIP_TIME := 5.0
+const FLIP_INTERVAL := 12.0
 
 var spec: Dictionary = {}
 var enemy_id := "ignis"
@@ -91,6 +104,20 @@ var _stagger_timer := 0.0
 var _after_stagger := "chase"
 var _flash := 0.0
 var _flinch := 0.0
+
+# STEP5: breakable part cores, hit context, and per-boss gimmicks.
+var _parts: Dictionary = {}  ## id -> {hp, max_hp, label, node, mat, broken}
+var _arm_broken := {"arm_r": false, "arm_l": false}
+var _spear_broken := false
+var _ctx_airborne := false  ## set by the attacker just before take_damage
+var _topple_hits := 0
+var _downed_timer := 0.0
+var _electrocuted_t := 0.0
+var _flip_timer := FLIP_INTERVAL
+var _flip_warn_t := 0.0
+var _flip_t := 0.0
+var _slow_t := 0.0
+var _slow_factor := 1.0
 
 # Rig nodes.
 var _rig: Node3D
@@ -244,6 +271,7 @@ func _build_body() -> void:
 	if _core == null:
 		_build_core_sphere()
 	_build_core_fx(core_col, light_col, model_ok)
+	_build_parts(core_col)
 	# Lightning builds crackle: arc emitters on the spear tip and the
 	# core, switched by fight state in _process.
 	_has_spear = String(spec.get("core_id", "")) == "lightning"
@@ -743,9 +771,11 @@ func _regenerate_bolt() -> void:
 ## it SHATTERS. Bright shards burst out of the housing, tumble,
 ## fall and die, and only then does the light fail.
 func _spawn_core_shards() -> void:
-	var at := core_world_position()
-	var col: Color = spec.get("core_color", Color(1.0, 0.35, 0.03))
-	for i in 12:
+	_spawn_shards_at(core_world_position(),
+		spec.get("core_color", Color(1.0, 0.35, 0.03)), 12)
+
+func _spawn_shards_at(at: Vector3, col: Color, count: int) -> void:
+	for i in count:
 		var mi := MeshInstance3D.new()
 		var bm := BoxMesh.new()
 		var s := randf_range(0.07, 0.17)
@@ -876,6 +906,8 @@ func motion_state() -> String:
 			return "charge"
 		State.STAGGER:
 			return "stagger"
+		State.DOWNED:
+			return "downed"
 		State.CHASE:
 			return "walk" if _moving else "idle"
 	return "idle"
@@ -888,6 +920,28 @@ func _physics_process(delta: float) -> void:
 		_apply_flash(false)
 	_flinch = maxf(0.0, _flinch - delta)
 	_melee_cooldown = maxf(0.0, _melee_cooldown - delta)
+	_electrocuted_t = maxf(0.0, _electrocuted_t - delta)
+	_slow_t = maxf(0.0, _slow_t - delta)
+	# Gravity flip (gravity core): while enraged she periodically
+	# warns, then reverses the sky for FLIP_TIME seconds. Warning
+	# and flip progression run even between states; only the
+	# countdown to the next flip needs her active and enraged.
+	if _flip_t > 0.0:
+		_flip_t -= delta
+		if _flip_t <= 0.0:
+			emit_signal("gravity_flip_ended")
+			_flip_timer = FLIP_INTERVAL
+	elif _flip_warn_t > 0.0:
+		_flip_warn_t -= delta
+		if _flip_warn_t <= 0.0:
+			_flip_t = FLIP_TIME
+			emit_signal("gravity_flip_started")
+	elif active and enraged and hp > 0.0 and _state != State.DOWNED \
+			and String(spec.get("core_id", "")) == "gravity":
+		_flip_timer -= delta
+		if _flip_timer <= 0.0:
+			_flip_warn_t = 1.0
+			emit_signal("gravity_flip_warning")
 	if _pillar_timer > 0.0:
 		_pillar_timer -= delta
 		if _pillar_mat != null:
@@ -916,6 +970,8 @@ func _physics_process(delta: float) -> void:
 	to_target.y = 0.0
 	var dist := to_target.length()
 	var speed := _speed_enraged if enraged else _speed
+	if _slow_t > 0.0:
+		speed *= _slow_factor
 
 	match _state:
 		State.CHASE:
@@ -930,7 +986,10 @@ func _physics_process(delta: float) -> void:
 			_clamp_to_arena()
 			if dist <= _melee_range and _melee_cooldown <= 0.0:
 				_melee_chain_left = _melee_chain_e if enraged else _melee_chain_n
-				_melee_use_left_arm = false
+				# A broken arm never strikes: start with the sound one.
+				_melee_use_left_arm = _arm_broken["arm_r"] and not _arm_broken["arm_l"]
+				if _arm_broken["arm_r"] and _arm_broken["arm_l"]:
+					_melee_chain_left = 1  # both cores gone: a single body slam
 				_begin_melee_windup(_melee_windup)
 			if _state == State.CHASE:
 				_skill_timer -= delta
@@ -956,7 +1015,9 @@ func _physics_process(delta: float) -> void:
 			_strike_timer -= delta
 			if _strike_timer <= 0.0:
 				if _melee_chain_left > 0 and dist <= _melee_range + 1.4:
-					_melee_use_left_arm = not _melee_use_left_arm
+					var other_broken: bool = _arm_broken["arm_r"] if _melee_use_left_arm else _arm_broken["arm_l"]
+					if not other_broken:
+						_melee_use_left_arm = not _melee_use_left_arm
 					_begin_melee_windup(_melee_windup_chain)
 				else:
 					_melee_cooldown = _melee_cooldown_t
@@ -984,12 +1045,18 @@ func _physics_process(delta: float) -> void:
 			if not _charge_hit_done and dist <= 1.9:
 				_charge_hit_done = true
 				if target.has_method("take_damage"):
-					target.take_damage(_charge_damage)
+					target.take_damage(_charge_damage * (0.5 if _spear_broken else 1.0))
 				emit_signal("ground_slam", target.global_position)
 			_charge_timer -= delta
 			var flat := Vector3(global_position.x, 0.0, global_position.z)
 			if _charge_timer <= 0.0 or flat.length() >= ARENA_RADIUS - 0.4:
 				_end_charge()
+		State.DOWNED:
+			velocity = Vector3.ZERO
+			_downed_timer -= delta
+			if _downed_timer <= 0.0:
+				_state = State.CHASE
+				_skill_timer = maxf(_skill_timer, 1.2)
 		State.STAGGER:
 			velocity = Vector3.ZERO
 			_stagger_timer -= delta
@@ -1015,7 +1082,10 @@ func _do_melee_strike(dist: float) -> void:
 	emit_signal("melee_struck", hand_pos)
 	if dist <= _melee_range + 0.5:
 		if target.has_method("take_damage"):
-			target.take_damage(_melee_damage)
+			var dmg := _melee_damage
+			if _arm_broken["arm_r"] and _arm_broken["arm_l"]:
+				dmg *= 0.55  # no arms left to swing: the slam is weaker
+			target.take_damage(dmg)
 
 func _clamp_to_arena() -> void:
 	global_position = MeshKit.clamp_to_radius(global_position, Vector3.ZERO, ARENA_RADIUS)
@@ -1260,6 +1330,14 @@ func _process(delta: float) -> void:
 			t_arm_r = Vector3(0.75, 0, -0.3)
 			t_arm_l = Vector3(0.75, 0, 0.3)
 			blend = 10.0
+		"downed":
+			# Knocked out of the sky: slumped on the ground, wide open.
+			t_rig_y = -0.72
+			t_head.x = 0.55
+			t_body.x = 0.3
+			t_arm_r = Vector3(0.8, 0, -0.55)
+			t_arm_l = Vector3(0.8, 0, 0.55)
+			blend = 8.0
 		"dead":
 			t_arm_r = Vector3(0.85, 0, -0.4)
 			t_arm_l = Vector3(0.85, 0, 0.4)
@@ -1271,8 +1349,17 @@ func _process(delta: float) -> void:
 		t_body.x -= 0.07 * f  # a colossus barely flinches
 		t_head.x += 0.08 * f
 
+	if _flip_t > 0.0:
+		t_rig_y += 1.1  # during her gravity flip she rides the reversed sky
+	if state != "dead":
+		# A destroyed arm core leaves the arm hanging dead.
+		if _arm_broken["arm_r"]:
+			t_arm_r = Vector3(0.85, 0, -0.35)
+		if _arm_broken["arm_l"]:
+			t_arm_l = Vector3(0.85, 0, 0.35)
+
 	if _arc_tip != null:
-		_arc_tip.emitting = state == "charge" or state == "charge_windup" or state == "cast"
+		_arc_tip.emitting = (state == "charge" or state == "charge_windup" or state == "cast") and not _spear_broken
 		_arc_core.emitting = enraged or state == "cast" or state == "charge_windup"
 
 	var w := clampf(delta * blend, 0.0, 1.0)
@@ -1292,13 +1379,163 @@ func _process(delta: float) -> void:
 	hc.a = halo_a + 0.08 * sin(_time * 2.2)
 	hm.albedo_color = hc
 
+# ---------------------------------------------------------------- parts (STEP5)
+
+## Breakable part cores (proposal ch.04 装甲・弱点 / ch.06): a
+## glowing core rides each arm pivot (and the spear tip for the
+## lightning knight). The player damages a part by standing closer
+## to it than to the body's centre and striking -- position IS the
+## targeting. A broken arm hangs limp and stops striking; a broken
+## spear halves the charge and kills the arcs.
+func _build_parts(core_col: Color) -> void:
+	for p in spec.get("parts", []):
+		var attach := String(p["attach"])
+		var pivot: Node3D = null
+		var pos := Vector3(0, -1.5, -0.38)
+		var radius := 0.30
+		if attach == "arm_r":
+			pivot = _arm_r
+		elif attach == "arm_l":
+			pivot = _arm_l
+		elif attach == "spear":
+			pivot = _arm_r
+			pos = Vector3(0, -2.42, -0.05)
+			radius = 0.20
+		if pivot == null:
+			continue
+		var mat := StandardMaterial3D.new()
+		mat.albedo_color = core_col
+		mat.emission_enabled = true
+		mat.emission = core_col
+		mat.emission_energy_multiplier = 2.6
+		var mi := MeshInstance3D.new()
+		var sm := SphereMesh.new()
+		sm.radius = radius
+		sm.height = radius * 2.0
+		mi.mesh = sm
+		mi.material_override = mat
+		mi.position = pos
+		pivot.add_child(mi)
+		# A dark housing cup behind the core so it reads as set in.
+		var cup := MeshInstance3D.new()
+		var cm := SphereMesh.new()
+		cm.radius = radius * 1.25
+		cm.height = radius * 2.5
+		cup.mesh = cm
+		cup.material_override = MeshKit.std_mat(Color(0.10, 0.10, 0.13), 0.6)
+		cup.position = pos + Vector3(0, 0, 0.10)
+		pivot.add_child(cup)
+		_parts[String(p["id"])] = {"hp": float(p["hp"]), "max_hp": float(p["hp"]),
+			"label": String(p["label"]), "node": mi, "mat": mat, "broken": false}
+
+## World positions of the parts that can still be hit.
+func part_positions() -> Dictionary:
+	var out := {}
+	for pid in _parts:
+		var e: Dictionary = _parts[pid]
+		if not bool(e["broken"]):
+			out[pid] = (e["node"] as Node3D).global_position
+	return out
+
+func part_hp(part_id: String) -> float:
+	return float(_parts[part_id]["hp"]) if _parts.has(part_id) else 0.0
+
+func part_is_broken(part_id: String) -> bool:
+	return bool(_parts[part_id]["broken"]) if _parts.has(part_id) else false
+
+func damage_part(part_id: String, amount: float) -> void:
+	if not _parts.has(part_id) or hp <= 0.0:
+		return
+	var e: Dictionary = _parts[part_id]
+	if bool(e["broken"]):
+		return
+	emit_signal("hit_registered", _ctx_airborne)
+	_ctx_airborne = false
+	e["hp"] = maxf(0.0, float(e["hp"]) - amount)
+	_parts[part_id] = e
+	var mat := e["mat"] as StandardMaterial3D
+	if float(e["hp"]) <= 0.0:
+		e["broken"] = true
+		_parts[part_id] = e
+		mat.emission_energy_multiplier = 0.05
+		mat.albedo_color = Color(0.08, 0.08, 0.1)
+		_spawn_shards_at((e["node"] as Node3D).global_position,
+			spec.get("core_color", Color(1.0, 0.35, 0.03)), 7)
+		if part_id == "arm_r" or part_id == "arm_l":
+			_arm_broken[part_id] = true
+		elif part_id == "spear":
+			_spear_broken = true
+			if _arc_tip != null:
+				_arc_tip.emitting = false
+		emit_signal("part_broken", part_id)
+	else:
+		# The part core flickers harder as it cracks.
+		mat.emission_energy_multiplier = 2.6 + 2.2 * (1.0 - float(e["hp"]) / float(e["max_hp"]))
+
+## The attacker declares the context of the next hit (from the air
+## or not) immediately before damaging; take_damage reports it.
+func set_hit_context(airborne: bool) -> void:
+	_ctx_airborne = airborne
+
+## Anti-gravity field and similar: a timed speed multiplier.
+func apply_slow(factor: float, dur: float) -> void:
+	_slow_factor = factor
+	_slow_t = maxf(_slow_t, dur)
+
+func is_electrocuted() -> bool:
+	return _electrocuted_t > 0.0
+
+func is_flipped() -> bool:
+	return _flip_t > 0.0
+
+func is_downed() -> bool:
+	return _state == State.DOWNED
+
+## Volt, staged by main: his own lightning, conducted through the
+## wet ground, wrecks him -- heavy damage and a long stagger with
+## the electrocuted flag up (his rank III finishing window).
+func electrocute() -> void:
+	if hp <= 0.0 or _electrocuted_t > 0.0:
+		return
+	_electrocuted_t = 3.5
+	emit_signal("electrocuted")
+	_enter_stagger(3.5)
+	take_damage(30.0)
+
+## Test/screenshot hook: start the gravity flip now.
+func debug_start_flip() -> void:
+	if _flip_t <= 0.0 and _flip_warn_t <= 0.0:
+		_flip_warn_t = 0.6
+		emit_signal("gravity_flip_warning")
+
+func _enter_downed() -> void:
+	_state = State.DOWNED
+	_downed_timer = DOWNED_TIME
+	_lane.visible = false
+	_hide_telegraph_only()
+	emit_signal("toppled")
+
+func _hide_telegraph_only() -> void:
+	_telegraph_ring.visible = false
+	_telegraph_inner.visible = false
+	_telegraph_edge.visible = false
+
 # ---------------------------------------------------------------- damage
 
 func take_damage(amount: float) -> void:
 	if hp <= 0.0:
 		return
-	if _state == State.STAGGER:
-		amount *= 1.3  # punish window while staggered
+	var airborne_hit := _ctx_airborne
+	_ctx_airborne = false
+	emit_signal("hit_registered", airborne_hit)
+	if _state == State.STAGGER or _state == State.DOWNED:
+		amount *= 1.3  # punish window while staggered / downed
+	if _hover and airborne_hit and _state != State.DOWNED:
+		# Air attacks knock the floating frame out of the sky.
+		_topple_hits += 1
+		if _topple_hits >= TOPPLE_HITS:
+			_topple_hits = 0
+			_enter_downed()
 	hp = maxf(0.0, hp - amount)
 	emit_signal("hp_changed", hp, max_hp)
 	_flash = 0.08

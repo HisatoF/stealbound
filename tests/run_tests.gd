@@ -167,41 +167,42 @@ func _run() -> void:
 	var volt_spec := EnemyData.enemy_spec("volt")
 	_check(volt_spec["core_id"] == "lightning", "volt uses the lightning core")
 	_check(int(volt_spec["rank"]) == 2, "volt is rank II")
-	_check((volt_spec["conditions"] as Array).size() == 2, "volt has two condition layers")
+	_check((volt_spec["conditions"] as Array).size() == 1, "volt rank I has one condition layer (the charge counter)")
 	_check(volt_spec["frame_id"] == EnemyData.enemy_spec("ignis")["frame_id"], "volt shares the colossus frame with ignis")
-	_check(EnemyData.enemy_spec("ignis_ii")["skill_id"] == "flame_dash_2", "ignis II grants the rank II flame dash")
+	_check(EnemyData.variations_for("ignis").size() == 4, "ignis offers four variations (proposal ch.03)")
+	_check(EnemyData.variations_for("volt").size() == 3, "volt offers three variations")
+	_check(EnemyData.variations_for("gravia").size() == 3, "gravia offers three variations")
+	_check(EnemyData.enemy_spec("ignis_ii")["skill_id"] == "flame_dash", "every ignis encounter headlines its rank I skill")
 	var combo := Boss.new()
 	combo.spec = EnemyData.compose("knight", "flame", "siege", 1)
 	add_child(combo)
 	_check(combo.max_hp > 0.0, "arbitrary part combination builds a boss")
 	combo.queue_free()
 
-	# ---- 10. volt: full steal path (strikes x2 + counter x1)
+	# ---- 10. volt: rank I steal path (charge counter x3, proposal ch.06)
 	var main8 := await _fresh_main()
 	main8.debug_start_battle("volt", ["flame_dash"])
 	_check(main8.boss.enemy_id == "volt", "debug jump sets up volt")
 	main8.start_battle()
 	main8.boss._skill_timer = 99999.0
 	main8.boss._melee_cooldown = 99999.0
-	for i in 2:
-		main8.player.global_position = main8.boss.global_position + Vector3(3, 0.1, 0)
-		main8.boss._begin_telegraph()
-		main8.player.try_dodge()
-		main8.boss._fire_skill()
-		await _wait_frames(2)
-	_check(not main8.steal_ready, "strikes alone do not complete volt's layers")
-	main8.player.global_position = main8.boss.global_position + Vector3(10, 0.1, 0)
-	main8.boss._begin_charge()
-	await _wait_frames(60)
-	_check(main8.boss.motion_state() == "charge", "volt enters the charge")
-	main8.boss.take_damage(5.0)
+	main8.player.global_position = main8.boss.global_position + Vector3(3, 0.1, 0)
+	main8.boss._begin_telegraph()
+	main8.player.try_dodge()
+	main8.boss._fire_skill()
+	await _wait_frames(2)
+	_check(not main8.steal_ready, "strikes alone do not complete volt's rank I (counter only)")
+	_check(int(main8.variations[0]["layers"][0]["count"]) == 0, "a strike dodge does not feed the counter layer")
+	await _counter_charge_once(main8)
 	_check(main8.boss.motion_state() == "stagger", "a hit during the charge stops it (stagger)")
-	_check(main8.steal_ready, "counter fills the last layer: steal ready")
+	await _counter_charge_once(main8)
+	await _counter_charge_once(main8)
+	_check(main8.steal_ready, "three counters expose the core: steal ready")
 	main8.boss.take_damage(99999.0)
 	_check(main8.phase == StealMain.Phase.WON, "volt killed while ready -> WON")
-	_check(main8.player.has_skill and "lightning_dash" in main8.player.skill_ids, "lightning dash stolen")
+	_check(main8.player.has_skill and "lightning_lance" in main8.player.skill_ids, "lightning lance stolen (volt rank I)")
 	main8.player.try_skill()
-	_check(main8.player._skill_cooldown > 0.0, "lightning dash activates")
+	_check(main8.player._skill_cooldown > 0.0, "lightning lance activates")
 	main8.queue_free()
 
 	# ---- 11. volt missed: killed without the counter -> lost
@@ -210,32 +211,41 @@ func _run() -> void:
 	main9.start_battle()
 	main9.boss.take_damage(99999.0)
 	_check(main9.phase == StealMain.Phase.MISSED, "volt killed without conditions -> MISSED")
-	_check("lightning_dash" not in main9.player.skill_ids, "lightning dash is lost for the run")
+	_check("lightning_lance" not in main9.player.skill_ids, "lightning lance is lost for the run")
 	main9.queue_free()
 
-	# ---- 12. ignis II: rank II needs BOTH layers
+	# ---- 12. ignis II: rank II = break BOTH arm cores (proposal ch.06)
 	var main10 := await _fresh_main()
 	main10.debug_start_battle("ignis_ii")
 	_check(main10.boss.enemy_id == "ignis_ii", "debug jump sets up ignis II")
 	main10.start_battle()
 	main10.boss._skill_timer = 99999.0
 	main10.boss._melee_cooldown = 99999.0
-	for i in 3:
-		main10.player.global_position = main10.boss.global_position + Vector3(3, 0.1, 0)
-		main10.boss._begin_telegraph()
-		main10.player.try_dodge()
-		main10.boss._fire_skill()
-		await _wait_frames(2)
-	_check(not main10.steal_ready, "pillar layer alone is not enough at rank II")
-	for i in 2:
-		main10.player.global_position = main10.boss.global_position + Vector3(2.5, 0.1, 0)
-		main10.player.try_dodge()
-		main10._on_boss_melee_struck(main10.boss.global_position)
-		await _wait_frames(60)  # outlast the dodge cooldown even through slow motion
-	_check(main10.steal_ready, "melee layer completes ignis II: steal ready")
+	main10.boss.set_process(false)  # freeze the pose: a geometry lab
+	main10.boss.set_physics_process(false)
+	# The right arm core, broken by real positioned player attacks:
+	# stand nearer the part than the body's centre and swing.
+	var hp_r0: float = main10.boss.part_hp("arm_r")
+	for i in 12:
+		if main10.boss.part_is_broken("arm_r"):
+			break
+		var pp: Vector3 = main10.boss.part_positions()["arm_r"]
+		var away: Vector3 = pp - main10.boss.global_position
+		away.y = 0.0
+		main10.player.global_position = pp + away.normalized() * 1.1 + Vector3(0, 0.1, 0)
+		main10.player._face_towards(main10.boss.global_position - main10.player.global_position)
+		main10.player.try_attack()
+		await _wait_frames(30)
+	_check(main10.boss.part_hp("arm_r") < hp_r0, "positioned attacks damage the arm core, not the body")
+	_check(main10.boss.part_is_broken("arm_r"), "right arm core breaks under focused attacks")
+	_check(int(main10.variations[1]["parts_broken"]) == 1, "the break feeds the rank II variation")
+	main10.boss.damage_part("arm_l", 9999.0)
+	_check(main10.boss.part_is_broken("arm_l"), "left arm core breaks too")
+	_check(not main10.steal_ready, "core exposure is rank I only: parts alone do not expose it")
 	main10.boss.take_damage(99999.0)
-	_check(main10.phase == StealMain.Phase.WON, "ignis II killed while ready -> WON")
-	_check("flame_dash_2" in main10.player.skill_ids, "rank II flame dash stolen")
+	_check(main10.phase == StealMain.Phase.WON, "ignis II killed with both cores broken -> WON")
+	_check("flame_dash_2" in main10.player.skill_ids, "rank II flame dash stolen via part breaks")
+	_check("flame_dash" not in main10.player.skill_ids, "only ONE skill per fight: rank I is not also granted")
 	main10.queue_free()
 
 	# ---- 13. a full branching run: map -> 3 battles -> summary + codex
@@ -271,14 +281,15 @@ func _run() -> void:
 	main11.start_battle()
 	main11.boss._skill_timer = 99999.0
 	main11.boss._melee_cooldown = 99999.0
-	for i in 3:
-		await _just_dodge_once(main11)
-	_check(not main11.steal_ready, "volt II strikes alone do not complete the layers")
+	for i in 2:
+		await _counter_charge_once(main11)
+	_check(not main11.steal_ready, "two counters are not enough for volt rank I")
 	await _counter_charge_once(main11)
-	_check(main11.steal_ready, "volt II counter completes the layers")
+	_check(main11.steal_ready, "the third counter completes volt rank I")
 	main11.boss.take_damage(99999.0)
 	_check(main11.phase == StealMain.Phase.WON, "final battle won")
 	_check(main11.player.skill_ids.size() == 3, "three skills held by run end")
+	_check("lightning_lance" in main11.player.skill_ids, "the run's third steal is the lightning lance")
 	main11.advance_run()
 	_check(main11.phase == StealMain.Phase.RUN_END, "run ends on the summary")
 	_check(main11.run_results.size() == 3, "summary records all three battles")
@@ -471,6 +482,236 @@ func _run() -> void:
 	_check("flame_dash" in main16.player.skill_ids, "stolen skills survive a death")
 	main16.queue_free()
 
+	# ---- 20. STEP5: jump and air attacks
+	var main17 := await _fresh_main()
+	main17.debug_start_battle("ignis")
+	main17.start_battle()
+	main17.boss._skill_timer = 99999.0
+	main17.boss._melee_cooldown = 99999.0
+	main17.player.global_position = main17.boss.global_position + Vector3(0, 0.1, 2.0)
+	var guard0 := 0
+	while not main17.player.is_on_floor() and guard0 < 60:
+		await _wait_frames(2)
+		guard0 += 2
+	main17.player.try_jump()
+	await _wait_frames(8)
+	_check(main17.player.is_airborne(), "jump leaves the ground")
+	_check(main17.player.motion_state() == "air", "motion state is air while airborne")
+	var air_hp0: float = main17.boss.hp
+	main17.player.try_attack()
+	await _wait_frames(16)
+	_check(main17.boss.hp < air_hp0, "an air attack damages the boss")
+	var guard20 := 0
+	while main17.player.is_airborne() and guard20 < 90:
+		await _wait_frames(2)
+		guard20 += 2
+	_check(not main17.player.is_airborne(), "the player lands again")
+	main17.queue_free()
+
+	# ---- 21. STEP5 ignis III: air hits count only while exposed; air finish
+	var main18 := await _fresh_main()
+	main18.debug_start_battle("ignis")
+	main18.start_battle()
+	main18.boss._skill_timer = 99999.0
+	main18.boss._melee_cooldown = 99999.0
+	await _air_hit_once(main18)
+	_check(int(main18.variations[2]["air_count"]) == 0, "air hits before exposure do not count for rank III")
+	main18.boss._skill_timer = 99999.0
+	main18.boss._melee_cooldown = 99999.0
+	for i in 3:
+		await _just_dodge_once(main18)
+	_check(main18.steal_ready, "exposure reached for the rank III setup")
+	main18.boss._skill_timer = 99999.0
+	main18.boss._melee_cooldown = 99999.0
+	for i in 5:
+		await _air_hit_once(main18)
+	_check(int(main18.variations[2]["air_count"]) == 5, "five air hits land while the core is exposed")
+	main18.boss.take_damage(main18.boss.hp - 8.0)
+	await _air_kill(main18)
+	_check(main18.phase == StealMain.Phase.WON, "air finish with rank III met -> WON")
+	_check("brand_flare" in main18.player.skill_ids, "brand flare stolen (ignis rank III)")
+	_check("flame_dash" not in main18.player.skill_ids, "rank I is not also granted: one skill per fight")
+	main18.queue_free()
+
+	# ---- 22. STEP5 ignis IV: all lower components + hit limit -> the form
+	var main19 := await _fresh_main()
+	main19.debug_start_battle("ignis")
+	main19.start_battle()
+	for i in 3:
+		await _just_dodge_once(main19)
+	main19.boss._skill_timer = 99999.0
+	main19.boss._melee_cooldown = 99999.0
+	main19.boss.damage_part("arm_r", 9999.0)
+	main19.boss.damage_part("arm_l", 9999.0)
+	for i in 5:
+		await _air_hit_once(main19)
+	_check(main19.player_hits <= 3, "rank IV setup stayed within the hit limit (hits %d)" % main19.player_hits)
+	main19.boss.take_damage(main19.boss.hp - 8.0)
+	await _air_kill(main19)
+	_check("ignis_form" in main19.player.skill_ids, "ignis form stolen (rank IV outranks III)")
+	_check("brand_flare" not in main19.player.skill_ids, "rank III is not also granted")
+	main19.queue_free()
+
+	# ---- 23. STEP5 ignis IV gate: a 4th hit taken forfeits the form
+	var main20 := await _fresh_main()
+	main20.debug_start_battle("ignis")
+	main20.start_battle()
+	for i in 3:
+		await _just_dodge_once(main20)
+	main20.boss._skill_timer = 99999.0
+	main20.boss._melee_cooldown = 99999.0
+	main20.boss.damage_part("arm_r", 9999.0)
+	main20.boss.damage_part("arm_l", 9999.0)
+	for i in 5:
+		await _air_hit_once(main20)
+	for i in 4:
+		main20.player.take_damage(1.0)
+		await _wait_frames(20)
+	_check(main20.player_hits == 4, "four real hits are counted against rank IV")
+	main20.boss.take_damage(main20.boss.hp - 8.0)
+	await _air_kill(main20)
+	_check("ignis_form" not in main20.player.skill_ids, "the form is forfeited after a 4th hit")
+	_check("brand_flare" in main20.player.skill_ids, "the kill falls back to rank III")
+	main20.queue_free()
+
+	# ---- 24. STEP5 declaration: set, toggle off, detailed display
+	var main21 := await _fresh_main()
+	main21.debug_start_battle("volt")
+	main21.set_declaration(2)
+	_check(main21.declared_rank == 2, "declaration sets the target rank")
+	_check(main21.hud._condition_label.text.contains("宣言中"), "the declared variation shows the detailed breakdown")
+	main21.set_declaration(2)
+	_check(main21.declared_rank == 0, "declaring the same rank again withdraws it")
+	main21.set_declaration(3)
+	_check(main21.declared_rank == 3, "another rank can be declared instead")
+	main21.queue_free()
+
+	# ---- 25. STEP5 synergy: brand, then detonate with lightning
+	var main22 := await _fresh_main()
+	main22.debug_start_battle("ignis", ["brand_flare", "lightning_lance"])
+	main22.start_battle()
+	main22.boss._skill_timer = 99999.0
+	main22.boss._melee_cooldown = 99999.0
+	main22.player.global_position = main22.boss.global_position + Vector3(3.5, 0.1, 0)
+	main22.player._face_towards(main22.boss.global_position - main22.player.global_position)
+	main22.player.try_skill_slot(0)
+	await _wait_frames(40)
+	_check(main22.player.is_branded(main22.boss), "brand flare brands the boss it cuts through")
+	var brand_hp: float = main22.boss.hp
+	await _wait_frames(70)  # lance cooldown from the brand dash
+	main22.player.global_position = main22.boss.global_position + Vector3(3.5, 0.1, 0)
+	main22.player._face_towards(main22.boss.global_position - main22.player.global_position)
+	main22.player.try_skill_slot(1)
+	await _wait_frames(40)
+	_check(not main22.player.is_branded(main22.boss), "a lightning skill detonates the brand")
+	_check(brand_hp - main22.boss.hp >= 60.0, "detonation adds burst damage on top of the lance (%.0f)" % (brand_hp - main22.boss.hp))
+	main22.queue_free()
+
+	# ---- 26. STEP5 volt II: break the spear tip
+	var main23 := await _fresh_main()
+	main23.debug_start_battle("volt")
+	main23.start_battle()
+	main23.boss.damage_part("spear", 9999.0)
+	_check(main23.boss.part_is_broken("spear"), "the spear tip core breaks")
+	main23.boss.take_damage(99999.0)
+	_check(main23.phase == StealMain.Phase.WON, "volt killed with the spear broken -> WON")
+	_check("lightning_step" in main23.player.skill_ids, "lightning step stolen (volt rank II)")
+	main23.queue_free()
+
+	# ---- 27. STEP5 volt III: conduct his own strike through the wet ground
+	var main24 := await _fresh_main()
+	main24.debug_start_battle("volt")
+	main24.start_battle()
+	main24.boss._skill_timer = 99999.0
+	main24.boss._melee_cooldown = 99999.0
+	main24._spawn_wet_zone(main24.boss.global_position)
+	main24.player.global_position = main24.boss.global_position + Vector3(1.0, 0.1, 0)
+	main24.boss._begin_telegraph()
+	main24.boss._fire_skill()
+	await _wait_frames(4)
+	_check(main24.boss.is_electrocuted(), "the strike in the pool electrocutes volt himself")
+	main24.boss.take_damage(99999.0)
+	_check(main24.phase == StealMain.Phase.WON, "killed while electrocuted -> WON")
+	_check("storm_judgment" in main24.player.skill_ids, "storm judgment stolen (volt rank III)")
+	main24.queue_free()
+
+	# ---- 28. STEP5 gravia II: air hits knock her down, then kill
+	var main25 := await _fresh_main()
+	main25.debug_start_battle("gravia")
+	main25.start_battle()
+	main25.boss._skill_timer = 99999.0
+	main25.boss._melee_cooldown = 99999.0
+	main25.boss.set_process(false)  # hold her in place: an air-hit lab
+	main25.boss.set_physics_process(false)
+	for i in 5:
+		await _air_hit_once(main25)
+	_check(main25.boss.is_downed(), "five air hits knock gravia out of the sky")
+	_check(bool(main25.variations[1].get("downed_done", false)), "the topple feeds the rank II variation")
+	main25.boss.take_damage(99999.0)
+	_check(main25.phase == StealMain.Phase.WON, "gravia killed after the topple -> WON")
+	_check("anti_gravity_field" in main25.player.skill_ids, "anti-gravity field stolen (gravia rank II)")
+	main25.queue_free()
+
+	# ---- 29. STEP5 gravia III: kill from the ceiling during her flip
+	var main26 := await _fresh_main()
+	main26.debug_start_battle("gravia")
+	main26.start_battle()
+	main26.boss._skill_timer = 99999.0
+	main26.boss._melee_cooldown = 99999.0
+	main26.boss.debug_start_flip()
+	var guard29 := 0
+	while not main26.boss.is_flipped() and guard29 < 150:
+		await _wait_frames(2)
+		guard29 += 2
+	_check(main26.boss.is_flipped(), "gravia's gravity flip begins")
+	_check(main26.player.gravity_flip, "the flip reaches the player")
+	guard29 = 0
+	while main26.player.global_position.y < 2.5 and guard29 < 150:
+		await _wait_frames(2)
+		guard29 += 2
+	_check(main26.player.global_position.y >= 2.5, "the player is carried to the ceiling side")
+	main26.boss.take_damage(99999.0)
+	_check(main26.phase == StealMain.Phase.WON, "killed during the flip -> WON")
+	_check("heaven_drop" in main26.player.skill_ids, "heaven drop stolen (gravia rank III)")
+	main26.queue_free()
+
+	# ---- 30. STEP5 priority: rank I + II both met -> II wins
+	var main27 := await _fresh_main()
+	main27.debug_start_battle("ignis")
+	main27.start_battle()
+	for i in 3:
+		await _just_dodge_once(main27)
+	main27.boss.damage_part("arm_r", 9999.0)
+	main27.boss.damage_part("arm_l", 9999.0)
+	main27.boss.take_damage(99999.0)
+	_check(main27.phase == StealMain.Phase.WON, "ignis killed with I and II met -> WON")
+	_check("flame_dash_2" in main27.player.skill_ids, "the higher rank wins (II over I)")
+	_check("flame_dash" not in main27.player.skill_ids, "the lower rank is not also granted")
+	main27.queue_free()
+
+	# ---- 31. STEP5 ignis form: activation, power, pillar recast, expiry
+	var main28 := await _fresh_main()
+	main28.debug_start_battle("ignis", ["ignis_form"])
+	main28.start_battle()
+	main28.boss._skill_timer = 99999.0
+	main28.boss._melee_cooldown = 99999.0
+	main28.player.try_skill_slot(0)
+	_check(main28.player.is_formed(), "ignis form activates")
+	main28.player.global_position = main28.boss.global_position + Vector3(0, 0.1, 2.0)
+	var form_hp0: float = main28.boss.hp
+	main28.player.try_attack()
+	await _wait_frames(16)
+	_check(form_hp0 - main28.boss.hp >= 20.0, "formed combo hits far harder (%.0f)" % (form_hp0 - main28.boss.hp))
+	await _wait_frames(80)  # form recast cooldown
+	var pillar_hp0: float = main28.boss.hp
+	main28.player.try_skill_slot(0)
+	await _wait_frames(50)
+	_check(main28.boss.hp < pillar_hp0, "recasting while formed calls the flame pillar")
+	main28.player._form_t = 0.05
+	await _wait_frames(15)
+	_check(not main28.player.is_formed(), "the form expires")
+	main28.queue_free()
+
 	print("RESULT: passes=%d failures=%d" % [_passes, _failures])
 	get_tree().quit(1 if _failures > 0 else 0)
 
@@ -526,3 +767,36 @@ func _reflect_once(m: StealMain) -> void:
 		await _wait_frames(2)
 		guard += 2
 	await _wait_frames(30)  # let the combo finish before the next throw
+
+## One air attack against the boss: step in south of her, jump,
+## swing at the rise, and wait to land before the next one.
+func _air_hit_once(m: StealMain) -> void:
+	m.player.hp = m.player.max_hp
+	m.player.global_position = m.boss.global_position + Vector3(0, 0.1, 2.0)
+	var g := 0
+	while not m.player.is_on_floor() and g < 60:
+		await _wait_frames(2)
+		g += 2
+	m.player.try_jump()
+	await _wait_frames(6)
+	m.player.try_attack()
+	await _wait_frames(16)
+	var guard := 0
+	while m.player.is_airborne() and guard < 90:
+		await _wait_frames(2)
+		guard += 2
+	await _wait_frames(20)  # attack-end cooldown
+
+## The airborne killing blow: the boss is already at death's door;
+## jump beside her and finish her from the air.
+func _air_kill(m: StealMain) -> void:
+	m.player.hp = m.player.max_hp
+	m.player.global_position = m.boss.global_position + Vector3(0, 0.1, 2.0)
+	var g := 0
+	while not m.player.is_on_floor() and g < 60:
+		await _wait_frames(2)
+		g += 2
+	m.player.try_jump()
+	await _wait_frames(6)
+	m.player.try_attack()
+	await _wait_frames(20)
