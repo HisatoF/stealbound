@@ -123,6 +123,7 @@ var _coyote := 0.0  ## grace window after leaving the ground
 var _dash_element := ""
 var _brands: Dictionary = {}  ## instance_id -> {node, visual, t}
 var _form_t := 0.0
+var _form_cast_alt := false  ## v15: form recasts alternate pillar / breath
 var _form_aura: GPUParticles3D
 var _fields: Array = []  ## [{node, t, tick, spec}]
 var _drop_phase := ""  ## "" / "rise" / "slam"
@@ -971,7 +972,15 @@ func _start_dash(skill_id: String) -> void:
 			_skill_cooldown = float(sp["cooldown"])
 			_combo_stage = 0
 			if _form_t > 0.0:
-				_cast_form_pillar(sp)
+				# The form fights like the colossus (proposal ch.05):
+				# its recasts alternate the flame pillar and the
+				# flame BREATH the boss itself gained -- the stolen
+				# style, mirrored.
+				if _form_cast_alt:
+					_cast_form_breath(sp)
+				else:
+					_cast_form_pillar(sp)
+				_form_cast_alt = not _form_cast_alt
 			else:
 				_form_t = FORM_TIME
 				_form_aura.emitting = true
@@ -1086,6 +1095,50 @@ func _cast_form_pillar(sp: Dictionary) -> void:
 		var tw2 := create_tween()
 		tw2.tween_interval(0.4)
 		tw2.tween_callback(func() -> void: pil.queue_free()))
+
+## Ignis Form breath (v15): the colossus's other mouth technique --
+## a fan of flame along the facing, the mirror of the boss's own
+## breath. Same damage class as the form pillar; the difference is
+## the shape (a lane you aim, not a circle you call down).
+func _cast_form_breath(sp: Dictionary) -> void:
+	var fwd := -global_transform.basis.z
+	fwd.y = 0.0
+	if fwd.length() < 0.05:
+		fwd = Vector3(0, 0, -1)
+	fwd = fwd.normalized()
+	var col: Color = sp["color"]
+	var fan := MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.top_radius = 2.2
+	cm.bottom_radius = 2.9
+	cm.height = 7.0
+	fan.mesh = cm
+	var fm := StandardMaterial3D.new()
+	fm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	fm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	fm.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	fm.albedo_color = Color(col.r, col.g, col.b, 0.5)
+	fm.emission_enabled = true
+	fm.emission = col
+	fm.emission_energy_multiplier = 3.0
+	fan.material_override = fm
+	fan.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	get_parent().add_child(fan)
+	var mid := global_position + fwd * 4.25
+	fan.global_position = mid + Vector3(0, 2.2, 0)
+	fan.rotation.y = atan2(fwd.x, fwd.z)
+	fan.scale = Vector3(0.8, 0.62, 1.85)
+	for node in get_tree().get_nodes_in_group("hostile"):
+		if not is_instance_valid(node):
+			continue
+		var to: Vector3 = (node as Node3D).global_position - global_position
+		to.y = 0.0
+		if to.length() <= 8.8 and to.length() > 0.1 and fwd.dot(to.normalized()) >= 0.8:
+			_damage_enemy(node, 34.0, "fire")
+	emit_signal("hit_connected", mid + Vector3(0, 1.5, 0), true)
+	var tw := create_tween()
+	tw.tween_interval(0.38)
+	tw.tween_callback(func() -> void: fan.queue_free())
 
 ## Lightning Step: a blink along the facing, striking both ends.
 func _cast_lightning_step(sp: Dictionary) -> void:
@@ -1802,6 +1855,7 @@ func reset_full() -> void:
 	gravity_flip = false
 	_on_ceiling = false
 	_drop_phase = ""
+	_form_cast_alt = false
 	_end_form()
 	for id in _brands.keys():
 		_detonate_brand(_brands[id]["node"], true)

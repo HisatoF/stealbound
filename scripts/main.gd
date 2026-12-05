@@ -86,6 +86,8 @@ var _trauma := 0.0
 var _ts_until := 0  ## msec until Engine.time_scale restores
 var _debug_charge := false  ## ?charge=1: force boss charges for screenshots
 var _debug_charge_t := 0.0
+var _debug_special := ""  ## ?special=<kind>: loop a v15 enemy attack for screenshots
+var _debug_special_t := 0.0
 var _debug_stealfx := false  ## ?stealfx=1: loop the steal stream for screenshots
 var _debug_stealfx_t := 0.0
 var _debug_closeup := false  ## ?closeup=1: park the camera on the hero
@@ -235,6 +237,8 @@ func _apply_debug_params() -> void:
 		start_battle()
 	if qs.contains("charge=1"):
 		_debug_charge = true
+	if qs.contains("special="):
+		_debug_special = String(qs.split("special=")[1].split("&")[0])
 	if qs.contains("expose=1") and phase == Phase.BATTLE:
 		# Screenshot shortcut: fill every layer so the core exposes.
 		for l in layers:
@@ -268,6 +272,37 @@ func _debug_guide_demo() -> void:
 	if boss.motion_state() != "cast":
 		boss._begin_telegraph()
 	boss._telegraph_timer = boss._telegraph_duration * 0.35
+
+## One loop of the v15 special demo (?special=<kind>): park the
+## hero at the range the move is about, then fire it. Screenshot
+## and real-input verification only -- never a gameplay path.
+func _debug_run_special() -> void:
+	var bp := boss.global_position
+	match _debug_special:
+		"breath":
+			player.global_position = bp + Vector3(7.0, 0.1, 0.0)
+			boss.debug_special("breath")
+		"leap":
+			player.global_position = bp + Vector3(7.0, 0.1, 0.0)
+			boss.debug_special("leap")
+		"pull":
+			player.global_position = bp + Vector3(5.0, 0.1, 0.0)
+			boss.debug_special("pull")
+		"heavy", "scatter", "rain":
+			player.global_position = bp + Vector3(6.0, 0.1, 0.0)
+			boss.debug_throw_variant(_debug_special)
+		"feint_delay", "feint_cancel":
+			player.global_position = bp + Vector3(10.0, 0.1, 0.0)
+			boss.debug_force_feint("delay" if _debug_special == "feint_delay" else "cancel")
+			boss._begin_charge(true)
+		"sweep":
+			player.global_position = bp + Vector3(3.6, 0.1, 0.0)
+			boss._melee_kinds = ["sweep"]
+			boss._begin_melee_windup(0.85)
+		"double":
+			player.global_position = bp + Vector3(3.4, 0.1, 0.0)
+			boss._melee_kinds = ["double"]
+			boss._begin_melee_windup(0.85)
 
 func _debug_show_summary() -> void:
 	fought = ["ignis", "gravia", "volt"]
@@ -585,6 +620,12 @@ func _process(delta: float) -> void:
 		if _debug_charge_t > 2.2 and boss.motion_state() in ["walk", "idle"]:
 			_debug_charge_t = 0.0
 			boss._begin_charge()
+	if _debug_special != "" and phase == Phase.BATTLE and boss and boss.active:
+		_debug_special_t += delta
+		player.hp = player.max_hp
+		if _debug_special_t > 2.6 and boss.motion_state() in ["walk", "idle"]:
+			_debug_special_t = 0.0
+			_debug_run_special()
 	if _debug_stealfx and phase == Phase.BATTLE and boss:
 		_debug_stealfx_t += delta
 		if _debug_stealfx_t > 1.6:
@@ -902,6 +943,32 @@ func _on_ground_slam(at: Vector3) -> void:
 	_spawn_scorch(at, 2.4)
 	_add_shake(0.2)
 	sfx.play("slam", -4.0)
+
+## Boss specials (v15): the boss applied its own damage and owns
+## its own judgement; main adds only the read -- an attribute
+## light flash, a shake scaled to the move, its sound, and the
+## JUST display when a dodge beat it. No steal layer ever
+## advances here: that is the specials' contract, pinned by tests.
+func _on_boss_special_fired(kind: String, at: Vector3, just_dodged: bool) -> void:
+	if phase != Phase.BATTLE or boss == null:
+		return
+	match kind:
+		"breath":
+			_flash_skill_light(at + Vector3(0, 1.5, 0), 5.0)
+			_add_shake(0.16)
+			sfx.play("pillar", -3.0)
+		"leap":
+			_add_shake(0.22)
+			sfx.play("slam", -3.0)
+		"pull":
+			_flash_skill_light(at + Vector3(0, 2.0, 0), 4.0)
+			_add_shake(0.2)
+			sfx.play("slam", -5.0)
+		"feint":
+			sfx.play("zap", -6.0)
+			_burst(_burst_cyan, at + Vector3(0, 1.6, 0))
+	if just_dodged:
+		_present_just("JUST")
 
 func _on_boss_stepped() -> void:
 	if player and boss and phase == Phase.BATTLE:
@@ -1236,6 +1303,7 @@ func _setup_battle(enemy_id: String) -> void:
 	boss.stepped.connect(_on_boss_stepped)
 	boss.phase_changed.connect(_on_boss_phase_changed)
 	boss.melee_struck.connect(_on_boss_melee_struck)
+	boss.special_fired.connect(_on_boss_special_fired)
 	boss.charge_started.connect(_on_charge_started)
 	boss.charge_stopped.connect(_on_charge_stopped)
 	boss.rubble_reflected.connect(_on_rubble_reflected)

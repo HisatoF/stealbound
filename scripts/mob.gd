@@ -12,7 +12,7 @@ signal cast_fired(center: Vector3, radius: float, tag: String, damage: float)
 signal melee_struck(mob: Mob, at: Vector3)
 signal charge_stopped(mob: Mob)
 
-enum State { IDLE, CHASE, MELEE_WINDUP, CAST, CHARGE_WINDUP, CHARGE, STAGGER, DEAD }
+enum State { IDLE, CHASE, MELEE_WINDUP, CAST, CHARGE_WINDUP, CHARGE, STAGGER, DEAD, LEAP }
 
 const ARENA_LIMIT := 14.6
 
@@ -53,6 +53,19 @@ var _core_mat: StandardMaterial3D
 var _core_energy := 3.4
 var _windup_duration := 0.5
 var _strike_flash := 0.0
+## v15 attack variations: the current attack's kind, the imp's
+## leap bookkeeping, and the attribute residue patch a flame /
+## lightning core leaves at its strike point.
+var _attack_kind := ""
+var _leap_cd := 0.0
+var _leap_phase := ""
+var _leap_from := Vector3.ZERO
+var _leap_to := Vector3.ZERO
+var _leap_dur := 0.4
+var _residue: MeshInstance3D
+var _residue_mat: StandardMaterial3D
+var _residue_t := 0.0
+var _residue_tick := 0.0
 
 func _ready() -> void:
 	if spec.is_empty():
@@ -87,6 +100,7 @@ func motion_state() -> String:
 		State.CHARGE: return "charge"
 		State.STAGGER: return "stagger"
 		State.DEAD: return "dead"
+		State.LEAP: return "leap_" + _leap_phase
 	return "?"
 
 # ------------------------------------------------------------------ combat
@@ -134,6 +148,8 @@ func _physics_process(delta: float) -> void:
 	if _state == State.IDLE or target == null:
 		return
 	_attack_cd = maxf(0.0, _attack_cd - delta)
+	_leap_cd = maxf(0.0, _leap_cd - delta)
+	_update_residue(delta)
 	if is_on_floor():
 		velocity.y = -0.5
 	else:
@@ -149,13 +165,21 @@ func _physics_process(delta: float) -> void:
 			var move := Vector3.ZERO
 			match String(spec["pattern_id"]):
 				"cast":
-					var keep := float(spec["keep_distance"])
-					if dist > keep + 1.0:
-						move = dir
-					elif dist < keep - 1.5:
-						move = -dir
-					if _attack_cd <= 0.0 and dist <= 12.0:
-						_begin_cast()
+					# Point-blank answer (v15): a caster shoves an
+					# adjacent hero away instead of politely casting
+					# into his face.
+					if bool(spec.get("has_shove", false)) and _attack_cd <= 0.0 \
+							and dist <= float(spec.get("shove_range", 2.1)):
+						_begin_melee("shove")
+						move = Vector3.ZERO
+					else:
+						var keep := float(spec["keep_distance"])
+						if dist > keep + 1.0:
+							move = dir
+						elif dist < keep - 1.5:
+							move = -dir
+						if _attack_cd <= 0.0 and dist <= 12.0:
+							_begin_cast()
 				"charge":
 					if dist > float(spec["melee_range"]):
 						move = dir
@@ -167,8 +191,16 @@ func _physics_process(delta: float) -> void:
 				_:  # chase
 					if dist > float(spec["melee_range"]) * 0.8:
 						move = dir
-					if dist <= float(spec["melee_range"]) and _attack_cd <= 0.0:
-						_begin_melee()
+					if _attack_cd <= 0.0:
+						# The imp's signature (v15): at mid range it
+						# does not walk up -- it LEAPS, and the slash
+						# lands where the hero stood at the windup.
+						if bool(spec.get("has_leap", false)) and _leap_cd <= 0.0 \
+								and dist >= float(spec.get("leap_range_min", 2.6)) \
+								and dist <= float(spec.get("leap_range_max", 4.4)):
+							_begin_leap()
+						elif dist <= float(spec["melee_range"]):
+							_begin_melee()
 			_slow_t = maxf(0.0, _slow_t - delta)
 			var spd := float(spec["speed"]) * (_slow_factor if _slow_t > 0.0 else 1.0)
 			velocity.x = move.x * spd
@@ -221,6 +253,23 @@ func _physics_process(delta: float) -> void:
 			_t -= delta
 			if _t <= 0.0:
 				_state = State.CHASE
+		State.LEAP:
+			velocity.x = 0.0
+			velocity.z = 0.0
+			_t -= delta
+			if _leap_phase == "windup":
+				if _t <= 0.0:
+					_leap_phase = "air"
+					_leap_dur = clampf(_leap_from.distance_to(_leap_to) / 11.0, 0.25, 0.45)
+					_t = _leap_dur
+			else:
+				var lt := 1.0 - clampf(_t / maxf(0.01, _leap_dur), 0.0, 1.0)
+				var lpos := _leap_from.lerp(_leap_to, lt)
+				lpos.y = lerpf(_leap_from.y, _leap_to.y, lt) + sin(lt * PI) * 1.1
+				global_position = lpos
+				if _t <= 0.0:
+					_land_leap()
+				return  # position is driven directly this frame
 	move_and_slide()
 	_clamp_arena()
 
@@ -234,9 +283,25 @@ func _face_target() -> void:
 	if look.distance_to(global_position) > 0.05:
 		look_at(look, Vector3.UP)
 
-func _begin_melee() -> void:
+## Every normal attack starts here, and every one obeys the v12
+## contract: a windup of at least 0.45 s, the aim locked at the
+## windup's start, no tracking after release. The KIND is the
+## frame's signature (v15): imp = slash (and the leap), knight =
+## shield bash into a thrust, colossus = a frontal ground slam.
+func _begin_melee(kind := "") -> void:
+	_attack_kind = kind if kind != "" else String(spec.get("melee_kind", "slash"))
 	_state = State.MELEE_WINDUP
-	_windup_duration = float(spec["melee_windup"])
+	match _attack_kind:
+		"bash":
+			_windup_duration = float(spec.get("bash_windup", 0.45))
+		"thrust":
+			_windup_duration = float(spec.get("thrust_windup", 0.45))
+		"slam":
+			_windup_duration = float(spec.get("slam_windup", 0.6))
+		"shove":
+			_windup_duration = float(spec.get("shove_windup", 0.45))
+		_:
+			_windup_duration = float(spec["melee_windup"])
 	_t = _windup_duration
 	_face_target()  # aim once at the windup's start, then lock (v12)
 
@@ -245,16 +310,116 @@ func _strike() -> void:
 	_attack_cd = float(spec["melee_cooldown"])
 	_strike_flash = 1.0  # the core flashes: "it comes NOW"
 	melee_struck.emit(self, global_position)
+	var kind := _attack_kind
+	if target:
+		var d := global_position.distance_to(target.global_position)
+		var dmg := float(spec["melee_damage"])
+		match kind:
+			"bash":
+				# Light, wide, and only the opener: the thrust is
+				# the real question, chained immediately if the
+				# hero is still in its reach.
+				if d <= float(spec["melee_range"]) + 0.45 and _target_in_front(0.1):
+					target.take_damage(dmg * 0.7, global_position)
+				_spawn_residue(global_position + -global_transform.basis.z * 1.2)
+				if d <= 4.2:
+					_begin_melee("thrust")
+				return
+			"thrust":
+				# Long and narrow: sidestep beats backstep.
+				if d <= float(spec.get("thrust_range", 3.4)) + 0.3 and _target_in_front(0.55):
+					target.take_damage(dmg * 1.15, global_position)
+			"slam":
+				# A frontal ground shock: too wide to sidestep,
+				# but it travels along the floor -- a jump (or
+				# standing fully behind him) is the answer.
+				var grounded := true
+				if target is CharacterBody3D:
+					grounded = (target as CharacterBody3D).is_on_floor()
+				if d <= float(spec.get("slam_radius", 2.7)) and grounded and _target_in_front(-0.2):
+					target.take_damage(dmg, global_position)
+			"shove":
+				if d <= float(spec.get("shove_range", 2.1)) + 0.45 and _target_in_front(0.1):
+					target.take_damage(dmg * 0.6, global_position)
+					var away: Vector3 = target.global_position - global_position
+					away.y = 0.0
+					if away.length() > 0.05:
+						(target as Node3D).global_position += away.normalized() * 1.6
+			_:
+				if d <= float(spec["melee_range"]) + 0.45 and _target_in_front():
+					target.take_damage(dmg, global_position)
+	_spawn_residue(global_position + -global_transform.basis.z * 1.2)
+
+## The imp's leap slash: the landing point locks at the windup's
+## start (the hero's position then), the slash is judged in the
+## frontal arc AT the landing -- move during the windup and it
+## whiffs, exactly like every other v12 attack.
+func _begin_leap() -> void:
+	_attack_kind = "leap"
+	_state = State.LEAP
+	_leap_phase = "windup"
+	_windup_duration = float(spec.get("leap_windup", 0.5))
+	_t = _windup_duration
+	_face_target()
+	_leap_from = global_position
+	_leap_to = target.global_position
+	_leap_to.y = global_position.y
+	_leap_to = MeshKit.clamp_to_radius(_leap_to, Vector3.ZERO, ARENA_LIMIT)
+
+func _land_leap() -> void:
+	_state = State.CHASE
+	_attack_cd = float(spec["melee_cooldown"])
+	_leap_cd = float(spec.get("leap_cooldown", 3.5))
+	_strike_flash = 1.0
+	melee_struck.emit(self, global_position)
 	if target:
 		var d := global_position.distance_to(target.global_position)
 		if d <= float(spec["melee_range"]) + 0.45 and _target_in_front():
 			target.take_damage(float(spec["melee_damage"]), global_position)
+	_spawn_residue(global_position)
+
+# ------------------------------------------------------- residue
+
+## Attribute residue (v15): a flame or lightning core leaves a
+## small burning / sparking patch where its strike landed. It is
+## a floor hazard, not a trap: short-lived, small, and it never
+## ticks through a dodge's i-frames.
+func _spawn_residue(at: Vector3) -> void:
+	if not bool(spec.get("residue", false)) or _residue == null:
+		return
+	_residue.global_position = Vector3(at.x, 0.07, at.z)
+	_residue.visible = true
+	_residue_t = 1.6
+	_residue_tick = 0.0
+
+func _update_residue(delta: float) -> void:
+	if _residue_t <= 0.0:
+		return
+	_residue_t -= delta
+	if _residue_t <= 0.0:
+		_residue.visible = false
+		return
+	_residue_tick -= delta
+	if _residue_tick <= 0.0:
+		_residue_tick = 0.5
+		if target and not (target.has_method("is_invincible") and target.is_invincible()):
+			var d: Vector3 = target.global_position - _residue.global_position
+			d.y = 0.0
+			if d.length() <= 0.95:
+				target.take_damage(4.0, _residue.global_position)
+
+## Test hooks (v15).
+func last_attack_kind() -> String:
+	return _attack_kind
+
+func residue_active() -> bool:
+	return _residue_t > 0.0
 
 ## The strike lands in front only. Once the windup starts the mob
 ## never re-aims (no _face_target outside CHASE), so stepping to
 ## the side or behind during the windup is a guaranteed dodge --
 ## v12 device feedback: windup-less hits could not be avoided.
-func _target_in_front() -> bool:
+func _target_in_front(min_dot := 0.3) -> bool:
 	if target == null:
 		return false
 	var fwd := -global_transform.basis.z
@@ -263,7 +428,7 @@ func _target_in_front() -> bool:
 	to.y = 0.0
 	if fwd.length() < 0.01 or to.length() < 0.01:
 		return true
-	return fwd.normalized().dot(to.normalized()) >= 0.3
+	return fwd.normalized().dot(to.normalized()) >= min_dot
 
 ## Test hooks (v12): the windup every normal attack must carry,
 ## and whether the visibility marker is up.
@@ -489,6 +654,22 @@ func _build_fx() -> void:
 	_lane.material_override = _lane_mat
 	_lane.visible = false
 	fx_parent.add_child(_lane)
+	# Attribute residue patch (v15): a flat disc in the core's
+	# colour -- embers for flame, a sparking pool for lightning.
+	_residue_mat = MeshKit.glow_mat(spec["core_color"], 2.6, 0.5)
+	_residue_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_residue_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	_residue_mat.albedo_color = Color(spec["core_color"], 0.55)
+	_residue = MeshInstance3D.new()
+	var rm := CylinderMesh.new()
+	rm.top_radius = 0.95
+	rm.bottom_radius = 0.95
+	rm.height = 0.04
+	_residue.mesh = rm
+	_residue.material_override = _residue_mat
+	_residue.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_residue.visible = false
+	fx_parent.add_child(_residue)
 
 ## v12 visibility: a ground ring in the mob's attribute colour —
 ## the enemy counterpart of the hero's cyan ring, in the colour
@@ -534,9 +715,12 @@ func _hide_fx() -> void:
 		_beam.visible = false
 	if _lane:
 		_lane.visible = false
+	if _residue:
+		_residue.visible = false
+	_residue_t = 0.0
 
 func _exit_tree() -> void:
-	for n in [_tele_disc, _tele_ring, _beam, _lane]:
+	for n in [_tele_disc, _tele_ring, _beam, _lane, _residue]:
 		if is_instance_valid(n):
 			n.queue_free()
 
@@ -558,6 +742,11 @@ func _process(delta: float) -> void:
 	if _beam_t > 0.0:
 		_beam_t -= delta
 		_beam.visible = _beam_t > 0.0
+	if _residue_t > 0.0 and _residue:
+		# Embers gutter / arcs sputter, and the patch fades out
+		# over its short life so its end is never a surprise.
+		_residue_mat.albedo_color.a = clampf(_residue_t / 1.6, 0.0, 1.0) * 0.55
+		_residue_mat.emission_energy_multiplier = 2.2 + sin(Time.get_ticks_msec() * 0.03) * 0.7
 	if _tele_disc.visible:
 		_tele_mat.emission_energy_multiplier = 1.6 + sin(Time.get_ticks_msec() * 0.02) * 0.7
 	if not _rig:
@@ -576,9 +765,38 @@ func _process(delta: float) -> void:
 				_arm_l.rotation.x = lerpf(_arm_l.rotation.x, 0.0, delta * 8.0)
 		State.MELEE_WINDUP:
 			# Anticipation (v12): the arm rises AND the whole body
-			# leans back, so the windup reads at a glance.
-			_arm_r.rotation.x = lerpf(_arm_r.rotation.x, -2.4, delta * 14.0)
-			_rig.rotation.x = lerpf(_rig.rotation.x, -0.3, delta * 10.0)
+			# leans back, so the windup reads at a glance. The v15
+			# kinds bend that shape: the bash leads with the LEFT
+			# (shield) arm, the thrust pulls the spear arm low and
+			# back, the slam raises both arms, the shove leans in.
+			match _attack_kind:
+				"bash":
+					_arm_l.rotation.x = lerpf(_arm_l.rotation.x, -1.7, delta * 14.0)
+					_rig.rotation.x = lerpf(_rig.rotation.x, -0.18, delta * 10.0)
+				"thrust":
+					_arm_r.rotation.x = lerpf(_arm_r.rotation.x, 0.85, delta * 14.0)
+					_rig.rotation.x = lerpf(_rig.rotation.x, 0.14, delta * 10.0)
+				"slam":
+					_arm_r.rotation.x = lerpf(_arm_r.rotation.x, -2.5, delta * 14.0)
+					_arm_l.rotation.x = lerpf(_arm_l.rotation.x, -2.5, delta * 14.0)
+					_rig.rotation.x = lerpf(_rig.rotation.x, -0.34, delta * 10.0)
+				"shove":
+					_arm_r.rotation.x = lerpf(_arm_r.rotation.x, -1.2, delta * 14.0)
+					_arm_l.rotation.x = lerpf(_arm_l.rotation.x, -1.2, delta * 14.0)
+					_rig.rotation.x = lerpf(_rig.rotation.x, 0.22, delta * 10.0)
+				_:
+					_arm_r.rotation.x = lerpf(_arm_r.rotation.x, -2.4, delta * 14.0)
+					_rig.rotation.x = lerpf(_rig.rotation.x, -0.3, delta * 10.0)
+		State.LEAP:
+			if _leap_phase == "windup":
+				# The crouch: small body, deep coil.
+				_rig.rotation.x = lerpf(_rig.rotation.x, 0.34, delta * 12.0)
+				_arm_r.rotation.x = lerpf(_arm_r.rotation.x, 0.8, delta * 12.0)
+				_arm_l.rotation.x = lerpf(_arm_l.rotation.x, 0.8, delta * 12.0)
+			else:
+				_rig.rotation.x = lerpf(_rig.rotation.x, -0.25, delta * 12.0)
+				_arm_r.rotation.x = lerpf(_arm_r.rotation.x, -1.9, delta * 12.0)
+				_arm_l.rotation.x = lerpf(_arm_l.rotation.x, -1.9, delta * 12.0)
 		State.CAST:
 			_arm_r.rotation.x = lerpf(_arm_r.rotation.x, -2.8, delta * 10.0)
 			_arm_l.rotation.x = lerpf(_arm_l.rotation.x, -2.8, delta * 10.0)
@@ -593,5 +811,5 @@ func _process(delta: float) -> void:
 			_rig.rotation.z = 0.0
 			_rig.rotation.x = lerpf(_rig.rotation.x, -PI * 0.5, delta * 7.0)
 			_rig.position.y = -_dead_t * 0.25
-	if _state != State.CHARGE and _state != State.CHARGE_WINDUP and _state != State.DEAD and _state != State.MELEE_WINDUP:
+	if _state != State.CHARGE and _state != State.CHARGE_WINDUP and _state != State.DEAD and _state != State.MELEE_WINDUP and _state != State.LEAP:
 		_rig.rotation.x = lerpf(_rig.rotation.x, 0.0, delta * 8.0)

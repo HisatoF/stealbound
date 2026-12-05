@@ -15,7 +15,7 @@ extends RefCounted
 const FRAMES := {
 	"colossus": {
 		"label": "巨像型",
-		"scale": 1.0, "bulk": 1.0,
+		"scale": 1.0, "bulk": 1.0, "mob_hp": 150.0,
 		"body_color": Color(0.225, 0.215, 0.27),
 		"trim_color": Color(0.125, 0.12, 0.155),
 		"hp": 300.0, "speed": 2.3, "speed_enraged": 3.0,
@@ -24,7 +24,7 @@ const FRAMES := {
 	},
 	"knight": {
 		"label": "騎士型",
-		"scale": 0.8, "bulk": 0.6,
+		"scale": 0.8, "bulk": 0.6, "mob_hp": 95.0,
 		"body_color": Color(0.20, 0.225, 0.29),
 		"trim_color": Color(0.105, 0.11, 0.145),
 		"hp": 230.0, "speed": 3.3, "speed_enraged": 3.9,
@@ -33,7 +33,7 @@ const FRAMES := {
 	},
 	"imp": {
 		"label": "小鬼",
-		"scale": 0.5, "bulk": 0.45,
+		"scale": 0.5, "bulk": 0.45, "mob_hp": 36.0,
 		"body_color": Color(0.25, 0.235, 0.30),
 		"trim_color": Color(0.135, 0.13, 0.165),
 		"hp": 36.0, "speed": 3.6, "speed_enraged": 3.6,
@@ -42,7 +42,7 @@ const FRAMES := {
 	},
 	"float": {
 		"label": "浮遊型",
-		"scale": 0.9, "bulk": 0.7, "hover": true,
+		"scale": 0.9, "bulk": 0.7, "hover": true, "mob_hp": 80.0,
 		"body_color": Color(0.27, 0.21, 0.36),
 		"trim_color": Color(0.155, 0.115, 0.225),
 		"hp": 250.0, "speed": 2.8, "speed_enraged": 3.4,
@@ -505,6 +505,18 @@ static func mob_spec(frame_id: String, core_id: String, pattern_id: String) -> D
 	var f: Dictionary = FRAMES[frame_id]
 	var c: Dictionary = CORES[core_id]
 	var p: Dictionary = MOB_PATTERNS[pattern_id]
+	# v15 attack signatures: the FRAME gives every mob its signature
+	# normal attack (imp = plain slash + a leaping slash at mid
+	# range, knight = shield-bash into a thrust, colossus = a ground
+	# slam whose shockwave must be jumped or dodged), and the cast
+	# pattern adds a close-range shove so a caster is never helpless
+	# in melee. Every windup obeys the v12 floor of 0.45 s.
+	var melee_kind := "slash"
+	match frame_id:
+		"knight":
+			melee_kind = "bash"
+		"colossus":
+			melee_kind = "slam"
 	return {
 		"frame_id": frame_id, "core_id": core_id, "pattern_id": pattern_id,
 		"label": "%sの%s" % [c["label"], f["label"]],
@@ -512,13 +524,26 @@ static func mob_spec(frame_id: String, core_id: String, pattern_id: String) -> D
 		# 0.5 the imps sank into the dark arena (device feedback).
 		"scale": float(f["scale"]) * 1.25, "bulk": f["bulk"],
 		"body_color": f["body_color"], "trim_color": f["trim_color"],
-		"max_hp": f["hp"],
+		# Road mobs use the frame's mob HP, not its boss HP: a
+		# knight-FRAME mob is a brute, not a 230 HP boss.
+		"max_hp": float(f.get("mob_hp", f["hp"])),
 		"speed": float(f["speed"]) * float(p["speed_mult"]),
 		"melee_range": f["melee_range"], "melee_damage": f["melee_damage"],
 		# v12: every normal attack carries a readable windup of at
 		# least 0.45 s (device feedback: no anticipation, no dodge).
 		"melee_windup": maxf(float(f["melee_windup"]), 0.45), "melee_cooldown": f["melee_cooldown"],
 		"charge_windup": 0.6,
+		"melee_kind": melee_kind,
+		"has_leap": frame_id == "imp",
+		"leap_windup": 0.5, "leap_range_min": 2.6, "leap_range_max": 4.4, "leap_cooldown": 3.5,
+		"bash_windup": 0.45, "thrust_windup": 0.45, "thrust_range": 3.4,
+		"slam_windup": 0.6, "slam_radius": 2.7,
+		"has_shove": pattern_id == "cast",
+		"shove_windup": 0.45, "shove_range": 2.1,
+		# Attribute residue (v15): flame / lightning cores leave a
+		# short-lived burning / crackling patch where a melee strike
+		# lands. Grey (none) and gravity cores leave nothing.
+		"residue": core_id == "flame" or core_id == "lightning",
 		"area_tag": c["area_tag"],
 		"core_color": c["core_color"], "light_color": c["light_color"],
 		"eye_color": c["eye_color"], "tele_color": c["tele_color"],
@@ -528,7 +553,7 @@ static func mob_spec(frame_id: String, core_id: String, pattern_id: String) -> D
 		"charge_damage": p["charge_damage"], "charge_speed": p["charge_speed"],
 		"charge_cooldown": p["charge_cooldown"],
 		"skill_id": "",  # future expansion: mob steal skills
-		"model_id": "imp_" + core_id,
+		"model_id": ("imp_" + core_id) if frame_id == "imp" else "",
 	}
 
 ## Encounters per boss stage: 2 short waves of part-built mobs whose
@@ -539,12 +564,12 @@ static func road_waves(enemy_id: String) -> Array:
 			return [
 				[{"frame": "imp", "core": "lightning", "pattern": "cast"}],
 				[{"frame": "imp", "core": "lightning", "pattern": "charge"},
-				 {"frame": "imp", "core": "lightning", "pattern": "chase"}],
+				 {"frame": "knight", "core": "lightning", "pattern": "chase"}],
 			]
 		"gravia", "gravia_ii":
 			return [
 				[{"frame": "imp", "core": "gravity", "pattern": "cast"}],
-				[{"frame": "imp", "core": "gravity", "pattern": "chase"},
+				[{"frame": "knight", "core": "gravity", "pattern": "chase"},
 				 {"frame": "imp", "core": "gravity", "pattern": "cast"}],
 			]
 		"ignis_ii", "ignis_iii":
@@ -558,7 +583,7 @@ static func road_waves(enemy_id: String) -> Array:
 			return [
 				[{"frame": "imp", "core": "flame", "pattern": "chase"}],
 				[{"frame": "imp", "core": "flame", "pattern": "cast"},
-				 {"frame": "imp", "core": "none", "pattern": "chase"}],
+				 {"frame": "knight", "core": "none", "pattern": "chase"}],
 			]
 
 ## Teaching lines shown during the road: what to practise, and how it

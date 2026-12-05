@@ -1075,6 +1075,396 @@ func _run() -> void:
 	main37.queue_free()
 	await _wait_frames(3)
 
+	# ---- 38. v15 enemy attack variations --------------------------------
+	# Melee kind plans: the spear leads with its thrust, flame and
+	# gravity mix in the sweep, broken arms fall back to the slam.
+	var main38 := await _fresh_main()
+	main38.debug_start_battle("volt")
+	main38.start_battle()
+	_check(main38.boss._plan_melee_kinds(1) == ["thrust"], "v15: volt's chain opens with the spear thrust")
+	_check(main38.boss._plan_melee_kinds(2) == ["thrust", "sweep"], "v15: volt's chain is thrust then sweep")
+	main38.queue_free()
+	var main38b := await _fresh_main()
+	main38b.debug_start_battle("ignis")
+	main38b.start_battle()
+	_check(main38b.boss._plan_melee_kinds(2).has("sweep"), "v15: ignis mixes a sweep into the chain")
+	main38b.boss._arm_broken["arm_r"] = true
+	main38b.boss._arm_broken["arm_l"] = true
+	_check(main38b.boss._plan_melee_kinds(2) == ["slam"], "v15: both arms broken -> plain body slam only")
+	main38b.queue_free()
+
+	# Sweep reach: it lands where a slam whiffs (3.9 > 3.1 + 0.5).
+	var main38c := await _fresh_main()
+	main38c.debug_start_battle("ignis")
+	main38c.start_battle()
+	main38c.boss._skill_timer = 99999.0
+	main38c.boss._melee_cooldown = 99999.0
+	main38c.player.global_position = main38c.boss.global_position + Vector3(3.9, 0.1, 0)
+	main38c.boss._melee_kinds = ["slam"]
+	main38c.boss._begin_melee_windup(0.45)
+	await _wait_frames(40)
+	_check(main38c.player.hp >= main38c.player.max_hp, "v15: a slam whiffs at sweep distance")
+	main38c.player.global_position = main38c.boss.global_position + Vector3(3.9, 0.1, 0)
+	main38c.boss._melee_kinds = ["sweep"]
+	main38c.boss._begin_melee_windup(0.45)
+	await _wait_frames(40)
+	_check(main38c.player.hp < main38c.player.max_hp, "v15: the sweep reaches further than the slam")
+	# Swing kinds report through the SAME melee_struck path as the
+	# slam: with a melee layer live, a just-dodged sweep advances
+	# it exactly like a slam dodge does (condition contract).
+	main38c.queue_free()
+	var main38d := await _fresh_main()
+	main38d.debug_start_battle("ignis_ii")
+	main38d.start_battle()
+	main38d.boss._skill_timer = 99999.0
+	main38d.boss._melee_cooldown = 99999.0
+	main38d.variations[0]["layers"].append({"source": "melee", "needed": 2, "text": "近接の振り下ろしをジャスト回避", "count": 0})
+	main38d.player.global_position = main38d.boss.global_position + Vector3(3.0, 0.1, 0)
+	main38d.boss._melee_kinds = ["sweep"]
+	main38d.boss._begin_melee_windup(0.5)
+	main38d.player.try_dodge()
+	main38d.boss._windup_timer = 0.01
+	await _wait_frames(4)
+	var melee_fed := false
+	for l in main38d.variations[0]["layers"]:
+		if String(l["source"]) == "melee" and int(l["count"]) >= 1:
+			melee_fed = true
+	_check(melee_fed, "v15: a just-dodged sweep feeds the melee layer like a slam")
+	main38d.queue_free()
+
+	# Thrust: long but narrow -- a sidestep beats it clean.
+	var main38e := await _fresh_main()
+	main38e.debug_start_battle("volt")
+	main38e.start_battle()
+	main38e.boss._skill_timer = 99999.0
+	main38e.boss._melee_cooldown = 99999.0
+	main38e.player.global_position = main38e.boss.global_position + Vector3(4.3, 0.1, 0)
+	main38e.boss._melee_kinds = ["thrust"]
+	main38e.boss._begin_melee_windup(0.45)
+	await _wait_frames(40)
+	_check(main38e.player.hp < main38e.player.max_hp, "v15: the thrust reaches past slam range")
+	main38e.player.hp = main38e.player.max_hp
+	main38e.player.global_position = main38e.boss.global_position + Vector3(3.0, 0.1, 0)
+	main38e.boss._melee_kinds = ["thrust"]
+	main38e.boss._begin_melee_windup(0.45)
+	await _wait_frames(5)
+	main38e.player.global_position = main38e.boss.global_position + main38e.boss.global_transform.basis.x * 3.0
+	await _wait_frames(40)
+	_check(main38e.player.hp >= main38e.player.max_hp, "v15: a sidestep dodges the narrow thrust")
+	main38e.queue_free()
+
+	# Double slam: a floor shock -- jumping it is the answer.
+	var main38f := await _fresh_main()
+	main38f.debug_start_battle("ignis")
+	main38f.start_battle()
+	main38f.boss._skill_timer = 99999.0
+	main38f.boss._melee_cooldown = 99999.0
+	main38f.player.global_position = main38f.boss.global_position + Vector3(3.5, 0.1, 0)
+	main38f.boss._melee_kinds = ["double"]
+	main38f.boss._begin_melee_windup(0.5)
+	await _wait_frames(45)
+	_check(main38f.player.hp < main38f.player.max_hp, "v15: the double slam hits a grounded player")
+	main38f.player.hp = main38f.player.max_hp
+	main38f.player.global_position = main38f.boss.global_position + Vector3(3.5, 1.6, 0)
+	await _wait_frames(3)
+	main38f.boss._melee_kinds = ["double"]
+	main38f.boss._begin_melee_windup(0.05)
+	await _wait_frames(10)
+	_check(main38f.player.hp >= main38f.player.max_hp, "v15: an airborne player is not in the floor shock")
+	main38f.queue_free()
+
+	# Breath: the lane is the telegraph; it hits inside the fan,
+	# spares the side, and a dodge inside it feeds NO steal layer.
+	var main38g := await _fresh_main()
+	main38g.debug_start_battle("ignis")
+	main38g.start_battle()
+	main38g.boss._skill_timer = 99999.0
+	main38g.boss._melee_cooldown = 99999.0
+	main38g.player.global_position = main38g.boss.global_position + Vector3(6.0, 0.1, 0)
+	main38g.boss.debug_special("breath")
+	_check(main38g.boss.motion_state() == "breath_tele", "v15: breath opens with its lane telegraph")
+	await _wait_frames(30)
+	var bring := main38g.boss.telegraph_timing_radius()
+	main38g.boss._breath_timer = 0.06
+	await _wait_frames(2)
+	var bring2 := main38g.boss.telegraph_timing_radius()
+	_check(bring > bring2 and absf(bring2 - 4.3) < 0.6, "v15: the breath timing ring lands on the lane reach (%.2f)" % bring2)
+	await _wait_frames(30)
+	_check(main38g.player.hp < main38g.player.max_hp, "v15: standing in the lane burns")
+	main38g.player.hp = main38g.player.max_hp
+	main38g.player.global_position = main38g.boss.global_position + Vector3(6.0, 0.1, 0)
+	main38g.boss.debug_special("breath")
+	# The direction locked at the start: stepping out of the lane
+	# during the telegraph is the dodge.
+	main38g.player.global_position = main38g.boss.global_position + Vector3(0, 0.1, 6.0)
+	await _wait_frames(70)
+	_check(main38g.player.hp >= main38g.player.max_hp, "v15: beside the lane is safe")
+	main38g.player.global_position = main38g.boss.global_position + Vector3(6.0, 0.1, 0)
+	main38g.boss.debug_special("breath")
+	main38g.player.try_dodge()
+	main38g.boss._breath_timer = 0.01
+	await _wait_frames(5)
+	_check(main38g.player.hp >= main38g.player.max_hp, "v15: dodging the ignition avoids the breath")
+	_check(main38g.counter_count == 0 and int(main38g.variations[0]["layers"][0]["count"]) == 0,
+		"v15: the breath feeds no steal layer (specials contract)")
+	main38g.queue_free()
+
+	# Leap thrust: the landing circle locks; leaving it is the dodge.
+	var main38h := await _fresh_main()
+	main38h.debug_start_battle("volt")
+	main38h.start_battle()
+	main38h.boss._skill_timer = 99999.0
+	main38h.boss._melee_cooldown = 99999.0
+	main38h.player.global_position = main38h.boss.global_position + Vector3(7.0, 0.1, 0)
+	main38h.boss.debug_special("leap")
+	_check(main38h.boss.motion_state() == "leap_windup", "v15: the leap opens with its crouch")
+	_check(absf(main38h.boss.telegraph_radius() - 2.3) < 0.01, "v15: the leap telegraphs its landing radius")
+	await _wait_frames(80)
+	_check(main38h.player.hp < main38h.player.max_hp, "v15: staying in the circle takes the landing")
+	main38h.player.hp = main38h.player.max_hp
+	main38h.player.global_position = main38h.boss.global_position + Vector3(7.0, 0.1, 0)
+	main38h.boss.debug_special("leap")
+	var guard38 := 0
+	while main38h.boss.motion_state() != "leap_air" and guard38 < 60:
+		await _wait_frames(1)
+		guard38 += 1
+	main38h.player.global_position = main38h.boss.global_position + Vector3(-6.0, 0.1, 0)
+	await _wait_frames(60)
+	_check(main38h.player.hp >= main38h.player.max_hp, "v15: leaving the locked circle dodges the leap")
+	main38h.queue_free()
+
+	# Feints: delay stretches the REAL windup; cancel trades the
+	# charge for a strike telegraph and never charges at all.
+	var main38i := await _fresh_main()
+	main38i.debug_start_battle("volt")
+	main38i.start_battle()
+	main38i.boss._skill_timer = 99999.0
+	main38i.boss._melee_cooldown = 99999.0
+	main38i.player.global_position = main38i.boss.global_position + Vector3(10, 0.1, 0)
+	main38i.boss.debug_force_feint("delay")
+	main38i.boss._begin_charge(true)
+	_check(main38i.boss._charge_windup_duration >= 1.0, "v15: the delay feint stretches the windup (%.2f)" % main38i.boss._charge_windup_duration)
+	guard38 = 0
+	while main38i.boss.motion_state() != "charge" and guard38 < 140:
+		await _wait_frames(1)
+		guard38 += 1
+	_check(main38i.boss.motion_state() == "charge", "v15: the delayed charge still launches")
+	main38i.queue_free()
+	var main38j := await _fresh_main()
+	main38j.debug_start_battle("volt")
+	main38j.start_battle()
+	main38j.boss._skill_timer = 99999.0
+	main38j.boss._melee_cooldown = 99999.0
+	main38j.player.global_position = main38j.boss.global_position + Vector3(10, 0.1, 0)
+	main38j.boss.debug_force_feint("cancel")
+	main38j.boss._begin_charge(true)
+	var saw_charge38 := false
+	var saw_cast38 := false
+	guard38 = 0
+	while guard38 < 110:
+		await _wait_frames(1)
+		guard38 += 1
+		if main38j.boss.motion_state() == "charge":
+			saw_charge38 = true
+		if main38j.boss.motion_state() == "cast":
+			saw_cast38 = true
+	_check(saw_cast38 and not saw_charge38, "v15: the cancel feint becomes a strike telegraph, never a charge")
+	main38j.queue_free()
+
+	# Pull & repel: the drag moves a standing player, the blast
+	# punishes whoever rode it in, running out escapes both.
+	var main38k := await _fresh_main()
+	main38k.debug_start_battle("gravia")
+	main38k.start_battle()
+	main38k.boss._skill_timer = 99999.0
+	main38k.boss._melee_cooldown = 99999.0
+	main38k.player.global_position = main38k.boss.global_position + Vector3(5.0, 0.1, 0)
+	main38k.boss.debug_special("pull")
+	_check(main38k.boss.motion_state() == "pull_warn", "v15: the pull opens with its warning ring")
+	await _wait_frames(125)
+	_check(main38k.player.hp < main38k.player.max_hp, "v15: riding the drag into the blast hurts")
+	_check(main38k.counter_count == 0, "v15: the pull feeds no steal layer (specials contract)")
+	main38k.player.hp = main38k.player.max_hp
+	main38k.player.global_position = main38k.boss.global_position + Vector3(5.0, 0.1, 0)
+	main38k.boss.debug_special("pull")
+	for i in 26:
+		await _wait_frames(5)
+		main38k.player.global_position = main38k.boss.global_position + Vector3(8.5, 0.1, 0)
+	_check(main38k.player.hp >= main38k.player.max_hp, "v15: running out escapes the drag and the blast")
+	main38k.queue_free()
+
+	# Special selection: band, cooldown and no-repeat are rules,
+	# not dice -- all three refuse deterministically.
+	var main38l := await _fresh_main()
+	main38l.debug_start_battle("ignis")
+	main38l.start_battle()
+	main38l.boss._attack_cds.clear()
+	main38l.boss._last_special = ""
+	_check(not main38l.boss._try_special(3.0), "v15: the breath stays out of its band (too close)")
+	_check(not main38l.boss._try_special(15.0), "v15: the breath stays out of its band (too far)")
+	main38l.boss._set_cd("breath", 5.0)
+	_check(not main38l.boss._try_special(7.0), "v15: a special respects its cooldown")
+	main38l.boss._attack_cds.clear()
+	main38l.boss._last_special = "breath"
+	_check(not main38l.boss._try_special(7.0), "v15: the same special never repeats back to back")
+	main38l.queue_free()
+
+	# Gravia's throw variants: heavy stays reflectable and hits
+	# harder over a wider mark; shards never reflect.
+	var main38m := await _fresh_main()
+	main38m.debug_start_battle("gravia")
+	main38m.start_battle()
+	main38m.boss._skill_timer = 99999.0
+	main38m.boss._melee_cooldown = 99999.0
+	var area38: float = main38m.boss.get_area_damage()
+	main38m.player.global_position = main38m.boss.global_position + Vector3(6.0, 0.1, 0)
+	main38m.boss.debug_throw_variant("heavy")
+	_check(absf(main38m.boss.telegraph_radius() - 2.3 * 1.45) < 0.05, "v15: the heavy throw telegraphs its wider mark")
+	main38m.boss._fire_skill()
+	await _wait_frames(2)
+	var heavy38 = main38m.boss.get_active_rubble()
+	_check(heavy38 != null and heavy38.can_reflect and absf(heavy38.land_damage - area38 * 1.5) < 0.1,
+		"v15: the heavy chunk is reflectable and lands harder")
+	main38m.boss._dismiss_rubbles()
+	await _wait_frames(2)
+	main38m.boss.debug_throw_variant("scatter")
+	main38m.boss._fire_skill()
+	await _wait_frames(2)
+	var shards_ok := main38m.boss._active_rubbles.size() >= 3
+	for r in main38m.boss._active_rubbles:
+		if (r as Rubble).can_reflect:
+			shards_ok = false
+	_check(shards_ok, "v15: the scatter throws three shards and none can be reflected")
+	main38m.boss.debug_throw_variant("rain")
+	main38m.boss._fire_skill()
+	await _wait_frames(2)
+	var rain38 = main38m.boss._active_rubbles[main38m.boss._active_rubbles.size() - 1] as Rubble
+	_check(not rain38.can_reflect and absf(rain38.land_radius - 1.5) < 0.01, "v15: a rain shard is small and unreflectable")
+	main38m.boss._begin_telegraph()
+	main38m.boss._fire_skill()
+	await _wait_frames(2)
+	var plain38 = main38m.boss._active_rubbles[main38m.boss._active_rubbles.size() - 1] as Rubble
+	_check(plain38.can_reflect and absf(plain38.land_damage - area38) < 0.1,
+		"v15: the plain throw (the rank I teacher) is unchanged")
+	main38m.queue_free()
+
+	# Mob signatures: kinds per frame, the knight's chain, the
+	# colossus slam's safe back, the caster's shove, residue.
+	for fr in ["imp", "knight", "colossus"]:
+		for pat in ["chase", "cast", "charge"]:
+			var ms := EnemyData.mob_spec(fr, "flame", pat)
+			_check(float(ms["leap_windup"]) >= 0.45 and float(ms["bash_windup"]) >= 0.45
+				and float(ms["thrust_windup"]) >= 0.45 and float(ms["slam_windup"]) >= 0.45
+				and float(ms["shove_windup"]) >= 0.45,
+				"v15: every new mob windup obeys the 0.45 s floor (%s/%s)" % [fr, pat])
+	_check(String(EnemyData.mob_spec("imp", "none", "chase")["melee_kind"]) == "slash", "v15: the imp's melee is the slash")
+	_check(String(EnemyData.mob_spec("knight", "none", "chase")["melee_kind"]) == "bash", "v15: the knight's melee is the shield bash")
+	_check(String(EnemyData.mob_spec("colossus", "none", "chase")["melee_kind"]) == "slam", "v15: the colossus melee is the ground slam")
+	_check(bool(EnemyData.mob_spec("imp", "flame", "chase")["residue"]) and not bool(EnemyData.mob_spec("imp", "none", "chase")["residue"]),
+		"v15: only attribute cores leave residue")
+	var main38n := await _fresh_main()
+	var knight := Mob.new()
+	knight.spec = EnemyData.mob_spec("knight", "none", "chase")
+	knight.position = Vector3(-6, 0.1, 0)
+	main38n.add_child(knight)
+	knight.target = main38n.player
+	main38n.player.global_position = knight.global_position + Vector3(0, 0, 1.5)
+	knight._face_target()
+	knight._begin_melee()
+	_check(knight.last_attack_kind() == "bash", "v15: the knight opens with the bash")
+	guard38 = 0
+	while knight.last_attack_kind() != "thrust" and guard38 < 90:
+		await _wait_frames(1)
+		guard38 += 1
+	_check(knight.last_attack_kind() == "thrust", "v15: the bash chains into the thrust")
+	_check(main38n.player.hp < main38n.player.max_hp, "v15: the bash connects on a standing player")
+	guard38 = 0
+	while knight.motion_state() == "melee_windup" and guard38 < 60:
+		await _wait_frames(1)
+		guard38 += 1
+	await _wait_frames(3)
+	knight.take_damage(99999.0)  # clear the stage for the next act
+	# The imp leaps; the flame core leaves its residue behind.
+	var imp := Mob.new()
+	imp.spec = EnemyData.mob_spec("imp", "flame", "chase")
+	imp.position = Vector3(6, 0.1, 0)
+	main38n.add_child(imp)
+	imp.target = main38n.player
+	main38n.player.hp = main38n.player.max_hp
+	main38n.player.global_position = imp.global_position + Vector3(3.5, 0, 0)
+	imp._begin_leap()
+	_check(imp.motion_state() == "leap_windup", "v15: the imp leap opens with its crouch windup")
+	guard38 = 0
+	while imp.motion_state() != "chase" and guard38 < 120:
+		await _wait_frames(1)
+		guard38 += 1
+	_check(main38n.player.hp < main38n.player.max_hp, "v15: the leap slash lands on a player who stays")
+	_check(imp.residue_active(), "v15: the flame imp leaves a burning residue")
+	imp.take_damage(99999.0)
+	# The colossus slam is frontal: stepping behind during the
+	# windup is safe (the aim locked at the windup's start).
+	var colo := Mob.new()
+	colo.spec = EnemyData.mob_spec("colossus", "none", "chase")
+	colo.position = Vector3(0, 0.1, -6)
+	main38n.add_child(colo)
+	colo.target = main38n.player
+	main38n.player.hp = main38n.player.max_hp
+	main38n.player.global_position = colo.global_position + Vector3(0, 0, 2.0)
+	colo._face_target()
+	colo._begin_melee()
+	await _wait_frames(5)
+	main38n.player.global_position = colo.global_position + colo.global_transform.basis.z * 2.0
+	guard38 = 0
+	while colo.motion_state() == "melee_windup" and guard38 < 80:
+		await _wait_frames(1)
+		guard38 += 1
+	await _wait_frames(3)
+	_check(main38n.player.hp >= main38n.player.max_hp, "v15: behind the colossus the slam cannot reach")
+	colo.take_damage(99999.0)
+	# The caster shoves a point-blank hero away.
+	var caster38 := Mob.new()
+	caster38.spec = EnemyData.mob_spec("imp", "flame", "cast")
+	caster38.position = Vector3(0, 0.1, 6)
+	main38n.add_child(caster38)
+	main38n.player.global_position = caster38.global_position + Vector3(1.5, 0, 0)
+	caster38.activate(main38n.player)
+	guard38 = 0
+	while caster38.last_attack_kind() != "shove" and guard38 < 90:
+		await _wait_frames(1)
+		guard38 += 1
+	_check(caster38.last_attack_kind() == "shove", "v15: the caster answers point-blank with a shove")
+	guard38 = 0
+	while caster38.motion_state() == "melee_windup" and guard38 < 60:
+		await _wait_frames(1)
+		guard38 += 1
+	await _wait_frames(3)
+	_check(main38n.player.global_position.distance_to(caster38.global_position) > 2.4,
+		"v15: the shove pushes the hero back out")
+	main38n.queue_free()
+
+	# The form's recasts alternate pillar / breath (the boss's own
+	# two mouth techniques, mirrored by the stolen style).
+	var main38o := await _fresh_main()
+	main38o.debug_start_battle("ignis", ["ignis_form"])
+	main38o.start_battle()
+	main38o.boss._skill_timer = 99999.0
+	main38o.boss._melee_cooldown = 99999.0
+	main38o.player.try_skill_slot(0)
+	_check(main38o.player.is_formed(), "v15: the form still activates")
+	await _wait_frames(80)
+	main38o.player.try_skill_slot(0)  # first recast: the pillar
+	await _wait_frames(60)
+	var form_hp38: float = main38o.boss.hp
+	await _wait_frames(80)
+	var fwd38: Vector3 = -main38o.player.global_transform.basis.z
+	fwd38.y = 0.0
+	main38o.boss.global_position = main38o.player.global_position + fwd38.normalized() * 5.0 + Vector3(0, 0.1, 0)
+	main38o.player.try_skill_slot(0)  # second recast: the breath
+	await _wait_frames(10)
+	_check(main38o.boss.hp < form_hp38, "v15: the form's second recast breathes fire on the boss in front")
+	main38o.queue_free()
+	await _wait_frames(3)
+
 	print("RESULT: passes=%d failures=%d" % [_passes, _failures])
 	get_tree().quit(1 if _failures > 0 else 0)
 

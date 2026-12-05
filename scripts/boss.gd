@@ -27,6 +27,13 @@ signal electrocuted                  ## Volt: his own strike conducted through w
 signal gravity_flip_warning
 signal gravity_flip_started
 signal gravity_flip_ended
+## v15 specials whose damage the boss applies itself (breath /
+## leap thrust / gravity pull-repel / feint abort): main only does
+## the presentation -- light, shake, sound, and the JUST display
+## when the player dodged through the firing instant. None of
+## these feed a steal layer; that contract is deliberate and is
+## pinned by the v15 tests.
+signal special_fired(kind: String, at: Vector3, just_dodged: bool)
 
 ## Ignis defaults, kept for compatibility with older callers/tests.
 const MAX_HP := 300.0
@@ -39,7 +46,7 @@ const CHARGE_TIME := 1.25
 const STAGGER_COUNTER := 2.0
 const STAGGER_WALL := 0.9
 
-enum State { INACTIVE, CHASE, MELEE_WINDUP, MELEE_STRIKE, TELEGRAPH, CHARGE_WINDUP, CHARGE, STAGGER, DOWNED }
+enum State { INACTIVE, CHASE, MELEE_WINDUP, MELEE_STRIKE, TELEGRAPH, CHARGE_WINDUP, CHARGE, STAGGER, DOWNED, BREATH, LEAP, PULL }
 
 ## Air attacks needed to knock the floating frame out of the sky.
 const TOPPLE_HITS := 5
@@ -119,6 +126,36 @@ var _flip_warn_t := 0.0
 var _flip_t := 0.0
 var _slow_t := 0.0
 var _slow_factor := 1.0
+
+# v15 attack variation: per-attack cooldowns and a no-repeat
+# memory, melee swing KINDS (slam / sweep / thrust / double) with
+# a planned queue per chain, telegraph variants for Gravia's
+# throws, and the state for the three boss specials (Ignis's
+# breath, Volt's leap thrust + charge feint, Gravia's pull-repel).
+var _attack_cds: Dictionary = {}  ## special id -> seconds left
+var _last_special := ""
+var _melee_kind := "slam"
+var _melee_kinds: Array = []
+var _tele_kind := ""        ## "" / "scatter" / "heavy" / "rain" (per telegraphed shot)
+var _tele_radius := -1.0    ## effective telegraph radius; -1 = the spec's area radius
+var _tele_ratio := 1.0
+var _seq_kind := ""         ## Gravia's chosen throw variant for the running sequence
+var _fire_damage_override := -1.0  ## read by get_area_damage() during a skill_fired emission
+var _breath_dir := Vector3.FORWARD
+var _breath_phase := ""     ## "tele" / "fire"
+var _breath_timer := 0.0
+var _breath_lane: MeshInstance3D
+var _breath_lane_mat: StandardMaterial3D
+var _leap_phase := ""       ## "windup" / "air" / "recover"
+var _leap_timer := 0.0
+var _leap_from := Vector3.ZERO
+var _leap_to := Vector3.ZERO
+var _leap_duration := 0.5
+var _pull_phase := ""       ## "warn" / "pull"
+var _pull_timer := 0.0
+var _feint_mode := ""       ## "" / "delay" / "cancel" (Volt's charge)
+var _feint_fired := false
+var _feint_force := ""      ## test/screenshot hook: force the next feint kind
 
 # Rig nodes.
 var _rig: Node3D
@@ -222,7 +259,51 @@ func _apply_spec() -> void:
 	_body_color = spec.get("body_color", _body_color)
 
 func get_area_damage() -> float:
-	return _area_damage
+	# Variant shots (Gravia's shards / heavy chunk) set a one-shot
+	# override for the duration of their skill_fired emission;
+	# main reads it synchronously inside the signal handler.
+	return _fire_damage_override if _fire_damage_override >= 0.0 else _area_damage
+
+## The radius the current telegraph actually threatens.
+func _eff_radius() -> float:
+	return _tele_radius if _tele_radius > 0.0 else _area_radius
+
+func _cd_ready(id: String) -> bool:
+	return float(_attack_cds.get(id, 0.0)) <= 0.0
+
+func _set_cd(id: String, t: float) -> void:
+	_attack_cds[id] = t
+
+## Test/screenshot hooks (v15).
+func last_special() -> String:
+	return _last_special
+
+func current_melee_kind() -> String:
+	return _melee_kind
+
+func telegraph_radius() -> float:
+	return _eff_radius()
+
+## Debug starters for tests and screenshot captures (v15).
+func debug_special(kind: String) -> void:
+	match kind:
+		"breath":
+			_begin_breath()
+		"leap":
+			_begin_leap()
+		"pull":
+			_begin_pull()
+
+func debug_throw_variant(kind: String) -> void:
+	_seq_kind = kind
+	_last_special = kind
+	_seq_left = 1
+	_apply_shot_params()
+	_begin_telegraph(0.9)
+
+func debug_force_feint(mode: String) -> void:
+	_feint_force = mode
+	_attack_cds.erase("feint")
 
 func get_melee_range() -> float:
 	return _melee_range
@@ -681,6 +762,25 @@ func _build_skill_visuals() -> void:
 	_lane.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_lane.visible = false
 
+	# Breath lane (Ignis, v15): the same strip language as the
+	# charge lane, wider, and its material alpha RAMPS as ignition
+	# nears -- the telegraph's rhythm is the brightening.
+	_breath_lane_mat = StandardMaterial3D.new()
+	_breath_lane_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_breath_lane_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_breath_lane_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	_breath_lane_mat.albedo_color = Color(1.0, 0.45, 0.12, 0.3)
+	_breath_lane_mat.emission_enabled = true
+	_breath_lane_mat.emission = Color(1.0, 0.4, 0.1)
+	_breath_lane_mat.emission_energy_multiplier = 1.4
+	_breath_lane = MeshInstance3D.new()
+	var bm := BoxMesh.new()
+	bm.size = Vector3(4.4, 0.05, 1.0)
+	_breath_lane.mesh = bm
+	_breath_lane.material_override = _breath_lane_mat
+	_breath_lane.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_breath_lane.visible = false
+
 func _attach_skill_visuals() -> void:
 	# Telegraph/pillar/bolt/lane live in the arena (parent), in world space.
 	if _telegraph_ring.get_parent() == null:
@@ -691,6 +791,7 @@ func _attach_skill_visuals() -> void:
 		get_parent().add_child(_pillar)
 		get_parent().add_child(_bolt)
 		get_parent().add_child(_lane)
+		get_parent().add_child(_breath_lane)
 
 func _hide_skill_visuals() -> void:
 	_telegraph_ring.visible = false
@@ -700,6 +801,7 @@ func _hide_skill_visuals() -> void:
 	_pillar.visible = false
 	_bolt.visible = false
 	_lane.visible = false
+	_breath_lane.visible = false
 
 ## Current world radius of the timing ring, or -1 while no timing
 ## guide is up. Verification reads this to prove the ring lands on
@@ -714,7 +816,9 @@ func telegraph_timing_radius() -> float:
 ## eases from TIMING_START x the blast radius down to exactly the
 ## blast radius, brightening as the instant approaches.
 func _update_timing_ring(frac: float, center: Vector3, y := 0.09) -> void:
-	var k := lerpf(1.0, TIMING_START, clampf(frac, 0.0, 1.0))
+	# The ring lands on the EFFECTIVE radius at the firing
+	# instant: variant telegraphs scale the whole guide with them.
+	var k := lerpf(1.0, TIMING_START, clampf(frac, 0.0, 1.0)) * (_eff_radius() / _area_radius)
 	_telegraph_timing.global_position = center + Vector3(0, y, 0)
 	_telegraph_timing.scale = Vector3(k, 0.15, k)
 	_telegraph_timing_mat.albedo_color.a = lerpf(0.95, 0.35, clampf(frac, 0.0, 1.0))
@@ -919,7 +1023,7 @@ func cleanup_visuals() -> void:
 		if is_instance_valid(e["node"]):
 			(e["node"] as Node).queue_free()
 	_shards.clear()
-	for n in [_telegraph_ring, _telegraph_inner, _telegraph_edge, _telegraph_timing, _pillar, _bolt, _lane]:
+	for n in [_telegraph_ring, _telegraph_inner, _telegraph_edge, _telegraph_timing, _pillar, _bolt, _lane, _breath_lane]:
 		if is_instance_valid(n) and (n as Node).get_parent() != null:
 			(n as Node).get_parent().remove_child(n)
 			(n as Node).queue_free()
@@ -998,6 +1102,12 @@ func motion_state() -> String:
 			return "stagger"
 		State.DOWNED:
 			return "downed"
+		State.BREATH:
+			return "breath_tele" if _breath_phase == "tele" else "breath_fire"
+		State.LEAP:
+			return "leap_" + _leap_phase
+		State.PULL:
+			return "pull_" + _pull_phase
 		State.CHASE:
 			return "walk" if _moving else "idle"
 	return "idle"
@@ -1012,6 +1122,8 @@ func _physics_process(delta: float) -> void:
 	_melee_cooldown = maxf(0.0, _melee_cooldown - delta)
 	_electrocuted_t = maxf(0.0, _electrocuted_t - delta)
 	_slow_t = maxf(0.0, _slow_t - delta)
+	for cid in _attack_cds:
+		_attack_cds[cid] = maxf(0.0, float(_attack_cds[cid]) - delta)
 	# Gravity flip (gravity core): while enraged she periodically
 	# warns, then reverses the sky for FLIP_TIME seconds. Warning
 	# and flip progression run even between states; only the
@@ -1074,23 +1186,33 @@ func _physics_process(delta: float) -> void:
 			velocity = Vector3(planar.x, -9.8 if not is_on_floor() else 0.0, planar.z)
 			move_and_slide()
 			_clamp_to_arena()
-			if dist <= _melee_range and _melee_cooldown <= 0.0:
-				_melee_chain_left = _melee_chain_e if enraged else _melee_chain_n
-				# A broken arm never strikes: start with the sound one.
-				_melee_use_left_arm = _arm_broken["arm_r"] and not _arm_broken["arm_l"]
-				if _arm_broken["arm_r"] and _arm_broken["arm_l"]:
-					_melee_chain_left = 1  # both cores gone: a single body slam
-				_begin_melee_windup(_melee_windup)
+			if _melee_cooldown <= 0.0 and dist <= _melee_range + 1.0:
+				# Plan the chain's swing KINDS first (v15): a sweep
+				# or a spear thrust reaches further than a slam, so
+				# the plan decides whether this is in range at all.
+				var plan := _plan_melee_kinds(_melee_chain_e if enraged else _melee_chain_n)
+				var reach := _melee_range + (0.9 if String(plan[0]) in ["sweep", "thrust"] else 0.0)
+				if dist <= reach:
+					_melee_kinds = plan
+					_melee_chain_left = plan.size()
+					# A broken arm never strikes: start with the sound one.
+					_melee_use_left_arm = _arm_broken["arm_r"] and not _arm_broken["arm_l"]
+					if _arm_broken["arm_r"] and _arm_broken["arm_l"]:
+						_melee_chain_left = 1  # both cores gone: a single body slam
+						_melee_kinds = ["slam"]
+					_begin_melee_windup(_windup_for_kind(String(_melee_kinds[0]), true))
 			if _state == State.CHASE:
 				_skill_timer -= delta
 				if _skill_timer <= 0.0 and dist <= SKILL_RANGE:
 					if _seq_continue:
 						_seq_continue = false
 						_begin_telegraph(_telegraph_chain_t)
+					elif _try_special(dist):
+						pass  # a boss special (breath / leap / pull) took this slot
 					elif _has_charge and _next_is_charge and dist > _melee_range + 1.2:
 						_next_is_charge = false
 						_charge_chain_left = 1 if enraged else 0
-						_begin_charge()
+						_begin_charge(true)
 					else:
 						if _has_charge:
 							_next_is_charge = true
@@ -1101,14 +1223,21 @@ func _physics_process(delta: float) -> void:
 			if _windup_timer <= 0.0:
 				_do_melee_strike(dist)
 		State.MELEE_STRIKE:
-			velocity = Vector3.ZERO
+			if _melee_kind == "thrust":
+				# The thrust carries him forward through the strike.
+				var tfwd := -global_transform.basis.z
+				velocity = Vector3(tfwd.x * 4.2, -9.8 if not is_on_floor() else 0.0, tfwd.z * 4.2)
+				move_and_slide()
+				_clamp_to_arena()
+			else:
+				velocity = Vector3.ZERO
 			_strike_timer -= delta
 			if _strike_timer <= 0.0:
 				if _melee_chain_left > 0 and dist <= _melee_range + 1.4:
 					var other_broken: bool = _arm_broken["arm_r"] if _melee_use_left_arm else _arm_broken["arm_l"]
 					if not other_broken:
 						_melee_use_left_arm = not _melee_use_left_arm
-					_begin_melee_windup(_melee_windup_chain)
+					_begin_melee_windup(_windup_for_kind(String(_melee_kinds[0]) if not _melee_kinds.is_empty() else "slam", false))
 				else:
 					_melee_cooldown = _melee_cooldown_t
 					_state = State.CHASE
@@ -1116,7 +1245,7 @@ func _physics_process(delta: float) -> void:
 			velocity = Vector3.ZERO
 			_telegraph_timer -= delta
 			var frac := clampf(_telegraph_timer / _telegraph_duration, 0.0, 1.0)
-			_telegraph_inner.scale = Vector3(frac, 1.0, frac)
+			_telegraph_inner.scale = Vector3(frac * _tele_ratio, 1.0, frac * _tele_ratio)
 			_update_timing_ring(frac, _telegraph_center)
 			if _telegraph_timer <= 0.0:
 				_fire_skill()
@@ -1131,7 +1260,11 @@ func _physics_process(delta: float) -> void:
 			_telegraph_timing.scale = Vector3(cr, 0.15, cr)
 			_telegraph_timing_mat.albedo_color.a = lerpf(0.95, 0.35, cfrac)
 			_telegraph_timing.visible = true
-			if _charge_windup_timer <= 0.0:
+			if _feint_mode == "cancel" and not _feint_fired \
+					and _charge_windup_timer <= _charge_windup_duration * 0.45:
+				_feint_fired = true
+				_abort_charge_feint()
+			elif _charge_windup_timer <= 0.0:
 				_lane.visible = false
 				_telegraph_timing.visible = false
 				_state = State.CHARGE
@@ -1157,18 +1290,114 @@ func _physics_process(delta: float) -> void:
 			if _downed_timer <= 0.0:
 				_state = State.CHASE
 				_skill_timer = maxf(_skill_timer, 1.2)
+		State.BREATH:
+			velocity = Vector3.ZERO
+			_breath_timer -= delta
+			if _breath_phase == "tele":
+				var bfrac := clampf(_breath_timer / 0.95, 0.0, 1.0)
+				_update_timing_ring(bfrac, global_position + _breath_dir * 4.25)
+				_breath_lane_mat.albedo_color.a = lerpf(0.85, 0.3, bfrac)
+				if _breath_timer <= 0.0:
+					_fire_breath()
+			elif _breath_timer <= 0.0:
+				_telegraph_timing.visible = false
+				_state = State.CHASE
+				_skill_timer = maxf(_skill_timer, (_skill_interval_e if enraged else _skill_interval) * 0.75)
+		State.LEAP:
+			velocity = Vector3.ZERO
+			_leap_timer -= delta
+			match _leap_phase:
+				"windup":
+					var lfrac := clampf(_leap_timer / 0.5, 0.0, 1.0)
+					_update_timing_ring(lfrac, _leap_to)
+					if _leap_timer <= 0.0:
+						_hide_telegraph_only()
+						_tele_radius = -1.0
+						_leap_phase = "air"
+						_leap_duration = clampf(_leap_from.distance_to(_leap_to) / 13.0, 0.32, 0.62)
+						_leap_timer = _leap_duration
+						_leap_from = global_position
+				"air":
+					var lt := 1.0 - clampf(_leap_timer / maxf(0.01, _leap_duration), 0.0, 1.0)
+					var lpos := _leap_from.lerp(_leap_to, lt)
+					lpos.y = lerpf(_leap_from.y, _leap_to.y, lt) + sin(lt * PI) * 2.1
+					global_position = lpos
+					if _leap_timer <= 0.0:
+						_land_leap()
+				"recover":
+					if _leap_timer <= 0.0:
+						_state = State.CHASE
+						_skill_timer = maxf(_skill_timer, 0.9)
+		State.PULL:
+			velocity = Vector3.ZERO
+			_pull_timer -= delta
+			if _pull_phase == "warn":
+				var pfrac := clampf(_pull_timer / 0.7, 0.0, 1.0)
+				_update_timing_ring(pfrac, global_position)
+				if _pull_timer <= 0.0:
+					_pull_phase = "pull"
+					_pull_timer = 1.1
+					_tele_radius = 3.4
+					_place_telegraph(global_position)  # the ring shrinks to the blast radius
+			else:
+				# The drag: the air itself bends toward her. A
+				# dodging player (i-frames) slips the current.
+				if target and not _player_dodging():
+					var pto: Vector3 = global_position - target.global_position
+					pto.y = 0.0
+					if pto.length() <= 6.8 and pto.length() > 1.2:
+						(target as Node3D).global_position += pto.normalized() * 3.4 * delta
+				_telegraph_timing.global_position = global_position + Vector3(0, 0.09, 0)
+				var pulse := (1.0 + 0.05 * sin(_time * 18.0)) * _tele_ratio
+				_telegraph_timing.scale = Vector3(pulse, 0.15, pulse)
+				_telegraph_timing.visible = true
+				if _pull_timer <= 0.0:
+					_fire_pull()
 		State.STAGGER:
 			velocity = Vector3.ZERO
 			_stagger_timer -= delta
 			if _stagger_timer <= 0.0:
 				if _after_stagger == "charge" and _charge_chain_left > 0:
 					_charge_chain_left -= 1
-					_begin_charge()
+					_begin_charge(true)
 				else:
 					_state = State.CHASE
 					_skill_timer = maxf(_skill_timer, 0.9)
 
+## The chain's swing plan (v15): which KIND each swing of the
+## coming chain is. The spear knight leads with his thrust (the
+## proposal's signature: 雷槍の突き); flame and gravity builds mix
+## a wide sweep into the slams; an enraged Ignis sometimes opens
+## with the double slam. Both arm cores gone = a plain body slam.
+func _plan_melee_kinds(chain_n: int) -> Array:
+	if _arm_broken["arm_r"] and _arm_broken["arm_l"]:
+		return ["slam"]
+	var core := String(spec.get("core_id", ""))
+	if core == "flame" and enraged and _cd_ready("double") and randf() < 0.5:
+		_set_cd("double", 6.0)
+		return ["double"]
+	var kinds: Array
+	if _has_spear:
+		kinds = ["thrust", "sweep", "thrust"]
+	elif core == "flame" or core == "gravity":
+		kinds = ["sweep", "slam", "sweep"] if randf() < 0.55 else ["slam", "sweep", "slam"]
+	else:
+		kinds = ["slam", "slam", "slam"]
+	return kinds.slice(0, maxi(chain_n, 1))
+
+func _windup_for_kind(kind: String, first: bool) -> float:
+	var base := _melee_windup if first else _melee_windup_chain
+	match kind:
+		"sweep":
+			return base + 0.08
+		"double":
+			return 0.62
+		"thrust":
+			return maxf(base, 0.45)
+	return base
+
 func _begin_melee_windup(duration: float) -> void:
+	_melee_kind = String(_melee_kinds.pop_front()) if not _melee_kinds.is_empty() else "slam"
 	_state = State.MELEE_WINDUP
 	_windup_duration = duration
 	_windup_timer = duration
@@ -1185,21 +1414,51 @@ func _do_melee_strike(dist: float) -> void:
 	_state = State.MELEE_STRIKE
 	_strike_timer = 0.3
 	_melee_chain_left -= 1
-	var hand_pos := global_position + -global_transform.basis.z * 2.6 + Vector3(0, 0.2, 0)
+	# Swing kinds (v15) differ in reach, arc and weight -- that is
+	# what makes each one a different dodge: step THROUGH the
+	# narrow thrust, get OUT of the wide sweep, jump the double
+	# slam's floor shock. All of them still report melee_struck,
+	# so a just dodge feeds the "melee" steal layers exactly like
+	# the plain slam always did (condition contract, v15 tests).
+	var range_b := _melee_range
+	var arc_dot := 0.31
+	var dmg_mult := 1.0
+	match _melee_kind:
+		"sweep":
+			range_b += 1.0
+			arc_dot = -0.05
+			dmg_mult = 0.8
+		"thrust":
+			range_b += 1.3
+			arc_dot = 0.72
+			dmg_mult = 1.25
+		"double":
+			range_b += 1.1
+			dmg_mult = 1.5
+	var hand_pos := global_position + -global_transform.basis.z * (3.4 if _melee_kind == "thrust" else 2.6) + Vector3(0, 0.2, 0)
 	emit_signal("ground_slam", hand_pos)
 	emit_signal("melee_struck", hand_pos)
-	if dist <= _melee_range + 0.5 and _target_in_front():
-		if target.has_method("take_damage"):
-			var dmg := _melee_damage
-			if _arm_broken["arm_r"] and _arm_broken["arm_l"]:
-				dmg *= 0.55  # no arms left to swing: the slam is weaker
-			target.take_damage(dmg, global_position)
+	var hit := false
+	if _melee_kind == "double":
+		# A floor shockwave: a player who is airborne at the
+		# impact is simply not standing in it.
+		var grounded := true
+		if target is CharacterBody3D:
+			grounded = (target as CharacterBody3D).is_on_floor()
+		hit = dist <= range_b + 0.5 and grounded
+	else:
+		hit = dist <= range_b + 0.5 and _target_in_front(arc_dot)
+	if hit and target.has_method("take_damage"):
+		var dmg := _melee_damage * dmg_mult
+		if _arm_broken["arm_r"] and _arm_broken["arm_l"]:
+			dmg *= 0.55  # no arms left to swing: the slam is weaker
+		target.take_damage(dmg, global_position)
 
 ## The slam lands in a frontal arc only (v12): the boss never
 ## re-aims once the windup starts (rotation happens in CHASE
 ## only), so stepping beside or behind it during the windup is a
 ## clean dodge -- the same rule the mobs follow.
-func _target_in_front() -> bool:
+func _target_in_front(min_dot := 0.31) -> bool:
 	if target == null:
 		return false
 	var fwd := -global_transform.basis.z
@@ -1208,7 +1467,20 @@ func _target_in_front() -> bool:
 	to.y = 0.0
 	if fwd.length() < 0.01 or to.length() < 0.01:
 		return true
-	return fwd.normalized().dot(to.normalized()) >= 0.31
+	return fwd.normalized().dot(to.normalized()) >= min_dot
+
+## Is the player inside a dodge right now? Mirrors main's just
+## window (i-frames, or a dodge started within the last 320 ms),
+## so boss-applied specials judge the dodge by the same rule the
+## area skills use.
+func _player_dodging() -> bool:
+	if target == null:
+		return false
+	if target.has_method("is_invincible") and target.is_invincible():
+		return true
+	if target.has_method("msec_since_dodge_start"):
+		return int(target.msec_since_dodge_start()) <= 320
+	return false
 
 func _clamp_to_arena() -> void:
 	global_position = MeshKit.clamp_to_radius(global_position, Vector3.ZERO, ARENA_RADIUS)
@@ -1218,26 +1490,240 @@ func _clamp_to_arena() -> void:
 func _default_telegraph_time() -> float:
 	return _telegraph_t_e if enraged else _telegraph_t
 
+## Boss specials (v15): one per boss, rolled at the skill-decision
+## point with a distance band, a cooldown and a no-immediate-
+## repeat rule, so a fight keeps changing its question instead of
+## looping the same two attacks. Each special's counterplay is a
+## different verb: leave the lane (breath), leave the locked
+## circle (leap), outrun the drag (pull).
+func _try_special(dist: float) -> bool:
+	var core := String(spec.get("core_id", ""))
+	if core == "flame":
+		if dist >= 4.5 and dist <= 11.5 and _cd_ready("breath") \
+				and _last_special != "breath" and randf() < 0.55:
+			_begin_breath()
+			return true
+	elif core == "gravity":
+		if dist <= 10.5 and _cd_ready("pull") \
+				and _last_special != "pull" and randf() < 0.45:
+			_begin_pull()
+			return true
+	if _has_spear:
+		if dist >= 4.8 and dist <= 9.8 and _cd_ready("leap") \
+				and _last_special != "leap" and randf() < 0.5:
+			_begin_leap()
+			return true
+	return false
+
+# ------------------------------------------------- breath (Ignis)
+
+## Flame breath (proposal ch.06 names it: 炎ブレス): a lane of
+## fire from the furnace mouth. The lane is the telegraph -- it
+## brightens as the ignition nears and a timing ring closes on
+## the lane's reach -- and the direction locks when it starts.
+func _begin_breath() -> void:
+	_attach_skill_visuals()
+	_last_special = "breath"
+	_set_cd("breath", 7.0)
+	_state = State.BREATH
+	_breath_phase = "tele"
+	_breath_timer = 0.95
+	if target:
+		var to: Vector3 = target.global_position - global_position
+		to.y = 0.0
+		_breath_dir = to.normalized() if to.length() > 0.1 else -global_transform.basis.z
+	rotation.y = atan2(_breath_dir.x, _breath_dir.z) + PI
+	_tele_radius = 4.3
+	_breath_lane.scale = Vector3(1.0, 1.0, 8.5)
+	_breath_lane.global_position = global_position + _breath_dir * 4.25 + Vector3(0, 0.09, 0)
+	_breath_lane.rotation.y = atan2(_breath_dir.x, _breath_dir.z) + PI
+	_breath_lane.visible = true
+	_update_timing_ring(1.0, global_position + _breath_dir * 4.25)
+
+func _fire_breath() -> void:
+	_breath_phase = "fire"
+	_breath_timer = 0.38
+	_breath_lane.visible = false
+	_telegraph_timing.visible = false
+	_tele_radius = -1.0
+	var mid := global_position + _breath_dir * 4.25
+	# The flame itself: the pillar column stretched along the lane.
+	_pillar.global_position = mid + Vector3(0, 3.5, 0)
+	_pillar.rotation.y = atan2(_breath_dir.x, _breath_dir.z)
+	_pillar.scale = Vector3(0.8, 1.0, 1.85)
+	_pillar.visible = true
+	_pillar_timer = 0.38
+	emit_signal("ground_slam", global_position + _breath_dir * 2.6)
+	emit_signal("ground_slam", global_position + _breath_dir * 6.2)
+	# Damage: the fan in front of the furnace mouth. Dodging
+	# through the ignition inside the fan is a clean avoid -- it
+	# earns the JUST display but feeds no steal layer (spec, v15).
+	var just := false
+	if target:
+		var to: Vector3 = target.global_position - global_position
+		to.y = 0.0
+		if to.length() <= 8.8 and to.length() > 0.1 \
+				and _breath_dir.dot(to.normalized()) >= 0.83:
+			if _player_dodging():
+				just = true
+			elif target.has_method("take_damage"):
+				target.take_damage(_area_damage * 0.9, global_position)
+	emit_signal("special_fired", "breath", mid, just)
+
+# ------------------------------------------------- leap thrust (Volt)
+
+## The leaping spear thrust: he crouches, the landing circle locks
+## where the player stands NOW, and he comes down on it. Leaving
+## the circle -- or dodging at the landing -- is the whole answer.
+func _begin_leap() -> void:
+	_attach_skill_visuals()
+	_last_special = "leap"
+	_set_cd("leap", 6.5)
+	_state = State.LEAP
+	_leap_phase = "windup"
+	_leap_timer = 0.5
+	_leap_from = global_position
+	_leap_to = target.global_position if target else global_position
+	_leap_to.y = global_position.y
+	rotation.y = atan2(_leap_to.x - global_position.x, _leap_to.z - global_position.z) + PI
+	_tele_radius = 2.3
+	_place_telegraph(_leap_to)
+	_update_timing_ring(1.0, _leap_to)
+
+func _land_leap() -> void:
+	_leap_phase = "recover"
+	_leap_timer = 0.45
+	global_position.y = _leap_to.y
+	emit_signal("ground_slam", _leap_to)
+	var just := false
+	if target:
+		var to: Vector3 = target.global_position - _leap_to
+		to.y = 0.0
+		if to.length() <= 2.3:
+			if _player_dodging():
+				just = true
+			elif target.has_method("take_damage"):
+				target.take_damage(_melee_damage * 1.6, global_position)
+	emit_signal("special_fired", "leap", _leap_to, just)
+
+# ------------------------------------------------- pull & repel (Gravia)
+
+## She bends the room: a warning ring at her feet, a breath of
+## drag toward her, then the repel blast. Running outruns the
+## drag (3.4 vs the hero's 6.0), dodging slips it entirely, and
+## riding it in is a free approach -- she is stationary and
+## punishable the whole time.
+func _begin_pull() -> void:
+	_attach_skill_visuals()
+	_last_special = "pull"
+	_set_cd("pull", 9.0)
+	_state = State.PULL
+	_pull_phase = "warn"
+	_pull_timer = 0.7
+	_tele_radius = 5.6
+	_place_telegraph(global_position)
+	_update_timing_ring(1.0, global_position)
+
+func _fire_pull() -> void:
+	_hide_telegraph_only()
+	_tele_radius = -1.0
+	_state = State.CHASE
+	_skill_timer = maxf(_skill_timer, 1.0)
+	emit_signal("ground_slam", global_position)
+	var just := false
+	if target:
+		var to: Vector3 = target.global_position - global_position
+		to.y = 0.0
+		if to.length() <= 3.4:
+			if _player_dodging():
+				just = true
+			elif target.has_method("take_damage"):
+				target.take_damage(_area_damage * 0.9, global_position)
+				if to.length() > 0.1:
+					(target as Node3D).global_position += to.normalized() * 2.0
+	emit_signal("special_fired", "pull", global_position, just)
+
+# ------------------------------------------------- sequences & telegraphs
+
 func _begin_skill_sequence() -> void:
-	_seq_left = _seq_e if enraged else _seq_n
+	_seq_kind = ""
+	_tele_kind = ""
+	_tele_radius = -1.0
+	if String(spec.get("core_id", "")) == "gravity":
+		# Gravia's throws come in kinds (v15): a tracking rain of
+		# shards, a three-way scatter, one heavy chunk -- chosen
+		# with cooldowns and no immediate repeat. The plain single
+		# throw (the reflect teacher) stays the fallback and the
+		# most common: the rank I condition depends on it.
+		var options: Array = []
+		if _cd_ready("rain") and _last_special != "rain":
+			options.append(["rain", 0.30, 9.0])
+		if _cd_ready("scatter") and _last_special != "scatter":
+			options.append(["scatter", 0.25, 10.0])
+		if _cd_ready("heavy") and _last_special != "heavy":
+			options.append(["heavy", 0.25, 8.0])
+		for opt in options:
+			if randf() < float(opt[1]):
+				_seq_kind = String(opt[0])
+				_last_special = _seq_kind
+				_set_cd(_seq_kind, float(opt[2]))
+				break
+	match _seq_kind:
+		"rain":
+			_seq_left = 4
+		"heavy", "scatter":
+			_seq_left = 1
+		_:
+			_seq_left = _seq_e if enraged else _seq_n
+	_apply_shot_params()
 	_begin_telegraph(_default_telegraph_time())
+
+## Per-shot telegraph parameters for the running sequence kind.
+func _apply_shot_params() -> void:
+	match _seq_kind:
+		"rain":
+			_tele_kind = "rain"
+			_tele_radius = 1.5
+		"heavy":
+			_tele_kind = "heavy"
+			_tele_radius = _area_radius * 1.45
+		"scatter":
+			_tele_kind = "scatter"
+			_tele_radius = 3.8
+		_:
+			_tele_kind = ""
+			_tele_radius = -1.0
 
 func _begin_telegraph(duration := -1.0) -> void:
 	_attach_skill_visuals()
+	# A plain telegraph (not a sequence shot) always threatens the
+	# spec radius: variant radii belong to their own state and
+	# must never leak into an unrelated telegraph.
+	if _tele_kind == "":
+		_tele_radius = -1.0
 	_state = State.TELEGRAPH
 	_telegraph_duration = duration if duration > 0.0 else _default_telegraph_time()
 	_telegraph_timer = _telegraph_duration
 	_telegraph_center = target.global_position
 	_telegraph_center.y = 0.0
-	_telegraph_ring.global_position = _telegraph_center + Vector3(0, 0.05, 0)
-	_telegraph_inner.global_position = _telegraph_center + Vector3(0, 0.06, 0)
-	_telegraph_edge.global_position = _telegraph_center + Vector3(0, 0.07, 0)
+	_place_telegraph(_telegraph_center)
+	_update_timing_ring(1.0, _telegraph_center)
+	emit_signal("skill_telegraphed", _telegraph_center)
+
+## Position the telegraph disc set at a center, scaled to the
+## EFFECTIVE radius: variant shots shrink or widen the ring, and
+## the ring always shows the radius that will actually land.
+func _place_telegraph(center: Vector3) -> void:
+	_tele_ratio = _eff_radius() / _area_radius
+	_telegraph_ring.global_position = center + Vector3(0, 0.05, 0)
+	_telegraph_inner.global_position = center + Vector3(0, 0.06, 0)
+	_telegraph_edge.global_position = center + Vector3(0, 0.07, 0)
+	_telegraph_ring.scale = Vector3(_tele_ratio, 1.0, _tele_ratio)
+	_telegraph_inner.scale = Vector3(_tele_ratio, 1.0, _tele_ratio)
+	_telegraph_edge.scale = Vector3(_tele_ratio, 0.15, _tele_ratio)
 	_telegraph_ring.visible = true
 	_telegraph_inner.visible = true
 	_telegraph_edge.visible = true
-	_telegraph_inner.scale = Vector3.ONE
-	_update_timing_ring(1.0, _telegraph_center)
-	emit_signal("skill_telegraphed", _telegraph_center)
 
 func _fire_skill() -> void:
 	_telegraph_ring.visible = false
@@ -1248,7 +1734,15 @@ func _fire_skill() -> void:
 		# Gravity core: the telegraph marks where the thrown rubble
 		# will land. The damage (and its just-dodge judgement) happens
 		# at landing, via the rubble's own signal.
-		_spawn_rubble()
+		match _tele_kind:
+			"heavy":
+				_spawn_rubble_variant("heavy")
+			"scatter":
+				_spawn_rubble_variant("scatter")
+			"rain":
+				_spawn_rubble_variant("rain")
+			_:
+				_spawn_rubble()
 	elif _area_tag == "strike":
 		_regenerate_bolt()
 		_bolt.global_position = _telegraph_center + Vector3(0, 5.0, 0)
@@ -1259,6 +1753,8 @@ func _fire_skill() -> void:
 		emit_signal("skill_fired", _telegraph_center, _area_radius, _area_tag)
 	else:
 		_pillar.global_position = _telegraph_center + Vector3(0, 3.5, 0)
+		_pillar.scale = Vector3.ONE  # the breath borrows this mesh, stretched
+		_pillar.rotation = Vector3.ZERO
 		_pillar.visible = true
 		_pillar_timer = 0.35
 		emit_signal("skill_fired", _telegraph_center, _area_radius, _area_tag)
@@ -1269,6 +1765,9 @@ func _fire_skill() -> void:
 		_skill_timer = 0.5
 	else:
 		_seq_left = 0
+		_seq_kind = ""
+		_tele_kind = ""
+		_tele_radius = -1.0
 		_skill_timer = _skill_interval_e if enraged else _skill_interval
 
 # ---------------------------------------------------------------- rubble (gravity core)
@@ -1276,18 +1775,51 @@ func _fire_skill() -> void:
 ## Gravia throws a chunk of the ruins themselves. It arcs to the
 ## telegraphed point; the player can bat it back mid-flight.
 func _spawn_rubble() -> void:
+	_make_rubble(_telegraph_center, 0.8, 1.0, _area_radius, _area_damage, true, Rubble.REFLECT_DAMAGE)
+
+## The throw variants (v15). Heavy: one slow, wide, hard chunk --
+## still reflectable, and batting it back hurts her more. Rain /
+## scatter: small shards that can NOT be reflected (they carry no
+## marker and never join the reflectable group), so the rank I
+## condition's supply of reflectable throws is never diluted by
+## them -- the plain single throw remains the teacher.
+func _spawn_rubble_variant(kind: String) -> void:
+	match kind:
+		"heavy":
+			_make_rubble(_telegraph_center, 1.15, 1.7, _area_radius * 1.45, _area_damage * 1.5, true, 22.0)
+		"rain":
+			_make_rubble(_telegraph_center, 0.65, 0.6, 1.5, _area_damage * 0.5, false, 0.0)
+		"scatter":
+			var ang := randf() * TAU
+			var side := Vector3(cos(ang), 0.0, sin(ang)) * 2.3
+			for off in [Vector3.ZERO, side, -side]:
+				var c: Vector3 = MeshKit.clamp_to_radius(_telegraph_center + off, Vector3.ZERO, ARENA_RADIUS - 0.6)
+				_make_rubble(c, 0.7, 0.55, 1.5, _area_damage * 0.45, false, 0.0)
+
+func _make_rubble(to: Vector3, flight: float, vscale: float, land_radius: float,
+		land_damage: float, can_reflect: bool, reflect_damage: float) -> Rubble:
 	var r := Rubble.new()
+	r.can_reflect = can_reflect
+	r.visual_scale = vscale
+	r.land_radius = land_radius
+	r.land_damage = land_damage
+	r.reflect_damage = reflect_damage
 	get_parent().add_child(r)
 	var from := global_position + Vector3(0, 3.1, 0) + -global_transform.basis.z * 0.6
-	r.setup(self, from, _telegraph_center)
+	r.setup(self, from, to, flight)
 	r.landed.connect(_on_rubble_landed)
 	r.hit_boss.connect(_on_rubble_hit_boss)
 	_active_rubbles.append(r)
+	return r
 
 func _on_rubble_landed(r: Rubble) -> void:
 	_active_rubbles.erase(r)
 	emit_signal("ground_slam", r.target_point)
-	emit_signal("skill_fired", r.target_point, _area_radius, "rubble_land")
+	# Each chunk carries its own landing radius and damage; the
+	# override lets main judge THIS chunk, not the spec average.
+	_fire_damage_override = r.land_damage
+	emit_signal("skill_fired", r.target_point, r.land_radius, "rubble_land")
+	_fire_damage_override = -1.0
 
 func _on_rubble_hit_boss(r: Rubble) -> void:
 	_active_rubbles.erase(r)
@@ -1307,12 +1839,35 @@ func _dismiss_rubbles() -> void:
 
 # ---------------------------------------------------------------- charge
 
-func _begin_charge() -> void:
+func _begin_charge(allow_feint := false) -> void:
 	_attach_skill_visuals()
 	if _arc_tip != null:
 		_arc_tip.restart()
 	_state = State.CHARGE_WINDUP
-	_charge_windup_duration = CHARGE_WINDUP_ENRAGED if enraged else CHARGE_WINDUP
+	# Feint (v15): the spear knight sometimes lies with his windup.
+	# "delay" stretches the windup -- the timing ring follows the
+	# REAL duration, so the guide never lies. "cancel" aborts the
+	# charge mid-windup and turns it into a lightning strike at the
+	# player's feet instead. The tell is honest: during ANY feint
+	# windup the spear's core sheds arcs (a normal windup does not).
+	# Feints roll only on AI-initiated charges (allow_feint): a
+	# charge begun by a script/test keeps the plain contract.
+	_feint_mode = ""
+	_feint_fired = false
+	var windup := CHARGE_WINDUP_ENRAGED if enraged else CHARGE_WINDUP
+	if _has_spear and ((allow_feint and _cd_ready("feint")) or _feint_force != "") \
+			and target and global_position.distance_to(target.global_position) > 6.0:
+		_set_cd("feint", 8.0)
+		if _feint_force != "":
+			_feint_mode = _feint_force
+			_feint_force = ""
+		elif randf() < 0.5:
+			_feint_mode = "delay"
+		else:
+			_feint_mode = "cancel"
+		if _feint_mode == "delay":
+			windup = randf_range(1.0, 1.35)
+	_charge_windup_duration = windup
 	_charge_windup_timer = _charge_windup_duration
 	if target:
 		var to: Vector3 = target.global_position - global_position
@@ -1328,6 +1883,20 @@ func _begin_charge() -> void:
 	_lane.rotation.y = atan2(_charge_dir.x, _charge_dir.z) + PI
 	_lane.visible = true
 
+## The cancel feint's payoff: the charge dissolves in a burst of
+## arcs and a standard lightning strike telegraph opens at the
+## player's position instead -- judged by the normal "strike"
+## path, so it feeds the steal layers like any other strike.
+func _abort_charge_feint() -> void:
+	_lane.visible = false
+	_telegraph_timing.visible = false
+	if _arc_tip != null:
+		_arc_tip.restart()
+	if _arc_core != null:
+		_arc_core.restart()
+	emit_signal("special_fired", "feint", global_position, false)
+	_begin_telegraph(_telegraph_chain_t)
+
 func _end_charge() -> void:
 	# Brief recovery after a charge; while enraged, one follow-up
 	# charge is chained after this pause (re-aimed at the player).
@@ -1342,6 +1911,7 @@ func _enter_stagger(duration: float) -> void:
 	_state = State.STAGGER
 	_lane.visible = false
 	_telegraph_timing.visible = false
+	_melee_kinds.clear()
 
 # ---------------------------------------------------------------- motion
 
@@ -1409,18 +1979,49 @@ func _process(delta: float) -> void:
 			_core_light.light_energy = lerpf(1.4, 4.5, prog)
 			blend = 16.0
 		"melee_windup":
-			# Big anticipation: striking arm goes high, torso twists away.
+			# Big anticipation, and the SHAPE of it names the swing
+			# (v15): a slam winds straight up, a sweep winds out to
+			# the side with a deep torso twist, a thrust pulls the
+			# spear straight back, the double slam raises both arms.
 			var prog := 1.0 - clampf(_windup_timer / _windup_duration, 0.0, 1.0)
 			var wind_arm := Vector3(lerpf(0.0, 2.95, prog), 0, -0.25 * prog)
 			var rest_arm := Vector3(lerpf(0.0, 0.5, prog), 0, 0.3 * prog)
-			if _melee_use_left_arm:
-				t_arm_l = wind_arm
-				t_arm_r = rest_arm
-			else:
-				t_arm_r = wind_arm
-				t_arm_l = rest_arm
-			t_body.y = -0.38 * prog
-			t_body.x = -0.1 * prog
+			match _melee_kind:
+				"sweep":
+					var side := 1.0 if _melee_use_left_arm else -1.0
+					var sweep_arm := Vector3(lerpf(0.0, 0.95, prog), 0, lerpf(0.0, 1.45 * side, prog))
+					if _melee_use_left_arm:
+						t_arm_l = sweep_arm
+						t_arm_r = rest_arm
+					else:
+						t_arm_r = sweep_arm
+						t_arm_l = rest_arm
+					t_body.y = -0.55 * prog
+					t_body.x = -0.08 * prog
+				"thrust":
+					var aim_arm := Vector3(lerpf(0.0, 0.95, prog), 0, -0.08 * prog)
+					if _melee_use_left_arm:
+						t_arm_l = aim_arm
+						t_arm_r = rest_arm
+					else:
+						t_arm_r = aim_arm
+						t_arm_l = rest_arm
+					t_body.y = -0.3 * prog
+					t_body.x = 0.12 * prog
+				"double":
+					t_arm_r = wind_arm
+					t_arm_l = Vector3(wind_arm.x, 0, -wind_arm.z)
+					t_body.x = -0.16 * prog
+					t_rig_y = -0.08 * prog
+				_:
+					if _melee_use_left_arm:
+						t_arm_l = wind_arm
+						t_arm_r = rest_arm
+					else:
+						t_arm_r = wind_arm
+						t_arm_l = rest_arm
+					t_body.y = -0.38 * prog
+					t_body.x = -0.1 * prog
 			t_head.y = 0.2 * prog
 			# v12: the core visibly charges with the windup, the
 			# same cue language as the cast and the charge.
@@ -1429,22 +2030,57 @@ func _process(delta: float) -> void:
 				_core_light.light_energy = lerpf(1.4, 4.2, prog)
 			blend = 14.0
 		"melee_strike":
-			# The slam: arm crashes down, torso pitches into it.
-			var slam := Vector3(0.55, 0, 0.1)
-			var up := Vector3(2.6, 0, -0.3)
-			if _melee_use_left_arm:
-				t_arm_l = slam
-				t_arm_r = up * 0.3
-			else:
-				t_arm_r = slam
-				t_arm_l = up * 0.3
-			t_body.x = 0.3
-			t_body.y = 0.15
-			t_rig_y = -0.12
+			match _melee_kind:
+				"sweep":
+					# The arm whips ACROSS the body: a wide flat arc.
+					var side := 1.0 if _melee_use_left_arm else -1.0
+					var across := Vector3(0.95, 0, -1.25 * side)
+					var up2 := Vector3(2.6, 0, -0.3)
+					if _melee_use_left_arm:
+						t_arm_l = across
+						t_arm_r = up2 * 0.3
+					else:
+						t_arm_r = across
+						t_arm_l = up2 * 0.3
+					t_body.x = 0.2
+					t_body.y = 0.45
+					t_rig_y = -0.06
+				"thrust":
+					# Spear levelled and driven straight through.
+					var drive := Vector3(1.5, 0, -0.05)
+					var back := Vector3(-0.7, 0, 0.2)
+					if _melee_use_left_arm:
+						t_arm_l = drive
+						t_arm_r = back
+					else:
+						t_arm_r = drive
+						t_arm_l = back
+					t_body.x = 0.38
+					t_body.y = 0.12
+					t_rig_y = -0.04
+				"double":
+					# Both fists come down together: the floor answers.
+					t_arm_r = Vector3(0.55, 0, 0.1)
+					t_arm_l = Vector3(0.55, 0, -0.1)
+					t_body.x = 0.34
+					t_rig_y = -0.2
+				_:
+					# The slam: arm crashes down, torso pitches into it.
+					var slam := Vector3(0.55, 0, 0.1)
+					var up := Vector3(2.6, 0, -0.3)
+					if _melee_use_left_arm:
+						t_arm_l = slam
+						t_arm_r = up * 0.3
+					else:
+						t_arm_r = slam
+						t_arm_l = up * 0.3
+					t_body.x = 0.3
+					t_body.y = 0.15
+					t_rig_y = -0.12
 			blend = 42.0
 		"charge_windup":
 			# Crouched coil, arms swept back: the charge is coming.
-			var prog := 1.0 - clampf(_charge_windup_timer / (CHARGE_WINDUP_ENRAGED if enraged else CHARGE_WINDUP), 0.0, 1.0)
+			var prog := 1.0 - clampf(_charge_windup_timer / maxf(0.01, _charge_windup_duration), 0.0, 1.0)
 			t_body.x = 0.38 * prog
 			t_rig_y = -0.34 * prog
 			t_arm_r.x = -0.7 * prog
@@ -1467,6 +2103,69 @@ func _process(delta: float) -> void:
 			t_head.x = -0.1
 			t_rig_y = -0.15 + 0.05 * sin(_time * 30.0)
 			blend = 30.0
+		"breath_tele":
+			# The furnace mouth opens and draws in: head tilts back,
+			# arms spread wide, the core flares with the intake.
+			var bprog := 1.0 - clampf(_breath_timer / 0.95, 0.0, 1.0)
+			t_head.x = -0.3 * bprog
+			t_arm_r = Vector3(lerpf(0.0, 0.4, bprog), 0, lerpf(0.0, -0.9, bprog))
+			t_arm_l = Vector3(lerpf(0.0, 0.4, bprog), 0, lerpf(0.0, 0.9, bprog))
+			t_body.x = -0.1 * bprog
+			if not _core_exposed:
+				_core_mat.emission_energy_multiplier = lerpf(1.0, 3.4, bprog)
+				_core_light.light_energy = lerpf(1.4, 4.5, bprog)
+			blend = 14.0
+		"breath_fire":
+			# The exhale: everything pitches forward into the flame.
+			t_body.x = 0.34
+			t_head.x = 0.3
+			t_arm_r = Vector3(-0.6, 0, -0.5)
+			t_arm_l = Vector3(-0.6, 0, 0.5)
+			blend = 30.0
+		"leap_windup":
+			# A crouch and a spear already aimed at the landing.
+			var lprog := 1.0 - clampf(_leap_timer / 0.5, 0.0, 1.0)
+			t_body.x = 0.38 * lprog
+			t_rig_y = -0.34 * lprog
+			t_arm_r = Vector3(lerpf(0.0, 1.15, lprog), 0, -0.12 * lprog)
+			t_arm_l.x = -0.7 * lprog
+			t_head.x = -0.15 * lprog
+			blend = 16.0
+		"leap_air":
+			# Spear down at the circle, body stretched along the arc.
+			t_body.x = 0.45
+			t_arm_r = Vector3(1.5, 0, -0.05)
+			t_arm_l.x = -0.5
+			t_head.x = 0.2
+			t_rig_y = 0.2
+			blend = 24.0
+		"leap_recover":
+			# The spear is planted in the floor: a beat of exposure.
+			t_body.x = 0.2
+			t_arm_r = Vector3(0.9, 0, -0.2)
+			t_arm_l.x = 0.3
+			t_rig_y = -0.1
+			blend = 10.0
+		"pull_warn":
+			# Her arms rise like the cast -- but the ring is at HER
+			# feet, not the player's: the question is different.
+			var wprog := 1.0 - clampf(_pull_timer / 0.7, 0.0, 1.0)
+			t_arm_r = Vector3(lerpf(0.0, 2.7, wprog), 0, -0.35 * wprog)
+			t_arm_l = Vector3(lerpf(0.0, 2.45, wprog), 0, 0.35 * wprog)
+			t_head.x = -0.3 * wprog
+			t_rig_y = 0.22 * wprog
+			_core_mat.emission_energy_multiplier = lerpf(1.0, 3.4, wprog)
+			_core_light.light_energy = lerpf(1.4, 4.5, wprog)
+			blend = 16.0
+		"pull_pull":
+			# Arms held high, frame riding higher as the drag runs.
+			t_arm_r = Vector3(2.7, 0, -0.35)
+			t_arm_l = Vector3(2.45, 0, 0.35)
+			t_head.x = -0.25
+			t_rig_y = 0.37
+			_core_mat.emission_energy_multiplier = 3.4
+			_core_light.light_energy = 4.5
+			blend = 12.0
 		"stagger":
 			# Kneeling, head down, arms drooping: the punish window.
 			t_rig_y = -0.55
@@ -1505,7 +2204,9 @@ func _process(delta: float) -> void:
 
 	if _arc_tip != null:
 		_arc_tip.emitting = (state == "charge" or state == "charge_windup" or state == "cast") and not _spear_broken
-		_arc_core.emitting = enraged or state == "cast" or state == "charge_windup"
+		# The feint tell (v15): core arcs during a windup mean the
+		# windup is lying. A plain charge windup stays quiet.
+		_arc_core.emitting = enraged or state == "cast" or (state == "charge_windup" and _feint_mode != "")
 
 	var w := clampf(delta * blend, 0.0, 1.0)
 	_p_body = Vector3(lerp_angle(_p_body.x, t_body.x, w), lerp_angle(_p_body.y, t_body.y, w), lerp_angle(_p_body.z, t_body.z, w))
@@ -1675,6 +2376,9 @@ func _enter_downed() -> void:
 	_state = State.DOWNED
 	_downed_timer = DOWNED_TIME
 	_lane.visible = false
+	_breath_lane.visible = false
+	_tele_radius = -1.0
+	_melee_kinds.clear()
 	_hide_telegraph_only()
 	emit_signal("toppled")
 

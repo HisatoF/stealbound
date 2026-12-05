@@ -18,6 +18,17 @@ const REFLECT_DAMAGE := 14.0
 var boss_ref: Boss
 var target_point := Vector3.ZERO
 
+## Throw variants (v15), set by the boss BEFORE add_child: a heavy
+## chunk flies slower, lands in a wider, harder burst and hurts
+## more when batted back; scatter shards are smaller, quicker and
+## can NOT be batted back (no reflect marker, no reflectable
+## group) -- they are area denial, not a condition tool.
+var can_reflect := true
+var visual_scale := 1.0
+var land_radius := 2.3
+var land_damage := 24.0
+var reflect_damage := REFLECT_DAMAGE
+
 var _state: int = State.FLYING
 var _start := Vector3.ZERO
 var _t := 0.0
@@ -35,8 +46,11 @@ var _marker_mat: StandardMaterial3D
 var _time := 0.0
 
 func _ready() -> void:
-	add_to_group("reflectable")
+	if can_reflect:
+		add_to_group("reflectable")
 	_build_visual()
+	_mesh_root.scale = Vector3.ONE * visual_scale
+	_marker.visible = can_reflect
 
 func setup(boss: Boss, from: Vector3, to: Vector3, flight := 0.8) -> void:
 	boss_ref = boss
@@ -82,7 +96,7 @@ func _build_visual() -> void:
 
 ## Is the "you can bat this back NOW" marker showing?
 func marker_visible() -> bool:
-	return _marker != null and _marker.visible and _state == State.FLYING
+	return can_reflect and _marker != null and _marker.visible and _state == State.FLYING
 
 ## Player attack reached the flying rubble: send it back at the boss.
 func reflect() -> void:
@@ -114,7 +128,7 @@ func _physics_process(delta: float) -> void:
 			_mesh_root.rotation += _spin * delta
 			# Reflect-window guide: the marker bobs and spins, and
 			# the glow strip throbs -- both only while it can be hit.
-			_marker.visible = true
+			_marker.visible = can_reflect
 			_marker.position.y = 0.85 + 0.16 * sin(_time * 6.0)
 			_marker.rotation.y += delta * 3.2
 			(_mats[1] as StandardMaterial3D).emission_energy_multiplier = 2.4 + 1.7 * (0.5 + 0.5 * sin(_time * 11.0))
@@ -131,7 +145,7 @@ func _physics_process(delta: float) -> void:
 			var chest := boss_ref.global_position + Vector3(0, 2.0, 0)
 			var to := chest - global_position
 			if to.length() <= 1.8:
-				boss_ref.take_damage(REFLECT_DAMAGE)
+				boss_ref.take_damage(reflect_damage)
 				emit_signal("hit_boss", self)
 				dismiss()
 				return
