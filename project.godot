@@ -12,6 +12,10 @@ config/description="Single-player 3D action prototype: steal a boss's skill by f
 run/main_scene="res://scenes/main.tscn"
 config/features=PackedStringArray("4.6", "Forward Plus")
 
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/sky_3d/plugin.cfg")
+
 [autoload]
 
 InputSetup="*res://scripts/input_setup.gd"

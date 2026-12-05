@@ -12,3 +12,11 @@ assets/*.zip
 
 # Python cache
 __pycache__/
+
+# Vefects VFX packs (v16): the Vefects Free EULA allows shipping
+# the effects INSIDE the game build but forbids redistribution of
+# the files, so they live only in the local tree (and inside the
+# exported .pck), never in this public repository. boss.gd loads
+# them through existence-guarded paths and the game runs
+# identically without them.
+Vefects/

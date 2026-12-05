@@ -1465,6 +1465,62 @@ func _run() -> void:
 	main38o.queue_free()
 	await _wait_frames(3)
 
+	# --- Test 39: v16 skeletal hero, animation states, VFX gate ------------
+	var main39 := await _fresh_main()
+	main39.debug_start_battle("volt", ["storm_judgment", "flame_dash"])
+	main39.start_battle()
+	main39.boss._skill_timer = 99999.0
+	main39.boss._melee_cooldown = 99999.0
+	_check(main39.player.is_skeletal(), "v16: the skeletal hero model is in use")
+	_check(await _wait_anim(main39.player, "Locomotion", 90), "v16: animation rests in the locomotion hub")
+	Input.action_press("move_forward")
+	await _wait_frames(30)
+	_check(main39.player.anim_state() == "Locomotion", "v16: running stays in the locomotion blend")
+	_check(main39.player._planar_speed > 1.0, "v16: the blend is driven by real planar speed")
+	Input.action_release("move_forward")
+	await _wait_frames(20)
+	main39.player.try_attack()
+	_check(await _wait_anim(main39.player, "Attack1", 12), "v16: the first swing plays Attack1")
+	main39.player.try_attack()  # buffered
+	_check(await _wait_anim(main39.player, "Attack2", 40), "v16: the chained swing plays Attack2")
+	_check(await _wait_anim(main39.player, "Locomotion", 120), "v16: the combo returns to locomotion")
+	main39.player.try_dodge()
+	_check(await _wait_anim(main39.player, "Dodge", 12), "v16: dodging plays the roll state")
+	await _wait_frames(40)
+	main39.player.try_jump()
+	_check(await _wait_anim(main39.player, "Jump", 12), "v16: jumping plays the jump state")
+	await _wait_frames(50)
+	_check(main39.player.anim_state() in ["Fall", "Locomotion"], "v16: the fall (or landing) follows the jump")
+	var land_guard := 0
+	while main39.player.is_airborne() and land_guard < 60:
+		await _wait_frames(2)
+		land_guard += 2
+	main39.player.try_skill_slot(0)  # storm judgment: a cast
+	_check(await _wait_anim(main39.player, "Cast", 12), "v16: an orb/judgment skill plays the cast state")
+	var cd_guard := 0  # the skill cooldown is shared across slots
+	while main39.player._skill_cooldown > 0.0 and cd_guard < 400:
+		await _wait_frames(2)
+		cd_guard += 2
+	main39.player.try_skill_slot(1)  # flame dash: a dash
+	_check(await _wait_anim(main39.player, "Dash", 20), "v16: a dash skill plays the dash state")
+	await _wait_frames(50)
+	main39.player.take_damage(3.0)
+	_check(await _wait_anim(main39.player, "Hurt", 12), "v16: taking a hit plays the hurt state")
+	await _wait_frames(40)
+	# VFX accent gate: Forward+ only, and every load is guarded.
+	_check(Boss.vfx_accents_enabled() == (RenderingServer.get_current_rendering_method() == "forward_plus"),
+		"v16: VFX accents gate on Forward+ only")
+	var kids39: int = main39.get_child_count()
+	main39.boss._spawn_vfx_accent("res://Vefects/no_such_file.tscn", Vector3.ZERO, 0.1, true)
+	_check(main39.get_child_count() == kids39, "v16: a missing accent path is a safe no-op")
+	main39.boss._spawn_vfx_accent(Boss.ZAP_ACCENT_PATH, main39.boss.global_position, 0.5, true)
+	var expect39: bool = Boss.vfx_accents_enabled() and ResourceLoader.exists(Boss.ZAP_ACCENT_PATH)
+	_check((main39.get_child_count() > kids39) == expect39, "v16: the zap accent spawns exactly when the gate is open")
+	main39.player.take_damage(99999.0)
+	_check(await _wait_anim(main39.player, "Death", 12), "v16: death plays the death state")
+	main39.queue_free()
+	await _wait_frames(3)
+
 	print("RESULT: passes=%d failures=%d" % [_passes, _failures])
 	get_tree().quit(1 if _failures > 0 else 0)
 
@@ -1520,6 +1576,16 @@ func _reflect_once(m: StealMain) -> void:
 		await _wait_frames(2)
 		guard += 2
 	await _wait_frames(30)  # let the combo finish before the next throw
+
+## Poll the skeletal AnimationTree until it reaches a state (the
+## state machine travels during tree processing, so state checks
+## after a gameplay call are asynchronous by a few frames).
+func _wait_anim(p: Player, state: String, max_frames: int) -> bool:
+	var g := 0
+	while p.anim_state() != state and g < max_frames:
+		await _wait_frames(1)
+		g += 1
+	return p.anim_state() == state
 
 ## One air attack against the boss: step in south of her, jump,
 ## swing at the rise, and wait to land before the next one.

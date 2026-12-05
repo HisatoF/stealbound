@@ -988,14 +988,26 @@ func _on_boss_phase_changed() -> void:
 # ---------------------------------------------------------------- world
 
 func _build_environment() -> void:
-	var we := WorldEnvironment.new()
-	var env := Environment.new()
+	# Sky (v16): Sky3D (MIT, Tokisan Games) owns the background -- a
+	# fixed storm night: sun below the horizon, a bright moon up,
+	# heavy cumulus drifting fast. Time is frozen (game_time_enabled
+	# = false), so the dome keeps exactly the coords set below and
+	# nothing drifts into daylight. The grade stays ours: SkyDome
+	# only drives the sky shader, the sun/moon lights and the
+	# ambient COLOUR; tonemap / fog / glow / SSAO below are still
+	# set on the Environment as before, and SkyDome's own fog quad
+	# is disabled so the tuned Environment fog stands alone.
+	var we := Sky3D.new()
+	add_child(we)
+	# Grade OUR settings onto the Environment Sky3D auto-created
+	# (reassigning `environment` from code trips Sky3D's _set sync
+	# while its dome is still nil, so the resource is never swapped,
+	# only re-graded). Its sky already carries the Sky3D shader.
+	var env := we.environment
 	# Grade (v6): back to a deep, desaturated navy -- the v3 pass had
 	# lifted everything into a vivid blue-purple and lost the mood.
 	# Readability is carried by the emissives (cores, telegraphs, rim
 	# light, ground markers) and value contrast, not by ambient wash.
-	env.background_mode = Environment.BG_COLOR
-	env.background_color = Color(0.018, 0.025, 0.05)
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 	env.ambient_light_color = Color(0.36, 0.42, 0.58)
 	env.ambient_light_energy = 0.55
@@ -1027,15 +1039,34 @@ func _build_environment() -> void:
 	env.volumetric_fog_density = 0.006
 	env.volumetric_fog_albedo = Color(0.10, 0.13, 0.22)
 	env.volumetric_fog_length = 48.0
-	we.environment = env
-	add_child(we)
-	# Cold moonlight from above, warm rim from behind the boss.
-	var sun := DirectionalLight3D.new()
-	sun.rotation_degrees = Vector3(-52, -35, 0)
-	sun.light_color = Color(0.5, 0.6, 0.95)
-	sun.light_energy = 1.25
-	sun.shadow_enabled = true
-	add_child(sun)
+	# Keep our exact grade: Sky3D would otherwise attach practical
+	# camera attributes (auto exposure) to the environment.
+	we.camera_attributes = null
+	# Freeze the night and place the moon as the key light. The
+	# dome's own fog is off (Environment fog above does that job).
+	var tod := we.tod
+	if tod != null:
+		tod.game_time_enabled = false
+		tod.editor_time_enabled = false
+	var dome := we.sky
+	if dome != null:
+		dome.fog_visible = false
+		dome.sun_altitude = deg_to_rad(-32.0)  # sun stays buried
+		dome.sun_azimuth = deg_to_rad(140.0)
+		dome.moon_altitude = deg_to_rad(46.0)
+		dome.moon_azimuth = deg_to_rad(-38.0)
+		dome.moon_light_energy = 1.15  # the old hand-placed moonlight, now Sky3D's
+		dome.moon_light_color = Color(0.55, 0.66, 0.98)
+		dome.atm_night_tint = Color(0.13, 0.17, 0.28)
+		dome.clouds_night_color = Color(0.05, 0.06, 0.10)
+		dome.cirrus_visible = false
+		dome.cumulus_visible = true
+		dome.cumulus_intensity = 0.5
+		dome.wind_speed = 3.2  # storm drift
+		if we.sky_material != null:
+			we.sky_material.set_shader_parameter("cumulus_coverage", 0.82)
+	# Warm rim from behind the boss (Sky3D's MoonLight, created with
+	# the dome, is the cold key light now and casts the shadows).
 	var rim := DirectionalLight3D.new()
 	rim.rotation_degrees = Vector3(-18, 145, 0)
 	rim.light_color = Color(1.0, 0.5, 0.2)

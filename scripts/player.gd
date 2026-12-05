@@ -196,6 +196,28 @@ var _ghost_mesh: CapsuleMesh
 var _zone_pool: Array = []
 var _zone_mesh: CylinderMesh
 
+# Skeletal hero (v16): models/hero.glb -- one skinned figure on the
+# Explosive LLC skeleton, presented by a code-built AnimationTree.
+# Gameplay (movement, hit timing, conditions) stays code-driven
+# exactly as before; the tree is the presentation layer that syncs
+# clips to the gameplay state. When the GLB is missing the older
+# part-model / primitive paths below remain as fallbacks.
+var _skeletal := false
+var _skel: Skeleton3D
+var _anim_tree: AnimationTree
+var _anim_playback: AnimationNodeStateMachinePlayback
+var _hand_bone := -1
+var _cape_bone := -1
+var _hand_rest_inv := Transform3D.IDENTITY
+var _sword_base_s := Vector3.ZERO  ## blade base point, skeleton space, rigid to B_R_Hand
+var _sword_tip_s := Vector3.ZERO   ## blade tip point, skeleton space
+var _prev_tip := Vector3.ZERO      ## last sampled tip (trail speed gate)
+var _cast_t := 0.0       ## presentation timer: cast pose after an instant-cast skill
+var _jump_anim_t := 0.0  ## presentation timer: jump clip just after leaving the ground
+var _dodge_anim_t := 0.0 ## presentation timer: lets the roll clip outlive the i-frames
+
+var _anim_target := ""  ## last state travel() was issued for
+
 func _ready() -> void:
 	add_to_group("player")
 	_build_body()
@@ -311,8 +333,9 @@ func _build_body() -> void:
 			_arm_l = pivot
 		else:
 			_arm_r = pivot
-	if not _attach_model():
-		_build_primitives()
+	if not _attach_skeletal():
+		if not _attach_model():
+			_build_primitives()
 	_build_sword_trail()
 
 ## The pre-v8 primitive body, kept as the fallback when the model
@@ -401,6 +424,199 @@ func _build_primitives() -> void:
 	hand.add_child(sword)
 	MeshKit.box(hand, Vector3(0.2, 0.05, 0.05), Vector3(0, 0, 0.04), cyan)  # guard glow
 
+## Loads models/hero.glb (tools/blender/build_hero_skeletal.py):
+## the hooded hero as ONE skinned figure -- Explosive LLC's RPG
+## skeleton and clips (MIT) with Quaternius's sword / spell clips
+## retargeted on top (CC0) -- and builds the AnimationTree that
+## presents the gameplay state. The identity is the same as the
+## part model's: hood, cape, cyan glow at visor / chest / sword.
+## Gameplay stays code-driven; the tree only poses the body.
+func _attach_skeletal() -> bool:
+	var path := "res://models/hero.glb"
+	if not ResourceLoader.exists(path):
+		return false
+	var packed := load(path) as PackedScene
+	if packed == null:
+		return false
+	var root := packed.instantiate() as Node3D
+	if root == null:
+		return false
+	var skel := root.find_child("Skeleton3D", true, false) as Skeleton3D
+	var ap := root.find_child("AnimationPlayer", true, false) as AnimationPlayer
+	if skel == null or ap == null:
+		root.free()
+		return false
+	_rig.add_child(root)
+	_skel = skel
+	# Same PBR mapping as the part-model path.
+	var armor_mat := TexLib.pbr("metal", Color(0.60, 0.66, 0.80)).duplicate() as StandardMaterial3D
+	_torso_mat = armor_mat  # the hurt flash tints the armour
+	var dark_mat := TexLib.pbr("stone", Color(0.40, 0.43, 0.53), 0.0, 1.0, 0.7).duplicate() as StandardMaterial3D
+	var stone_mat := TexLib.pbr("stone", Color(0.55, 0.57, 0.66), 0.0, 1.0, 0.8).duplicate() as StandardMaterial3D
+	var cloth_mat := TexLib.pbr("cloth", Color(0.40, 0.48, 0.85)).duplicate() as StandardMaterial3D
+	var leather_mat := TexLib.pbr("leather", Color(0.95, 0.78, 0.60)).duplicate() as StandardMaterial3D
+	var glow_mat := MeshKit.lit_mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 3.4)
+	var gem_mat := MeshKit.lit_mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 2.6)
+	_glow_mats = [
+		{"mat": glow_mat, "emission": glow_mat.emission, "albedo": glow_mat.albedo_color, "energy": 3.4},
+		{"mat": gem_mat, "emission": gem_mat.emission, "albedo": gem_mat.albedo_color, "energy": 2.6},
+	]
+	var mats := {"metal": armor_mat, "dark": dark_mat, "stone": stone_mat,
+		"cloth": cloth_mat, "leather": leather_mat, "glow": glow_mat, "core": gem_mat}
+	MeshKit.map_materials(root, mats)
+	# Locomotion and the fall loop; every other clip plays once and
+	# the state machine (or the driver) moves on.
+	for lname in ["UnarmedIdle", "UnarmedRunForward", "UnarmedSprint", "UnarmedFall"]:
+		var a := ap.get_animation(lname)
+		if a != null:
+			a.loop_mode = Animation.LOOP_LINEAR
+	# Sword-trail landmarks, rigid to the right-hand bone: the
+	# blade's bind AABB sits 10.6 (base) to 107 (tip) skeleton
+	# units ahead of the hand origin along -Z (measured in-engine).
+	_hand_bone = skel.find_bone("B_R_Hand")
+	_cape_bone = skel.find_bone("Cape")
+	if _hand_bone >= 0:
+		var rest := skel.get_bone_global_rest(_hand_bone)
+		_hand_rest_inv = rest.affine_inverse()
+		_sword_base_s = rest.origin + Vector3(0, 0, -10.6)
+		_sword_tip_s = rest.origin + Vector3(0, 0, -107.0)
+	_build_anim_tree(ap)
+	_skeletal = true
+	return true
+
+func _clip_node(clip: String) -> AnimationNodeAnimation:
+	var n := AnimationNodeAnimation.new()
+	n.animation = clip
+	return n
+
+## A state that plays one clip at a fixed speed (the sword clips
+## are authored far slower than the gameplay swings they present).
+## In Godot 4 the TimeScale factor is an AnimationTree parameter,
+## not a node property: _build_anim_tree sets parameters/<state>/
+## speed/scale after the tree exists.
+func _timed_state(clip: String) -> AnimationNodeBlendTree:
+	var bt := AnimationNodeBlendTree.new()
+	bt.add_node("anim", _clip_node(clip), Vector2(-220, 0))
+	bt.add_node("speed", AnimationNodeTimeScale.new(), Vector2(0, 0))
+	bt.connect_node("speed", 0, "anim")
+	bt.connect_node("output", 0, "speed")
+	return bt
+
+## One graph edge. The machine is driven with travel(), not
+## advance conditions: in headless Godot 4.6.1 verification,
+## condition AND expression transitions never advanced (even an
+## always-true expression sat still), while travel() crossed the
+## same edges reliably -- so the edges carry only their crossfade
+## and the driver issues travel() calls. (The cond argument is
+## kept at call sites as documentation of intent.)
+func _sm_cond(sm: AnimationNodeStateMachine, from: String, to: String, _cond: String, xfade := 0.12) -> void:
+	var t := AnimationNodeStateMachineTransition.new()
+	t.advance_mode = AnimationNodeStateMachineTransition.ADVANCE_MODE_ENABLED
+	t.switch_mode = AnimationNodeStateMachineTransition.SWITCH_MODE_IMMEDIATE
+	t.xfade_time = xfade
+	sm.add_transition(from, to, t)
+
+## The presentation state machine. Locomotion is the hub (an
+## idle<->run blend space driven by planar speed); every other
+## state is a clip the driver reaches with travel(). Direct edges
+## for the snappy paths (combo chains, dodge cancels) are added
+## before the hub returns so travel prefers them when both apply.
+func _build_anim_tree(ap: AnimationPlayer) -> void:
+	var sm := AnimationNodeStateMachine.new()
+	var loco := AnimationNodeBlendSpace1D.new()
+	loco.min_space = 0.0
+	loco.max_space = 6.5
+	loco.sync = true
+	loco.add_blend_point(_clip_node("UnarmedIdle"), 0.0)
+	loco.add_blend_point(_clip_node("UnarmedRunForward"), 6.0)
+	sm.add_node("Locomotion", loco, Vector2(0, 0))
+	sm.add_node("Attack1", _timed_state("SwordAttack"), Vector2(300, -160))
+	sm.add_node("Attack2", _timed_state("SwordAttackM"), Vector2(560, -160))
+	sm.add_node("Attack3", _timed_state("SwordAttack"), Vector2(820, -160))
+	sm.add_node("Dodge", _timed_state("UnarmedRollForward"), Vector2(300, 160))
+	sm.add_node("Dash", _clip_node("UnarmedSprint"), Vector2(560, 160))
+	sm.add_node("Cast", _clip_node("SpellShoot"), Vector2(820, 160))
+	sm.add_node("Jump", _clip_node("UnarmedJump"), Vector2(300, 340))
+	sm.add_node("Fall", _clip_node("UnarmedFall"), Vector2(560, 340))
+	sm.add_node("Hurt", _clip_node("UnarmedGetHitF1"), Vector2(820, 340))
+	sm.add_node("Death", _clip_node("UnarmedDeath1"), Vector2(1080, 0))
+	var start_t := AnimationNodeStateMachineTransition.new()
+	# AUTO, not ENABLED-with-no-condition: an enabled transition
+	# whose condition name is empty never advances (measured: the
+	# machine sat on "Start" forever), while AUTO leaves the
+	# pseudo-node on the first process tick.
+	start_t.advance_mode = AnimationNodeStateMachineTransition.ADVANCE_MODE_AUTO
+	sm.add_transition("Start", "Locomotion", start_t)
+	# Combo chains and cancels first: they outrank hub returns.
+	_sm_cond(sm, "Attack1", "Attack2", "go_attack2", 0.06)
+	_sm_cond(sm, "Attack2", "Attack3", "go_attack3", 0.06)
+	_sm_cond(sm, "Attack2", "Attack1", "go_attack1", 0.06)
+	_sm_cond(sm, "Attack3", "Attack1", "go_attack1", 0.06)
+	_sm_cond(sm, "Attack3", "Attack2", "go_attack2", 0.06)
+	for a in ["Attack1", "Attack2", "Attack3"]:
+		_sm_cond(sm, a, "Dodge", "go_dodge", 0.05)
+		_sm_cond(sm, a, "Cast", "go_cast", 0.08)
+		_sm_cond(sm, a, "Dash", "go_dash", 0.08)
+		_sm_cond(sm, a, "Jump", "go_jump", 0.08)
+		_sm_cond(sm, a, "Fall", "go_fall", 0.10)
+		_sm_cond(sm, a, "Death", "go_death", 0.08)
+		_sm_cond(sm, a, "Locomotion", "go_locomotion", 0.10)
+	_sm_cond(sm, "Dodge", "Attack1", "go_attack1", 0.05)
+	_sm_cond(sm, "Dodge", "Fall", "go_fall", 0.10)
+	_sm_cond(sm, "Dodge", "Death", "go_death", 0.08)
+	_sm_cond(sm, "Dodge", "Locomotion", "go_locomotion", 0.08)
+	# Hub out-edges.
+	_sm_cond(sm, "Locomotion", "Attack1", "go_attack1", 0.06)
+	_sm_cond(sm, "Locomotion", "Attack2", "go_attack2", 0.06)
+	_sm_cond(sm, "Locomotion", "Attack3", "go_attack3", 0.06)
+	_sm_cond(sm, "Locomotion", "Dodge", "go_dodge", 0.05)
+	_sm_cond(sm, "Locomotion", "Dash", "go_dash", 0.08)
+	_sm_cond(sm, "Locomotion", "Cast", "go_cast", 0.08)
+	_sm_cond(sm, "Locomotion", "Jump", "go_jump", 0.08)
+	_sm_cond(sm, "Locomotion", "Fall", "go_fall", 0.10)
+	_sm_cond(sm, "Locomotion", "Hurt", "go_hurt", 0.05)
+	_sm_cond(sm, "Locomotion", "Death", "go_death", 0.10)
+	# Dash / cast / air / hurt returns and interrupts.
+	_sm_cond(sm, "Dash", "Death", "go_death", 0.08)
+	_sm_cond(sm, "Dash", "Locomotion", "go_locomotion", 0.10)
+	_sm_cond(sm, "Cast", "Fall", "go_fall", 0.10)
+	_sm_cond(sm, "Cast", "Death", "go_death", 0.08)
+	_sm_cond(sm, "Cast", "Locomotion", "go_locomotion", 0.10)
+	_sm_cond(sm, "Jump", "Fall", "go_fall", 0.08)
+	_sm_cond(sm, "Jump", "Attack1", "go_attack1", 0.06)
+	_sm_cond(sm, "Jump", "Attack2", "go_attack2", 0.06)
+	_sm_cond(sm, "Jump", "Attack3", "go_attack3", 0.06)
+	_sm_cond(sm, "Jump", "Hurt", "go_hurt", 0.05)
+	_sm_cond(sm, "Jump", "Death", "go_death", 0.08)
+	_sm_cond(sm, "Jump", "Locomotion", "go_locomotion", 0.08)
+	_sm_cond(sm, "Fall", "Locomotion", "go_locomotion", 0.08)
+	_sm_cond(sm, "Fall", "Attack1", "go_attack1", 0.06)
+	_sm_cond(sm, "Fall", "Attack2", "go_attack2", 0.06)
+	_sm_cond(sm, "Fall", "Attack3", "go_attack3", 0.06)
+	_sm_cond(sm, "Fall", "Dodge", "go_dodge", 0.05)
+	_sm_cond(sm, "Fall", "Hurt", "go_hurt", 0.05)
+	_sm_cond(sm, "Fall", "Death", "go_death", 0.08)
+	_sm_cond(sm, "Hurt", "Death", "go_death", 0.08)
+	_sm_cond(sm, "Hurt", "Locomotion", "go_locomotion", 0.08)
+	_sm_cond(sm, "Death", "Locomotion", "go_locomotion", 0.20)
+	_anim_tree = AnimationTree.new()
+	_anim_tree.tree_root = sm
+	add_child(_anim_tree)
+	# The anim_player path must be resolved FROM THE TREE (a
+	# child of the player): resolving it from the player made the
+	# path one level short, the tree never found its player, and
+	# the graph travelled states while the skeleton sat in its
+	# bind pose (measured: bone poses frozen at identity).
+	_anim_tree.anim_player = _anim_tree.get_path_to(ap)
+	_anim_tree.active = true
+	_anim_playback = _anim_tree.get("parameters/playback")
+	# Clip speeds (see _timed_state): the sword clips compress to
+	# sit inside the gameplay swing windows; the roll likewise.
+	_anim_tree.set("parameters/Attack1/speed/scale", 2.6)
+	_anim_tree.set("parameters/Attack2/speed/scale", 2.6)
+	_anim_tree.set("parameters/Attack3/speed/scale", 1.9)
+	_anim_tree.set("parameters/Dodge/speed/scale", 2.0)
+
 ## Loads models/player.glb (tools/blender/build_player.py) and
 ## hangs its parts on the rig pivots, remapping Blender material
 ## names onto the baked PBR sets. The hero of the key visual:
@@ -481,17 +697,33 @@ func _update_sword_trail(delta: float) -> void:
 	if _combo_stage > 0:
 		var st := _combo_stage - 1
 		swinging = _combo_t >= COMBO_HIT_AT[st] - 0.10 and _combo_t <= COMBO_HIT_AT[st] + 0.15
-	if swinging:
-		var b := Vector3.ZERO
-		var t := Vector3.ZERO
-		if _sword_base != null and _sword_tip != null:
-			b = _sword_base.global_position
-			t = _sword_tip.global_position
-		elif _hand != null:
-			b = _hand.global_position
-			t = _hand.global_transform * Vector3(0, 0, -1.1)
-		if b != Vector3.ZERO:
-			_trail_pts.push_front({"base": b, "tip": t, "age": 0.0})
+	# Skeletal path: the blade points ride the B_R_Hand bone's real
+	# motion (rest landmarks rigidly transformed by the live pose),
+	# and sampling also follows the blade's actual speed, so the
+	# ribbon traces the clip's arc, not just the code window.
+	var b := Vector3.ZERO
+	var t := Vector3.ZERO
+	var have := false
+	if _skeletal and _skel != null and _hand_bone >= 0:
+		var m := _skel.global_transform * _skel.get_bone_global_pose(_hand_bone) * _hand_rest_inv
+		b = m * _sword_base_s
+		t = m * _sword_tip_s
+		have = true
+	elif _sword_base != null and _sword_tip != null:
+		b = _sword_base.global_position
+		t = _sword_tip.global_position
+		have = true
+	elif _hand != null:
+		b = _hand.global_position
+		t = _hand.global_transform * Vector3(0, 0, -1.1)
+		have = true
+	var sample := swinging
+	if have and _skeletal and _combo_stage > 0 and t.distance_to(_prev_tip) > 0.05:
+		sample = true
+	if have:
+		_prev_tip = t
+	if sample and have:
+		_trail_pts.push_front({"base": b, "tip": t, "age": 0.0})
 	for i in range(_trail_pts.size() - 1, -1, -1):
 		var e: Dictionary = _trail_pts[i]
 		e["age"] = float(e["age"]) + delta
@@ -542,6 +774,9 @@ func _physics_process(delta: float) -> void:
 	_skill_cooldown = maxf(0.0, _skill_cooldown - delta)
 	_attack_end_cooldown = maxf(0.0, _attack_end_cooldown - delta)
 	_hurt_t = maxf(0.0, _hurt_t - delta)
+	_cast_t = maxf(0.0, _cast_t - delta)
+	_jump_anim_t = maxf(0.0, _jump_anim_t - delta)
+	_dodge_anim_t = maxf(0.0, _dodge_anim_t - delta)
 	if is_on_floor() or _on_ceiling:
 		_coyote = 0.12
 	else:
@@ -793,6 +1028,7 @@ func try_dodge() -> void:
 	_combo_stage = 0  # dodge cancels the swing
 	_combo_queued = false
 	_ghost_timer = 0.0
+	_dodge_anim_t = 0.38  # the roll clip reads past the i-frames
 	last_dodge_start_msec = Time.get_ticks_msec()
 
 func is_invincible() -> bool:
@@ -811,9 +1047,11 @@ func try_jump() -> void:
 			_vy = -JUMP_VELOCITY
 			_on_ceiling = false
 			_coyote = 0.0
+			_jump_anim_t = 0.3
 	elif is_on_floor() or _coyote > 0.0:
 		_vy = JUMP_VELOCITY
 		_coyote = 0.0
+		_jump_anim_t = 0.3
 
 ## Touch button entry (HUD).
 func touch_jump() -> void:
@@ -965,12 +1203,14 @@ func _start_dash(skill_id: String) -> void:
 		"orb":
 			_skill_cooldown = float(sp["cooldown"])
 			_combo_stage = 0
+			_cast_t = 0.45
 			_spawn_orb(sp)
 			emit_signal("skill_used")
 			return
 		"form":
 			_skill_cooldown = float(sp["cooldown"])
 			_combo_stage = 0
+			_cast_t = 0.45
 			if _form_t > 0.0:
 				# The form fights like the colossus (proposal ch.05):
 				# its recasts alternate the flame pillar and the
@@ -990,18 +1230,21 @@ func _start_dash(skill_id: String) -> void:
 		"step":
 			_skill_cooldown = float(sp["cooldown"])
 			_combo_stage = 0
+			_cast_t = 0.35
 			_cast_lightning_step(sp)
 			emit_signal("skill_used")
 			return
 		"judgment":
 			_skill_cooldown = float(sp["cooldown"])
 			_combo_stage = 0
+			_cast_t = 0.45
 			_cast_storm_judgment(sp)
 			emit_signal("skill_used")
 			return
 		"field":
 			_skill_cooldown = float(sp["cooldown"])
 			_combo_stage = 0
+			_cast_t = 0.45
 			_cast_field(sp)
 			emit_signal("skill_used")
 			return
@@ -1621,6 +1864,60 @@ func motion_state() -> String:
 		return "run"
 	return "idle"
 
+## The state the AnimationTree should be presenting right now
+## (v16), derived from the same gameplay variables motion_state()
+## reads, plus presentation timers that let a clip outlive its
+## gameplay window by a breath (the roll finishing, the jump's
+## rise, the cast pose after an instant-cast skill).
+func _anim_want() -> String:
+	if hp <= 0.0:
+		return "Death"
+	if _dodge_timer > 0.0:
+		return "Dodge"
+	if _combo_stage > 0:
+		return "Attack" + str(_combo_stage)
+	if _hurt_t > 0.0:
+		return "Hurt"
+	if _dodge_anim_t > 0.0:
+		return "Dodge"
+	if _cast_t > 0.0:
+		return "Cast"
+	if _drop_phase == "rise":
+		return "Jump"
+	if _drop_phase == "slam":
+		return "Fall"
+	if _skill_timer > 0.0:
+		return "Dash"
+	if is_airborne():
+		return "Jump" if _jump_anim_t > 0.0 else "Fall"
+	return "Locomotion"
+
+func _drive_animation() -> void:
+	if _anim_tree == null or _anim_playback == null:
+		return
+	_anim_tree.set("parameters/Locomotion/blend_position", _planar_speed)
+	var want := _anim_want()
+	if want == _anim_playback.get_current_node():
+		_anim_target = want
+		return
+	if want == _anim_target:
+		return  # a travel to this state is already in flight
+	_anim_target = want
+	# travel() path-finds through the graph edges, so pairs
+	# without a direct edge route through the hub on their own.
+	_anim_playback.travel(want)
+
+## The AnimationTree state currently presented ("" on the
+## fallback paths). Tests and diagnostics read this; gameplay
+## never does.
+func anim_state() -> String:
+	if not _skeletal or _anim_playback == null:
+		return ""
+	return _anim_playback.get_current_node()
+
+func is_skeletal() -> bool:
+	return _skeletal
+
 func _process(delta: float) -> void:
 	_time += delta
 	# Targets start at the neutral pose each frame.
@@ -1694,8 +1991,14 @@ func _process(delta: float) -> void:
 			t_torso.x = 0.25
 			blend = 6.0
 
-	_rig.rotation.x = rig_rot_x
-	_rig.position.y = rig_y
+	if _skeletal:
+		# The clips pose the whole body (the roll clip tumbles for
+		# real); the rig-level tumble / lean would double it up.
+		_rig.rotation.x = 0.0
+		_rig.position.y = 0.0
+	else:
+		_rig.rotation.x = rig_rot_x
+		_rig.position.y = rig_y
 	# Ignis Form: the hero swells toward the colossus's frame.
 	var form_scale := 1.32 if _form_t > 0.0 else 1.0
 	_rig.scale = _rig.scale.lerp(Vector3(form_scale, form_scale, form_scale),
@@ -1716,9 +2019,18 @@ func _process(delta: float) -> void:
 	_leg_l.rotation.x = _p_leg_l
 	_leg_r.rotation.x = _p_leg_r
 	_hips.position.y = _p_hips_y
-	_cape.rotation.x = _p_cape
+	if _skeletal:
+		if _skel != null and _cape_bone >= 0:
+			# No clip touches the Cape bone, so the flutter pose
+			# set here survives the mixer's pass untouched.
+			_skel.set_bone_pose_rotation(_cape_bone,
+				Quaternion(Vector3(1, 0, 0), _p_cape * 0.75))
+	elif _cape != null:
+		_cape.rotation.x = _p_cape
 	_update_sword_trail(delta)
 	_update_ignite(delta)
+	if _skeletal:
+		_drive_animation()
 
 ## Keyframed poses per combo stage: windup -> strike, eased by phase.
 func _combo_pose() -> Dictionary:

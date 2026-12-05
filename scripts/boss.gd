@@ -1748,6 +1748,7 @@ func _fire_skill() -> void:
 		_bolt.global_position = _telegraph_center + Vector3(0, 5.0, 0)
 		_bolt.visible = true
 		_bolt_timer = 0.22
+		_spawn_vfx_accent(ZAP_ACCENT_PATH, _telegraph_center, 1.6, true)
 		if _arc_core != null:
 			_arc_core.restart()
 		emit_signal("skill_fired", _telegraph_center, _area_radius, _area_tag)
@@ -1757,6 +1758,7 @@ func _fire_skill() -> void:
 		_pillar.rotation = Vector3.ZERO
 		_pillar.visible = true
 		_pillar_timer = 0.35
+		_spawn_vfx_accent(FIRE_ACCENT_PATH, _telegraph_center, 1.4, false)
 		emit_signal("skill_fired", _telegraph_center, _area_radius, _area_tag)
 	_state = State.CHASE
 	if _seq_left > 1:
@@ -1769,6 +1771,60 @@ func _fire_skill() -> void:
 		_tele_kind = ""
 		_tele_radius = -1.0
 		_skill_timer = _skill_interval_e if enraged else _skill_interval
+
+# ---------------------------------------------------------------- Vefects accents (v16)
+
+## Optional accents from the Vefects packs (Zap VFX / Free Fire
+## VFX; Vefects Free EULA -- commercial use OK, redistribution of
+## the files NOT allowed, so the pack files live only in the local
+## tree and inside exported builds, never in the public repo; see
+## .gitignore). Their shared particle shader calls
+## emit_subparticle, which the Compatibility driver cannot compile
+## (measured on Godot 4.6.1 GLES3: "no function with name
+## 'emit_subparticle'"), so accents instance ONLY under Forward+
+## -- the PC master. The Web mirror keeps the built-in bolt and
+## pillar untouched, and every load is existence-guarded so a
+## tree without the packs runs identically.
+const ZAP_ACCENT_PATH := "res://Vefects/Zap VFX/VFX/Zap/Particles/VFX_Zap_02_Blue.tscn"
+const FIRE_ACCENT_PATH := "res://Vefects/Free Fire VFX/Particles/VFX_Fire_Floor_01.tscn"
+static var _vfx_forward_plus := -1  ## -1 unknown, 0 no, 1 yes
+
+static func _vfx_accents_ok() -> bool:
+	if _vfx_forward_plus < 0:
+		_vfx_forward_plus = 1 if RenderingServer.get_current_rendering_method() == "forward_plus" else 0
+	return _vfx_forward_plus == 1
+
+## Test hook: was the accent gate open for the last spawn check?
+static func vfx_accents_enabled() -> bool:
+	return _vfx_accents_ok()
+
+func _spawn_vfx_accent(path: String, at: Vector3, life: float, one_shot: bool) -> void:
+	if not _vfx_accents_ok() or not ResourceLoader.exists(path):
+		return
+	var packed := load(path) as PackedScene
+	if packed == null:
+		return
+	var node := packed.instantiate() as Node3D
+	if node == null:
+		return
+	get_parent().add_child(node)
+	node.global_position = at
+	if one_shot:
+		# The zap's systems ship with emitting=false; restart
+		# fires the whole one-shot burst.
+		for p in node.find_children("", "GPUParticles3D", true, false):
+			(p as GPUParticles3D).restart()
+	else:
+		# A short ground flare must not start the pack's
+		# looping fire-crackle audio.
+		for a in node.find_children("", "AudioStreamPlayer3D", true, false):
+			(a as AudioStreamPlayer3D).stop()
+			(a as AudioStreamPlayer3D).autoplay = false
+	var tw := create_tween()
+	tw.tween_interval(life)
+	tw.tween_callback(func() -> void:
+		if is_instance_valid(node):
+			node.queue_free())
 
 # ---------------------------------------------------------------- rubble (gravity core)
 
