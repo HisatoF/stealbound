@@ -370,6 +370,10 @@ func _build_body() -> void:
 	var model_ok := _attach_model(String(spec.get("model_id", "")), trim_col, core_col, eye_col)
 	if not model_ok:
 		_build_body_primitives(bulk, trim_mat, eye_col)
+	# v21 signature silhouette per family (chimneys / fins / robe /
+	# shield / spear-tip), so the boss reads as a black shape first
+	# and a name second. Presentation only.
+	SilhouetteKit.boss_signature(_rig, String(spec.get("base_id", enemy_id)), core_col)
 	if _core == null:
 		_build_core_sphere()
 	_build_core_fx(core_col, light_col, model_ok)

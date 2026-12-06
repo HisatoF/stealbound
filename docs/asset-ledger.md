@@ -1,6 +1,9 @@
 # STEALBOUND 素材・ライブラリ台帳
 
-新規素材は、公式配布元と同梱ライセンス、再配布可否、商用利用、Godot 4対応を確認してから適用する。
+新規素材は、まず共通台帳 `~/workspace/godot-shared/ASSET-REGISTRY.md` を引き、
+ライセンス・再配布・商用可否の共通事実を確認する。未登録なら公式配布元と
+同梱ライセンス、Godot 4対応を確認し、結果を共通台帳へ追記してから、
+本台帳でSTEALBOUNDの世界観への採用可否を判定する。
 「無料」だけでは採用しない。確認できない素材は未採用として記録し、公開リポジトリ／Webミラーへ入れない。
 
 | 素材 | 用途 | ライセンス | 再配布 | 商用 | 状態・注意 |
@@ -24,3 +27,20 @@
 - UI: アイコン＋ピップ中心、文字は最小限。条件の事前開示と詳細トグルは維持する。
 - テスト: `tests/run_tests.gd`。件数は品質根拠にしない。固定構図撮影と画素統計（暗部比率・暖色ウォッシュ・属性色・白飛び）で絵を判定する。
 - クレジット: 本台帳とREADME、ゲーム内表示を一致させる。
+
+## 第21回調査候補（未採用・適用前に同梱ライセンス目視必須）
+
+| 素材 | 用途 | ライセンス表記 | 状態・注意 |
+|---|---|---|---|
+| Phantom Camera 0.12.1.1 | カメラ追従／ロックオン／奪取寄り | MIT（Asset Library表記） | 候補。pre-1.0のため版固定＋自前CameraRigファサード経由。Web Compatibility書き出し確認後に判断 |
+| Godot State Charts v0.22.5 | プレイヤー／ボス状態機械 | MIT（Asset Store表記） | 候補。まずボス1体で試行し、イベント名レジストリで標準化 |
+| Quaternius Universal Animation Library 2 Standard | 戦闘クリップ追加 | CC0 | 候補。既存UAL1と同一リグ。必要クリップだけ標準名へ改名して取り込む |
+| Poly Haven / ambientCG | 石・金属・布PBR、デカール | CC0 | 候補。生使いせず紺寄せ再塗装、normal/roughness/AO中心、1K〜2K上限 |
+| Kenney Input Prompts | パッド／キー表示 | CC0 | 候補。表示だけ差し替え、入力集約は `input_setup.gd` を維持 |
+| GUT 9.6.1 | ロジックテスト標準化 | MIT | 候補。固定構図撮影＋画素統計は置き換えず併存 |
+| LimboAI / Beehave | 敵AI | MIT | 将来候補。同一アクターへ二重導入しない |
+| Darkplates / Oathfall 無料素材 | ダークファンタジーモデル | 再共有禁止 | 不採用。見た目が合っても公開リポジトリ運用と衝突 |
+| LaFAN1 / Bandai Namco Motion Dataset | モーション | CC BY-NC系 | 不採用。商用不可 |
+| GPL/AGPLアドオン・シェーダー | 各種 | GPL/AGPL | 不採用。Steam商用＋公開リポジトリと両立しない |
+
+標準化ゲート: 版固定、公式配布元URL、同梱LICENSE目視、ハッシュ、対応Godot版、Windows Forward+とWeb Compatibility両方の書き出しスモークを台帳へ記録してから採用する。シルエット改善は外部完成モデルの丸ごと採用ではなく、標準骨格＋自前識別子シェル（`scripts/silhouette_kit.gd`）を本線とする。

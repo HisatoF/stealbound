@@ -128,6 +128,13 @@ var _scorch_tex: Texture2D
 var _steal_beam: MeshInstance3D
 var _steal_from := Vector3.ZERO
 var _steal_ignited := false
+var _steal_strands: Array = []  ## v21 undulating light ribbons core -> hero
+var _steal_t := 0.0  ## seconds of steal signature left (camera push)
+var _lock_marker: MeshInstance3D  ## v21 lock-on / part marker
+var _lock_marker_mat: StandardMaterial3D
+var _curse_id := ""  ## v21 wild gimmick: missed steal leaves the boss's habit as a curse
+var _curse_t := 0.0
+var _curse_pending: Dictionary = {}  ## {at: Vector3, t: float}
 var _lod_stats: Dictionary = {}  ## v19 static-scenery LOD counts
 var _detail_instances := 0  ## v19 MultiMesh detail instances (chips / ash)
 
@@ -799,10 +806,12 @@ func _process(delta: float) -> void:
 		_debug_stealfx_t += delta
 		if _debug_stealfx_t > 1.6:
 			_debug_stealfx_t = 0.0
-			_start_steal_fx(boss.core_world_position())
+			_start_steal_fx(boss.core_world_position(), false)
 	if _skill_light:
 		_skill_light.light_energy = maxf(0.0, _skill_light.light_energy - delta * 9.0)
 	_update_orbs(delta)
+	_update_lock_marker(delta)
+	_update_curse(delta)
 	_update_rings(delta)
 	_update_scorches(delta)
 	_update_wet_zone(delta)
@@ -834,6 +843,57 @@ func _process(delta: float) -> void:
 		_camera_kick = maxf(0.0, _camera_kick - delta * 6.5)
 		_camera.fov = 52.0 - _camera_kick * 2.6
 
+
+## v21 curse of the missed steal. The boss's habit lives in the
+## hero: every few seconds it telegraphs at the hero's feet, then
+## erupts. Fair by construction (locked position, 0.85 s warning,
+## dodgeable) and deliberately usable as a weapon -- the failure
+## state is a new verb, not a waiting penalty.
+func curse_id() -> String:
+	return _curse_id
+
+func _update_curse(delta: float) -> void:
+	if _curse_id == "" or player == null or player.hp <= 0.0:
+		return
+	if phase not in [Phase.BATTLE, Phase.ROAD]:
+		return
+	var col := _curse_color()
+	if not _curse_pending.is_empty():
+		_curse_pending["t"] = float(_curse_pending["t"]) - delta
+		if float(_curse_pending["t"]) <= 0.0:
+			var at: Vector3 = _curse_pending["at"]
+			_curse_pending.clear()
+			_spawn_ring(at + Vector3(0, 0.15, 0), col, 2.6, 0.45)
+			_burst(_burst_debris, at + Vector3(0, 0.8, 0))
+			_flash_skill_light(at + Vector3(0, 1.2, 0), 4.0)
+			sfx.play("hit", 0.7)
+			if player.global_position.distance_to(at) <= 2.3 and not player.is_dodging():
+				player.take_damage(8.0, at)
+			if boss and is_instance_valid(boss) and boss.hp > 0.0 and boss.global_position.distance_to(at) <= 3.2:
+				boss.take_damage(24.0)
+			for m in get_tree().get_nodes_in_group("hostile"):
+				var mob := m as Mob
+				if mob and is_instance_valid(mob) and mob.global_position.distance_to(at) <= 2.6:
+					mob.take_damage(24.0, at)
+		return
+	_curse_t -= delta
+	if _curse_t <= 0.0:
+		_curse_t = 5.5
+		var at := player.global_position
+		at.y = 0.1
+		_curse_pending = {"at": at, "t": 0.85}
+		_spawn_ring(at + Vector3(0, 0.12, 0), col, 2.3, 0.85)
+		hud.banner("呪いが疼く…", col)
+
+func _curse_color() -> Color:
+	match _curse_id:
+		"lightning":
+			return Color(0.35, 0.85, 1.0)
+		"gravity":
+			return Color(0.85, 0.45, 1.0)
+		_:
+			return Color(1.0, 0.5, 0.15)
+
 ## Camera framing (v18). The road camera sits higher and looks
 ## ahead of the hero, so the route, the next encounter and the gate
 ## read before they are reached. The boss camera pulls back with
@@ -846,6 +906,11 @@ func _camera_frame() -> Dictionary:
 	if phase == Phase.ROAD:
 		focus = player.global_position + Vector3(0, 0, -3.4)
 		offset = Vector3(0, 7.4, 10.4)
+	elif _steal_t > 0.0 and boss:
+		# v21 signature framing: push in on the core->hero line so
+		# the light flow fills the frame, not the floor.
+		focus = _steal_from.lerp(player.global_position + Vector3(0, 1.3, 0), 0.55)
+		offset = Vector3(0, 5.4, 9.8)
 	elif boss and boss.hp > 0.0 and phase == Phase.BATTLE:
 		# v20 framing: lower俯角 and a boss-weighted focus so the
 		# boss occupies real screen height and its head stays clear
@@ -853,6 +918,8 @@ func _camera_frame() -> Dictionary:
 		var dist := player.global_position.distance_to(boss.global_position)
 		var k := clampf((dist - 5.0) / 11.0, 0.0, 1.0)
 		focus = player.global_position.lerp(boss.global_position, lerpf(0.42, 0.48, k))
+		if player.lock_target_node() != null:
+			focus = focus.lerp(player.lock_world_position(), 0.22)
 		offset = Vector3(0, lerpf(5.6, 8.4, k), lerpf(6.4, 9.6, k))
 	focus.y = player.global_position.y * 0.55  # follow jumps and the flipped ceiling
 	return {"focus": focus, "desired": focus + offset}
@@ -887,6 +954,7 @@ func _build_fx() -> void:
 	_build_ring_pool()
 	_build_scorch_pool()
 	_build_steal_beam()
+	_build_lock_marker()
 
 # ------------------------------------------------------------- v8 FX pools
 
@@ -1012,8 +1080,8 @@ func _update_scorches(delta: float) -> void:
 func _build_steal_beam() -> void:
 	_steal_beam = MeshInstance3D.new()
 	var cm := CylinderMesh.new()
-	cm.top_radius = 0.17
-	cm.bottom_radius = 0.26
+	cm.top_radius = 0.07
+	cm.bottom_radius = 0.12
 	cm.height = 1.0
 	cm.radial_segments = 10
 	_steal_beam.mesh = cm
@@ -1052,7 +1120,7 @@ func _update_steal_beam() -> void:
 	var basis := Basis(x, y, z).scaled(Vector3(1.0, len, 1.0))
 	_steal_beam.global_transform = Transform3D(basis, mid)
 	var bm := _steal_beam.material_override as StandardMaterial3D
-	bm.albedo_color = Color(_accent.r, _accent.g, _accent.b, 0.55)
+	bm.albedo_color = Color(_accent.r, _accent.g, _accent.b, 0.32)
 
 func _make_burst(color: Color, count: int, speed: float, size: float, gravity: float) -> GPUParticles3D:
 	var p := GPUParticles3D.new()
@@ -1214,7 +1282,7 @@ func _build_environment() -> void:
 	# light, ground markers) and value contrast, not by ambient wash.
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 	env.ambient_light_color = Color(0.24, 0.32, 0.52)
-	env.ambient_light_energy = 0.38
+	env.ambient_light_energy = 0.58
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
 	env.adjustment_enabled = true
 	env.adjustment_brightness = 0.98
@@ -1255,13 +1323,15 @@ func _build_environment() -> void:
 	var dome := we.sky
 	if dome != null:
 		dome.fog_visible = false
-		dome.sun_altitude = deg_to_rad(-32.0)  # sun stays buried
+		dome.sun_altitude = deg_to_rad(122.0)  # SkyDome: 0=zenith, 90=horizon; 122 buries the sun
 		dome.sun_azimuth = deg_to_rad(140.0)
-		dome.moon_altitude = deg_to_rad(46.0)
+		dome.moon_altitude = deg_to_rad(44.0)  # high moon = key light
 		dome.moon_azimuth = deg_to_rad(-38.0)
-		dome.moon_light_energy = 0.95  # the old hand-placed moonlight, now Sky3D's
+		dome.moon_light_energy = 1.45  # the old hand-placed moonlight, now Sky3D's
 		dome.moon_light_color = Color(0.55, 0.66, 0.98)
-		dome.atm_night_tint = Color(0.13, 0.17, 0.28)
+		dome.atm_night_tint = Color(0.10, 0.13, 0.22)
+		dome.atm_day_tint = Color(0.10, 0.14, 0.24)
+		dome.atm_horizon_light_tint = Color(0.16, 0.20, 0.32)
 		dome.clouds_night_color = Color(0.05, 0.06, 0.10)
 		dome.cirrus_visible = false
 		dome.cumulus_visible = true
@@ -1279,6 +1349,15 @@ func _build_environment() -> void:
 	rim.light_energy = 0.38
 	rim.shadow_enabled = false
 	add_child(rim)
+	# v21: burying the sun (SkyDome altitude convention) exposed a
+	# half-black arena from moon shadow; a cold shadowless fill
+	# keeps the navy night readable without warm wash.
+	var fill := DirectionalLight3D.new()
+	fill.rotation_degrees = Vector3(-52, -35, 0)
+	fill.light_color = Color(0.42, 0.55, 0.92)
+	fill.light_energy = 0.42
+	fill.shadow_enabled = false
+	add_child(fill)
 
 ## The arena's stone paving: the Blender-baked paving set (v8) --
 ## big weathered slabs, thin grout, micro-cracks -- under the
@@ -1803,7 +1882,7 @@ func _build_road() -> void:
 				rng.randf_range(0.9, 1.8), rng.randf_range(0.0, 360.0), wm["crack"])
 	# Wet / ash / moss weathering down the whole corridor.
 	var road_patch_mats: Array = [wm["wet"], wm["ash"], wm["moss"], wm["scorch"]]
-	for i in 26:
+	for i in 42:
 		_ground_patch(_road_root,
 			Vector3(rng.randf_range(-5.6, 5.6), 0.07, rng.randf_range(18.5, 53.5)),
 			rng.randf_range(0.55, 1.35), rng.randf_range(0.4, 0.85),
@@ -1873,7 +1952,7 @@ func _build_road() -> void:
 		_road_root.add_child(light)
 		_road_lights.append(light)
 	# Rubble, fallen drums and rain puddles along the edges.
-	for i in 26:
+	for i in 42:
 		var side := -1.0 if i % 2 == 0 else 1.0
 		var s := rng.randf_range(0.35, 1.25)
 		var rock_h := s * rng.randf_range(0.45, 0.8)
@@ -2157,7 +2236,7 @@ func _disclosure_text() -> String:
 	lines.append("まずは遺跡の道中を進む（雑魚はボスの小型版＝予習）。遭遇を退けるとボス門の封印が消え、全て消えれば門が開く。ボス戦の開始時にHPは回復する。")
 	if spec.get("note", "") != "":
 		lines.append(spec["note"])
-	lines.append("操作：WASD 移動 ／ J・クリック 攻撃（3段・空中可）／ Space・右クリック 回避 ／ U ジャンプ")
+	lines.append("操作：WASD 移動 ／ J・クリック 攻撃 ／ I 強攻撃 ／ Tab ロックオン・V 部位切替 ／ Space・右クリック 回避 ／ U ジャンプ（パッド対応）")
 	lines.append("攻撃は入力方向へ向き直って振る。スキル：Q / E / R / F = 装備中の技（最大4つ）。付け替えはマップかこの画面でのみ可能。")
 	return "\n".join(lines)
 
@@ -2902,6 +2981,10 @@ func _on_boss_died() -> void:
 			"reason": "他バリエーション：%s" % "／".join(others) if not others.is_empty() else ""})
 		_start_steal_fx(boss.core_world_position())
 		sfx.play("steal", -1.0)
+		if _curse_id != "":
+			_curse_id = ""
+			_curse_pending.clear()
+			hud.banner("解呪！ 奪った技が呪いを食った", Color(0.6, 1.0, 0.8))
 		hud.banner("スキル奪取！", Color(0.5, 1.0, 0.6))
 		_spawn_dummy()
 		_refresh_equip_display()
@@ -2921,6 +3004,14 @@ func _on_boss_died() -> void:
 	else:
 		phase = Phase.MISSED
 		boss.extinguish_core()  # the unclaimed core shatters dark
+		# v21 wild gimmick: you failed to steal the skill, so the
+		# boss's HABIT steals into you instead. The curse periodically
+		# erupts at your feet -- telegraphed, dodgeable, and usable:
+		# lure enemies into your own curse burst. Stealing the next
+		# boss's skill cleanses it.
+		_curse_id = String(spec.get("core_id", "flame"))
+		_curse_t = 4.0
+		_curse_pending.clear()
 		player.input_enabled = false
 		var reasons := PackedStringArray()
 		var mrows: Array = []
@@ -2935,7 +3026,7 @@ func _on_boss_died() -> void:
 			"outcome": "missed", "boss_id": String(spec.get("base_id", "")),
 			"skill_id": String(spec.get("skill_id", "")), "unmet_rows": munmet_rows,
 			"reason": "どのバリエーションも未達（%s）" % "／".join(reasons)})
-		var text := "取り逃がし…\n\nどのバリエーションの条件も満たさないまま倒したため、技は全て失われた。\n%s\nアーケード式：この周回では二度と奪えない。\n" % "\n".join(reasons)
+		var text := "取り逃がし…\n\nどのバリエーションの条件も満たさないまま倒したため、技は全て失われた。\n%s\nアーケード式：この周回では二度と奪えない。\n代わりにボスの癖が呪いとして憑いた：足元で周期的に爆発する（予告あり・回避可・敵を巻き込める）。次の奪取成功で解呪。\n" % "\n".join(reasons)
 		if last:
 			text += "\n全ての戦いを終えた。周回の結果を見よう。"
 		else:
@@ -3046,11 +3137,21 @@ func _spawn_dummy() -> void:
 # ---------------------------------------------------------------- steal FX
 
 ## The key visual: light streams from the boss's core into the player.
-func _start_steal_fx(from: Vector3) -> void:
+func _start_steal_fx(from: Vector3, signature := true) -> void:
 	_flash_skill_light(from, 6.0)
 	_steal_from = from
 	_steal_ignited = false
+	_steal_t = 1.6
 	_spawn_ring(from, _accent, 3.2, 0.5)
+	_spawn_ring(from, _accent, 1.8, 0.8)
+	if player:
+		player.steal_reach()
+		player._face_towards(from - player.global_position)
+	if signature:
+		# A breath of slow motion while the core empties into the
+		# hero. Presentation only; the fight is already decided.
+		_time_warp(0.35, 650)
+	_build_steal_strands()
 	# The 26 stream orbs are pooled (v9): nodes, the sphere mesh and
 	# the (uniformly accented) material are shared and recycled;
 	# only positions/control points are rolled per steal.
@@ -3064,7 +3165,7 @@ func _start_steal_fx(from: Vector3) -> void:
 		_orb_mat.emission_energy_multiplier = 3.5
 	_orb_mat.albedo_color = _accent
 	_orb_mat.emission = _accent
-	for i in 26:
+	for i in 42:
 		var orb: MeshInstance3D
 		if _orb_pool.is_empty():
 			orb = MeshInstance3D.new()
@@ -3084,9 +3185,10 @@ func _start_steal_fx(from: Vector3) -> void:
 
 func _update_orbs(delta: float) -> void:
 	_update_steal_beam()
+	_update_steal_strands(delta)
 	for i in range(_orbs.size() - 1, -1, -1):
 		var e: Dictionary = _orbs[i]
-		e["t"] = float(e["t"]) + delta / 0.55
+		e["t"] = float(e["t"]) + delta / 0.85
 		var t := float(e["t"])
 		var n: MeshInstance3D = e["node"]
 		if t >= 1.0:
@@ -3110,3 +3212,108 @@ func _update_orbs(delta: float) -> void:
 			var s := 1.0 - 0.4 * t
 			n.scale = Vector3(s, s, s)
 		_orbs[i] = e
+
+
+# ---------------------------------------------------------------- v21 lock marker + steal strands
+
+## Lock-on marker: a small attribute-coloured diamond ring riding
+## the locked body or part. Part locks shrink and brighten so the
+## player can tell body from part at a glance.
+func _build_lock_marker() -> void:
+	_lock_marker = MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = 0.30
+	tm.outer_radius = 0.40
+	tm.rings = 4
+	tm.ring_segments = 4
+	_lock_marker.mesh = tm
+	_lock_marker_mat = StandardMaterial3D.new()
+	_lock_marker_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_lock_marker_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_lock_marker_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	_lock_marker_mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	_lock_marker.material_override = _lock_marker_mat
+	_lock_marker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_lock_marker.visible = false
+	_lock_marker.top_level = true
+	add_child(_lock_marker)
+
+func _update_lock_marker(delta: float) -> void:
+	if _lock_marker == null or player == null:
+		return
+	var target := player.lock_target_node()
+	if target == null:
+		_lock_marker.visible = false
+		return
+	_lock_marker.visible = true
+	var part := player.locked_part_id() != ""
+	_lock_marker.global_position = player.lock_world_position() + Vector3(0, 0.15, 0)
+	_lock_marker.rotation.y += delta * 2.6
+	_lock_marker.rotation.x = PI * 0.5
+	var pulse := 1.0 + 0.12 * sin(Time.get_ticks_msec() * 0.008)
+	_lock_marker.scale = Vector3.ONE * pulse * (0.72 if part else 1.25)
+	_lock_marker_mat.albedo_color = Color(_accent.r, _accent.g, _accent.b,
+		0.95 if part else 0.65)
+
+## Five undulating ribbons from the exposed core into the hero's
+## chest -- the key visual's light flow, rebuilt every frame as
+## camera-facing strips along sine-bent quadratic curves.
+func _build_steal_strands() -> void:
+	for mi in _steal_strands:
+		(mi as MeshInstance3D).visible = false
+	while _steal_strands.size() < 5:
+		var mi := MeshInstance3D.new()
+		mi.mesh = ImmediateMesh.new()
+		var m := StandardMaterial3D.new()
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+		m.vertex_color_use_as_albedo = true
+		m.cull_mode = BaseMaterial3D.CULL_DISABLED
+		m.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+		mi.material_override = m
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		mi.top_level = true
+		add_child(mi)
+		_steal_strands.append(mi)
+	for mi in _steal_strands:
+		(mi as MeshInstance3D).visible = true
+
+func _update_steal_strands(delta: float) -> void:
+	_steal_t = maxf(0.0, _steal_t - delta)
+	if _steal_strands.is_empty() or player == null:
+		return
+	var active := _steal_t > 0.0 or not _orbs.is_empty()
+	var to := player.global_position + Vector3(0, 1.32, 0)
+	var now := Time.get_ticks_msec() * 0.001
+	for idx in _steal_strands.size():
+		var mi := _steal_strands[idx] as MeshInstance3D
+		mi.visible = active
+		if not active:
+			continue
+		var phase_off := TAU * float(idx) / float(_steal_strands.size())
+		var ctrl := (_steal_from + to) * 0.5 + Vector3(
+			sin(phase_off) * 1.15, 1.05 + 0.35 * cos(phase_off * 2.0),
+			cos(phase_off) * 1.15)
+		var im := mi.mesh as ImmediateMesh
+		im.clear_surfaces()
+		im.surface_begin(Mesh.PRIMITIVE_TRIANGLE_STRIP)
+		var steps := 18
+		for i in steps + 1:
+			var t := float(i) / float(steps)
+			var p: Vector3 = _steal_from.lerp(ctrl, t).lerp(ctrl.lerp(to, t), t)
+			var wave := sin(t * 9.0 - now * 7.0 + phase_off) * 0.16 * sin(t * PI)
+			p += Vector3(wave, wave * 0.6, wave * 0.8)
+			var tangent: Vector3 = (ctrl - _steal_from).lerp(to - ctrl, t).normalized()
+			var side := tangent.cross(Vector3.UP)
+			if side.length() < 0.01:
+				side = Vector3.RIGHT
+			side = side.normalized()
+			var width := 0.028 + 0.05 * sin(t * PI)
+			var alpha := (0.12 + 0.42 * sin(t * PI)) * clampf(_steal_t, 0.0, 1.0)
+			var col := Color(_accent.r, _accent.g, _accent.b, alpha)
+			im.surface_set_color(col)
+			im.surface_add_vertex(p - side * width)
+			im.surface_set_color(col)
+			im.surface_add_vertex(p + side * width)
+		im.surface_end()

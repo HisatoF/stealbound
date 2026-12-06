@@ -543,6 +543,8 @@ func _build_body() -> void:
 	# (models/<model_id>.glb, tools/blender/build_enemies.py), hung
 	# on the same arm pivots the motion code poses.
 	if _attach_model(body_mat, trim_mat):
+		SilhouetteKit.mob_signature(_rig, String(spec.get("frame_id", "imp")),
+			spec["core_color"])
 		return
 	var core_mat := MeshKit.glow_mat(spec["core_color"], 3.4, 0.4)
 	_core_mat = core_mat

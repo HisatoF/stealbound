@@ -59,7 +59,11 @@ func _run() -> void:
 	main.boss.take_damage(99999.0)
 	_check(main.phase == StealMain.Phase.WON, "phase WON when killed with condition met")
 	_check(main.player.has_skill, "player gained the skill")
-	await _wait_frames(30)  # let the last dodge motion finish
+	# Deterministic: clear motion timers directly instead of
+	# waiting wall-clock frames (slow-mo stretches them under load).
+	main.player._dodge_timer = 0.0
+	main.player._skill_timer = 0.0
+	main.player._skill_cooldown = 0.0
 	main.player.try_skill()
 	_check(main.player._skill_cooldown > 0.0, "stolen skill activates")
 	main.queue_free()
@@ -493,7 +497,12 @@ func _run() -> void:
 	main14.player.try_skill_slot(2)
 	_check(main14.player._orbs.size() == 1, "skill slot 3 looses the gravity orb")
 	_check(main14.player._skill_cooldown > 0.0, "gravity orb starts its cooldown")
-	await _wait_frames(90)
+	# Deterministic: advance the orb clock in fixed steps until it
+	# bursts, instead of trusting 90 rendered frames to cover it.
+	var orb_guard := 0
+	while not main14.player._orbs.is_empty() and orb_guard < 40:
+		main14.player._update_orbs(0.1)
+		orb_guard += 1
 	_check(pull_mob.global_position.x < 1.2, "orb drags a nearby enemy toward itself (x %.2f)" % pull_mob.global_position.x)
 	_check(burst_mob.hp < burst_hp, "orb burst damages enemies at its end point")
 	main14.queue_free()
@@ -1891,6 +1900,96 @@ func _run() -> void:
 	_check(min_alpha <= 0.001 and max_alpha > 0.2,
 		"v20: weathering patch rim fades out instead of ending as a disc")
 	main45.queue_free()
+	await _wait_frames(3)
+
+	# ---- 48. v21 signatures, lock-on, strong attack, gamepad map
+	var main46 := await _fresh_main()
+	main46.debug_start_battle("volt")
+	main46.start_battle()
+	main46.boss._skill_timer = 99999.0
+	main46.boss._melee_cooldown = 99999.0
+	_check(main46.player.find_child("SignatureSilhouette", true, false) != null,
+		"v21: hero carries the hood/cape/back-sigil signature")
+	_check(main46.boss.find_child("SignatureSilhouette", true, false) != null,
+		"v21: boss carries its family signature silhouette")
+	for action46 in ["strong_attack", "lock_on", "part_cycle"]:
+		_check(InputMap.has_action(action46), "v21: input action %s exists" % action46)
+	var joy_events := 0
+	for ev46 in InputMap.action_get_events("attack"):
+		if ev46 is InputEventJoypadButton:
+			joy_events += 1
+	_check(joy_events >= 1, "v21: gamepad button is mapped to attack")
+	var axis_events := 0
+	for ev46 in InputMap.action_get_events("move_forward"):
+		if ev46 is InputEventJoypadMotion:
+			axis_events += 1
+	_check(axis_events >= 1, "v21: left stick axis is mapped to movement")
+	main46.player.global_position = main46.boss.global_position + Vector3(0, 0.1, 2.4)
+	main46.player.toggle_lock_on()
+	_check(main46.player.lock_target_node() == main46.boss,
+		"v21: lock-on acquires the boss")
+	main46.player.cycle_lock_part()
+	_check(main46.player.locked_part_id() != "",
+		"v21: part cycle moves the lock onto a breakable part (%s)" % main46.player.locked_part_id())
+	var locked_part := main46.player.locked_part_id()
+	var part_hp_before := main46.boss.part_hp(locked_part)
+	main46.player.try_strong_attack()
+	_check(main46.player.is_strong_attacking(), "v21: strong attack starts")
+	# Deterministic: advance the strong clock directly instead of
+	# waiting wall-clock frames (the v20 flake class).
+	main46.player._update_strong(0.40)
+	_check(main46.boss.part_hp(locked_part) < part_hp_before,
+		"v21: strong attack breaks into the locked part")
+	main46.player._update_strong(0.30)
+	_check(not main46.player.is_strong_attacking(), "v21: strong attack recovers")
+	main46.player.toggle_lock_on()
+	_check(main46.player.lock_target_node() == null, "v21: lock-on releases")
+	# Steal signature strands build and show.
+	main46._start_steal_fx(main46.boss.core_world_position(), false)
+	_check(main46._steal_strands.size() == 5,
+		"v21: steal signature builds five light strands")
+	_check((main46._steal_strands[0] as MeshInstance3D).visible,
+		"v21: steal strands are visible during the flow")
+	main46.queue_free()
+	await _wait_frames(3)
+	var mob46 := Mob.new()
+	mob46.spec = EnemyData.mob_spec("knight", "flame", "chase")
+	var host46 := Node3D.new()
+	add_child(host46)
+	host46.add_child(mob46)
+	await _wait_frames(3)
+	_check(mob46.find_child("SignatureSilhouette", true, false) != null,
+		"v21: road mob carries its frame signature")
+	host46.queue_free()
+	await _wait_frames(3)
+
+	# v21 wild gimmick: missed steal -> curse of the boss's habit.
+	var main47 := await _fresh_main()
+	main47.debug_start_battle("ignis")
+	main47.start_battle()
+	main47.boss._skill_timer = 99999.0
+	main47.boss._melee_cooldown = 99999.0
+	main47.boss.take_damage(99999.0)
+	_check(main47.phase == StealMain.Phase.MISSED and main47.curse_id() == "flame",
+		"v21: missed steal leaves the flame curse (%s)" % main47.curse_id())
+	# Curse erupts deterministically and can be weaponised.
+	main47.phase = StealMain.Phase.BATTLE
+	main47.player.input_enabled = true
+	main47.player.hp = main47.player.max_hp
+	var curse_mob := Mob.new()
+	curse_mob.spec = EnemyData.mob_spec("imp", "none", "chase")
+	curse_mob.position = main47.player.global_position + Vector3(1.0, 0.1, 0)
+	main47.add_child(curse_mob)
+	await _wait_frames(2)
+	var curse_mob_hp := curse_mob.hp
+	main47._curse_t = 0.0
+	main47._update_curse(0.01)  # telegraph locks at hero feet
+	_check(not main47._curse_pending.is_empty(), "v21: curse telegraphs before erupting")
+	main47.player.global_position += Vector3(6, 0, 0)  # step out: fair, dodgeable
+	main47._update_curse(0.9)  # erupt
+	_check(curse_mob.hp < curse_mob_hp, "v21: curse burst damages enemies lured into it")
+	_check(main47.player.hp == main47.player.max_hp, "v21: curse does not hit a hero who left the ring")
+	main47.queue_free()
 	await _wait_frames(3)
 
 	print("RESULT: passes=%d failures=%d" % [_passes, _failures])

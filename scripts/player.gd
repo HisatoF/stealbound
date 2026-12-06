@@ -18,6 +18,7 @@ signal hurt
 ## applied, so a killing blow is recognisable by the target's HP.
 signal damage_dealt(amount: float, at: Vector3, kind: String, target_node: Node)
 signal landed(strength: float)  ## v18: touchdown after a real fall (dust / weight)
+signal lock_changed(target: Node3D, part_id: String)  ## v21 lock-on / part cycle
 
 ## v11: the last hit taken, and where it came from -- main turns
 ## the source position into the hurt-direction indicator.
@@ -159,6 +160,14 @@ var _hurt_t := 0.0
 var _planar_speed := 0.0
 
 # Combo state.
+var _lock_target: Node3D = null  ## v21 lock-on target (hostile group)
+var _lock_part_id := ""  ## "" = body, otherwise a breakable part id
+var _strong_t := -1.0  ## v21 strong attack clock; -1 = inactive
+var _strong_hit_done := false
+const STRONG_DUR := 0.62
+const STRONG_HIT_AT := 0.34
+const STRONG_DMG := 30.0
+const STRONG_RANGE := 3.05
 var _combo_stage := 0  ## 0 = not attacking, 1..3 = swing stage
 var _combo_t := 0.0
 var _combo_queued := false
@@ -417,6 +426,9 @@ func _build_body() -> void:
 	if not _attach_skeletal():
 		if not _attach_model():
 			_build_primitives()
+	# v21 signature silhouette: hood peak, split cape, pauldrons and
+	# the cyan back sigil, readable from the play camera behind him.
+	SilhouetteKit.hero_back(_rig)
 	_build_sword_trail()
 
 ## The pre-v8 primitive body, kept as the fallback when the model
@@ -843,6 +855,11 @@ func ignite(color: Color) -> void:
 	_ignite_col = color
 	_ignite_t = 2.6
 
+## v21 steal signature: the hero reaches toward the core while the
+## light streams in (cast pose held), then ignites on arrival.
+func steal_reach() -> void:
+	_cast_t = maxf(_cast_t, 1.15)
+
 func _update_ignite(delta: float) -> void:
 	if _ignite_t > 0.0:
 		_ignite_t = maxf(0.0, _ignite_t - delta)
@@ -874,8 +891,14 @@ func _physics_process(delta: float) -> void:
 	var input_dir := Vector2.ZERO
 	if input_enabled:
 		input_dir = _read_input_dir()
+		if Input.is_action_just_pressed("lock_on"):
+			toggle_lock_on()
+		if Input.is_action_just_pressed("part_cycle"):
+			cycle_lock_part()
 		if Input.is_action_just_pressed("attack"):
 			try_attack()
+		if Input.is_action_just_pressed("strong_attack"):
+			try_strong_attack()
 		if Input.is_action_just_pressed("dodge"):
 			try_dodge()
 		if Input.is_action_just_pressed("jump"):
@@ -896,7 +919,9 @@ func _physics_process(delta: float) -> void:
 		_facing = lerp_angle(_facing, atan2(move_dir.x, move_dir.z) + PI, 1.0 - pow(0.0001, delta))
 	rotation.y = _facing
 
+	_validate_lock()
 	_update_combo(delta)
+	_update_strong(delta)
 
 	var airborne := is_airborne()
 	var planar := Vector3.ZERO
@@ -923,6 +948,9 @@ func _physics_process(delta: float) -> void:
 		planar = -global_transform.basis.z * DODGE_SPEED
 		if move_dir.length() > 0.05:
 			planar = move_dir * DODGE_SPEED
+	elif _strong_t >= 0.0:
+		if not airborne and _strong_t >= STRONG_HIT_AT - 0.10 and _strong_t <= STRONG_HIT_AT + 0.14:
+			planar = -global_transform.basis.z * 7.2
 	elif _combo_stage > 0:
 		# Root motion: a step-in during the strike window. In the air
 		# the lunge is cut -- air combos hold their line instead.
@@ -1011,6 +1039,10 @@ func _face_towards(world_dir: Vector3) -> void:
 ## inside the front cone — deliberately capped by the cone, so it
 ## never snaps the player around to something behind them.
 func _aim_for_swing() -> void:
+	_validate_lock()
+	if _lock_target != null:
+		_face_towards(lock_world_position() - global_position)
+		return
 	var dir := _read_input_dir()
 	if dir.length() > 0.12:
 		_face_towards(Vector3(dir.x, 0.0, dir.y))
@@ -1030,6 +1062,151 @@ func _aim_for_swing() -> void:
 			best_d = to.length()
 	if best != null:
 		_face_towards(best.global_position - global_position)
+
+# ---------------------------------------------------------------- lock-on + strong (v21)
+
+## Lock-on: nearest living hostile within reach. Pressing again
+## releases. The lock only aims swings, strong attacks and the
+## camera focus; enemy windups, fixed aim and steal conditions are
+## untouched.
+func toggle_lock_on() -> void:
+	_validate_lock()
+	if _lock_target != null:
+		_lock_target = null
+		_lock_part_id = ""
+		lock_changed.emit(null, "")
+		return
+	var best: Node3D = null
+	var best_d := 20.0
+	for node in get_tree().get_nodes_in_group("hostile"):
+		if not is_instance_valid(node):
+			continue
+		if "hp" in node and float(node.hp) <= 0.0:
+			continue
+		var d := global_position.distance_to((node as Node3D).global_position)
+		if d < best_d:
+			best = node as Node3D
+			best_d = d
+	_lock_target = best
+	_lock_part_id = ""
+	lock_changed.emit(_lock_target, _lock_part_id)
+
+## Cycle body -> each unbroken part -> body. Without a lock this
+## first acquires one, so one button always does something useful.
+func cycle_lock_part() -> void:
+	_validate_lock()
+	if _lock_target == null:
+		toggle_lock_on()
+		if _lock_target == null:
+			return
+	if not _lock_target.has_method("part_positions"):
+		_lock_part_id = ""
+		lock_changed.emit(_lock_target, _lock_part_id)
+		return
+	var ids: Array = [""]
+	var parts: Dictionary = _lock_target.part_positions()
+	var keys := parts.keys()
+	keys.sort()
+	for k in keys:
+		ids.append(String(k))
+	var idx := ids.find(_lock_part_id)
+	_lock_part_id = String(ids[(idx + 1) % ids.size()])
+	lock_changed.emit(_lock_target, _lock_part_id)
+
+func _validate_lock() -> void:
+	if _lock_target == null:
+		return
+	if not is_instance_valid(_lock_target) \
+			or ("hp" in _lock_target and float(_lock_target.hp) <= 0.0) \
+			or global_position.distance_to(_lock_target.global_position) > 24.0:
+		_lock_target = null
+		_lock_part_id = ""
+		lock_changed.emit(null, "")
+		return
+	if _lock_part_id != "" and _lock_target.has_method("part_positions"):
+		var parts: Dictionary = _lock_target.part_positions()
+		if not parts.has(_lock_part_id):
+			_lock_part_id = ""
+			lock_changed.emit(_lock_target, _lock_part_id)
+
+func lock_target_node() -> Node3D:
+	_validate_lock()
+	return _lock_target
+
+func locked_part_id() -> String:
+	return _lock_part_id
+
+func lock_world_position() -> Vector3:
+	_validate_lock()
+	if _lock_target == null:
+		return global_position
+	if _lock_part_id != "" and _lock_target.has_method("part_positions"):
+		var parts: Dictionary = _lock_target.part_positions()
+		if parts.has(_lock_part_id):
+			return parts[_lock_part_id]
+	return _lock_target.global_position + Vector3(0, 1.5, 0)
+
+func is_dodging() -> bool:
+	return _dodge_timer > 0.0
+
+func is_strong_attacking() -> bool:
+	return _strong_t >= 0.0
+
+## Strong attack: a slow, committed overhead strike. It is the
+## part-breaking tool -- locked parts take bonus damage -- paid for
+## with a long windup and recovery, so it never replaces the combo
+## or the dodge read.
+func try_strong_attack() -> void:
+	if not input_enabled or _dodge_timer > 0.0 or _skill_timer > 0.0 or hp <= 0.0:
+		return
+	if _combo_stage > 0 or _strong_t >= 0.0 or _attack_end_cooldown > 0.0:
+		return
+	_aim_for_swing()
+	_strong_t = 0.0
+	_strong_hit_done = false
+	emit_signal("swung", 3)
+
+func _update_strong(delta: float) -> void:
+	if _strong_t < 0.0:
+		return
+	_strong_t += delta
+	if not _strong_hit_done and _strong_t >= STRONG_HIT_AT:
+		_strong_hit_done = true
+		_apply_strong_hit()
+	if _strong_t >= STRONG_DUR:
+		_strong_t = -1.0
+		_attack_end_cooldown = 0.22
+
+func _apply_strong_hit() -> void:
+	var forward := -global_transform.basis.z
+	forward.y = 0.0
+	forward = forward.normalized()
+	var airborne := is_airborne()
+	var dmg: float = STRONG_DMG * (2.2 if _form_t > 0.0 else 1.0)
+	for node in get_tree().get_nodes_in_group("hostile"):
+		if not is_instance_valid(node):
+			continue
+		var to: Vector3 = (node as Node3D).global_position - global_position
+		to.y = 0.0
+		if to.length() > STRONG_RANGE + 0.8 or to.length() <= 0.05:
+			continue
+		if forward.dot(to.normalized()) <= 0.05:
+			continue
+		# A locked part inside the arc takes the blow, harder.
+		if node == _lock_target and _lock_part_id != "" and node.has_method("part_positions"):
+			var parts: Dictionary = node.part_positions()
+			if parts.has(_lock_part_id):
+				var pp: Vector3 = parts[_lock_part_id]
+				var pv := Vector3(pp.x - global_position.x, 0, pp.z - global_position.z)
+				if pv.length() <= STRONG_RANGE + 0.6 and forward.dot(pv.normalized()) > 0.05:
+					node.set_hit_context(airborne)
+					node.damage_part(_lock_part_id, dmg * 1.6)
+					emit_signal("damage_dealt", dmg * 1.6, pp + Vector3(0, 0.55, 0), "part", node)
+					emit_signal("hit_connected", pp, true)
+					continue
+		if to.length() <= STRONG_RANGE:
+			_damage_enemy(node, dmg, "fire" if _form_t > 0.0 else "")
+			emit_signal("hit_connected", (node as Node3D).global_position + Vector3(0, 1.4, 0), true)
 
 # ---------------------------------------------------------------- combo
 
@@ -1099,7 +1276,8 @@ func _apply_combo_hit(st: int) -> void:
 		# Margin: skeletal arms swing the part core forward, so a
 		# frontal body attack must not be stolen by the part; the
 		# part wins only when the player clearly stands at it.
-		if part_hit != "" and (not in_body or part_dist < to.length() - 0.55):
+		var locked_part := node == _lock_target and _lock_part_id != "" and part_hit == _lock_part_id
+		if part_hit != "" and (locked_part or not in_body or part_dist < to.length() - 0.55):
 			node.set_hit_context(airborne)
 			node.damage_part(part_hit, dmg)
 			emit_signal("damage_dealt", dmg, part_pos + Vector3(0, 0.55, 0), "part", node)
