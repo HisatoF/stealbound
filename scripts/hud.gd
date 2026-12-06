@@ -459,6 +459,12 @@ func set_condition_state(state: Dictionary) -> void:
 		var br := HBoxContainer.new()
 		br.add_theme_constant_override("separation", 6)
 		br.add_child(_icon_rect(IconKit.boss_icon(String(state.get("boss_id", ""))), 34))
+		# v18: road progress as pips beside the boss portrait --
+		# encounters cleared on the way to the gate, no words.
+		var rp := Pips.new()
+		rp.setup(int(state.get("road_done", 0)), maxi(1, int(state.get("road_total", 1))),
+			Color(0.95, 0.8, 0.4))
+		br.add_child(rp)
 		_cond_rows.add_child(br)
 	var vars: Array = state.get("variations", [])
 	for vi in vars.size():
@@ -1309,6 +1315,12 @@ func set_combat_hud_visible(v: bool) -> void:
 	_equip_box.visible = v
 	if not v:
 		set_part_gauges([])
+
+## v18: on the road the boss is a sealed presence, not a health
+## bar -- the bar appears when the gate is crossed.
+func set_boss_bar_visible(v: bool) -> void:
+	_boss_name_label.visible = v
+	_boss_wrap.visible = v
 
 func set_boss_name(text: String, color: Color) -> void:
 	_boss_name_label.text = text

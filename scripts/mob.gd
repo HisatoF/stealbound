@@ -20,6 +20,10 @@ var spec: Dictionary = {}
 var max_hp := 36.0
 var hp := 36.0
 var target: Node3D
+## v18: road mobs clamp to the ruin corridor, not the arena disc.
+var travel_mode := false
+var _knockback := Vector3.ZERO  ## decaying hit impulse (v18 weight)
+var _hit_stun_t := 0.0  ## brief chase pause while the blow lands
 
 var _state: int = State.IDLE
 var _t := 0.0
@@ -117,7 +121,7 @@ func apply_slow(factor: float, dur: float) -> void:
 	_slow_factor = factor
 	_slow_t = maxf(_slow_t, dur)
 
-func take_damage(amount: float) -> void:
+func take_damage(amount: float, from_pos := Vector3.INF) -> void:
 	if _state == State.DEAD:
 		return
 	if _state == State.CHARGE:
@@ -126,6 +130,17 @@ func take_damage(amount: float) -> void:
 		_state = State.STAGGER
 		_t = 1.2
 		charge_stopped.emit(self)
+	elif from_pos != Vector3.INF and _state in [State.IDLE, State.CHASE, State.STAGGER]:
+		# v18 hit weight: the blow shoves the mob along its line,
+		# scaled by bulk -- imps skid, knights barely give. Never
+		# during a windup/cast: the locked aim and its judgement
+		# must not move (v12 contract).
+		var away := global_position - from_pos
+		away.y = 0.0
+		if away.length() > 0.05:
+			var bulk := maxf(0.3, float(spec.get("bulk", 0.5)))
+			_knockback = away.normalized() * clampf(amount * 0.16 / bulk, 1.2, 5.2)
+			_hit_stun_t = clampf(0.22 - bulk * 0.12, 0.08, 0.2)
 	hp -= amount
 	_flash = 1.0
 	if hp <= 0.0:
@@ -150,13 +165,18 @@ func _die() -> void:
 func _physics_process(delta: float) -> void:
 	if _state == State.DEAD:
 		_dead_t += delta
-		if _dead_t > 0.6:
+		# v18: the corpse plays its fall, rests a beat, then sinks
+		# into the paving -- death reads as an event, not a pop-out.
+		if _dead_t > 0.65:
+			global_position.y -= delta * 0.55
+		if _dead_t > 1.05:
 			queue_free()
 		return
 	if _state == State.IDLE or target == null:
 		return
 	_attack_cd = maxf(0.0, _attack_cd - delta)
 	_leap_cd = maxf(0.0, _leap_cd - delta)
+	_hit_stun_t = maxf(0.0, _hit_stun_t - delta)
 	_update_residue(delta)
 	if is_on_floor():
 		velocity.y = -0.5
@@ -211,6 +231,8 @@ func _physics_process(delta: float) -> void:
 							_begin_melee()
 			_slow_t = maxf(0.0, _slow_t - delta)
 			var spd := float(spec["speed"]) * (_slow_factor if _slow_t > 0.0 else 1.0)
+			if _hit_stun_t > 0.0:
+				spd = 0.0  # the blow owns this beat (v18 weight)
 			velocity.x = move.x * spd
 			velocity.z = move.z * spd
 		State.MELEE_WINDUP:
@@ -278,11 +300,21 @@ func _physics_process(delta: float) -> void:
 				if _t <= 0.0:
 					_land_leap()
 				return  # position is driven directly this frame
+	# v18 knockback rides on top of the state's own velocity and
+	# decays fast; it never steers an attack (windups set no
+	# knockback in the first place).
+	if _knockback.length() > 0.05:
+		velocity.x += _knockback.x
+		velocity.z += _knockback.z
+		_knockback = _knockback.move_toward(Vector3.ZERO, delta * 26.0)
 	move_and_slide()
 	_clamp_arena()
 
 func _clamp_arena() -> void:
-	global_position = MeshKit.clamp_to_radius(global_position, Vector3.ZERO, ARENA_LIMIT)
+	if travel_mode:
+		global_position = MeshKit.clamp_mob_to_road(global_position)
+	else:
+		global_position = MeshKit.clamp_to_radius(global_position, Vector3.ZERO, ARENA_LIMIT)
 
 func _face_target() -> void:
 	if not target:
@@ -375,7 +407,8 @@ func _begin_leap() -> void:
 	_leap_from = global_position
 	_leap_to = target.global_position
 	_leap_to.y = global_position.y
-	_leap_to = MeshKit.clamp_to_radius(_leap_to, Vector3.ZERO, ARENA_LIMIT)
+	_leap_to = MeshKit.clamp_mob_to_road(_leap_to) if travel_mode \
+		else MeshKit.clamp_to_radius(_leap_to, Vector3.ZERO, ARENA_LIMIT)
 	if _anim != null:
 		_anim.play_impact("leap", _windup_duration + 0.35)
 
@@ -848,6 +881,9 @@ func _process(delta: float) -> void:
 		_tele_mat.emission_energy_multiplier = 1.6 + sin(Time.get_ticks_msec() * 0.02) * 0.7
 	if not _rig:
 		return
+	# v18 hit squash: the body compresses for a frame or two under
+	# the blow (presentation only; the capsule never changes).
+	_rig.scale = Vector3(1.0 + _flash * 0.07, 1.0 - _flash * 0.09, 1.0 + _flash * 0.07)
 	if _skeletal:
 		_drive_animation(delta)
 		return

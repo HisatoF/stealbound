@@ -298,9 +298,11 @@ func _run() -> void:
 	main11.queue_free()
 	await _wait_frames(3)
 
-	# ---- 14. road sections: mobs from the same factory, then the boss
-	_check(EnemyData.road_waves("ignis").size() == 2, "ignis road has two encounters")
-	_check(EnemyData.road_waves("volt").size() == 2, "volt road has two encounters")
+	# ---- 14. road sections (v18): a traversable ruin corridor, three
+	# encounters at trigger lines, a sealed boss gate, then the arena.
+	_check(EnemyData.road_waves("ignis").size() == 3, "ignis road has three encounters")
+	_check(EnemyData.road_waves("volt").size() == 3, "volt road has three encounters")
+	_check(EnemyData.road_waves("gravia").size() == 3, "gravia road has three encounters")
 	var has_charger := false
 	for w in EnemyData.road_waves("volt"):
 		for parts in w:
@@ -310,16 +312,36 @@ func _run() -> void:
 	var mspec := EnemyData.mob_spec("imp", "lightning", "charge")
 	_check(float(mspec["max_hp"]) > 0.0 and float(mspec["charge_speed"]) > 0.0, "mob spec composes from parts")
 	_check(String(mspec["skill_id"]) == "", "mobs carry no steal skill yet (future expansion)")
+	# Corridor bounds: the gate stops a closed road, the doorway
+	# funnels an open one, mobs never enter the arena.
+	_check(MeshKit.clamp_player_to_road(Vector3(0, 0, 10), false).z >= MeshKit.ROAD_CLOSED_MIN_Z - 0.01,
+		"closed gate stops the player at its face")
+	_check(absf(MeshKit.clamp_player_to_road(Vector3(6, 0, 19), true).x) <= 2.6,
+		"open gate funnels the player through the doorway")
+	_check(MeshKit.clamp_mob_to_road(Vector3(0, 0, 0)).z > MeshKit.ROAD_GATE_Z,
+		"road mobs never enter the boss arena")
+	for model in ["road_wall_a", "road_wall_b", "road_wall_c", "road_doorway", "road_pillar", "road_torch"]:
+		_check(ResourceLoader.exists("res://models/%s.glb" % model),
+			"SimpleDungeon prop converted: %s" % model)
 
 	var main12 := await _make_main()
 	await _wait_frames(3)
 	main12.debug_start_battle("volt")  # volt, road enabled
 	main12.start_battle()
 	_check(main12.phase == StealMain.Phase.ROAD, "battle opens with the road section")
-	_check(main12._mobs.size() == 1, "first encounter spawns")
-	_check(main12.boss.target == null, "boss waits while the road is fought")
-	# Encounter 1: a lightning caster rehearsing the boss's strike.
+	_check(main12.player.global_position.z > 45.0, "hero starts at the road entrance")
+	_check(main12.player.travel_mode, "hero clamps to the road corridor")
+	_check(main12._mobs.is_empty(), "no encounter before the hero advances")
+	_check(main12.boss.target == null, "boss waits sealed beyond the gate")
+	_check(not main12._road_gate_open, "boss gate starts sealed")
+	# Advance to the first trigger: the caster emerges from its alcove.
+	main12.player.global_position = Vector3(0, 0.1, 45.0)
+	main12._update_road()
+	_check(main12._mobs.size() == 1, "first encounter triggers by progress")
 	var caster: Mob = main12._mobs[0]
+	_check(caster.travel_mode, "road mob clamps to the corridor")
+	_check(caster.global_position.z < main12.player.global_position.z,
+		"encounter waits ahead of the hero, not around the arena")
 	main12.player.global_position = caster.global_position + Vector3(2.0, 0.1, 0)
 	var hp_cast := main12.player.hp
 	caster._begin_cast()
@@ -327,8 +349,13 @@ func _run() -> void:
 	_check(main12.player.hp < hp_cast, "mob caster's mini strike damages the player")
 	for mob in main12._mobs.duplicate():
 		mob.take_damage(99999.0)
-	_check(main12._mobs.size() == 2, "second encounter spawns after the first falls")
+	_check(main12._road_cleared == 1, "clearing encounter 1 snuffs one gate seal")
+	_check(not main12._road_gate_open, "gate stays sealed with seals remaining")
+	_check(main12._mobs.is_empty(), "next encounter waits for further progress")
 	# Encounter 2: counter the charger's charge, like the boss's.
+	main12.player.global_position = Vector3(0, 0.1, 35.0)
+	main12._update_road()
+	_check(main12._mobs.size() == 2, "second encounter triggers further down the road")
 	var charger: Mob = null
 	for mob in main12._mobs:
 		if mob.spec["pattern_id"] == "charge":
@@ -336,7 +363,7 @@ func _run() -> void:
 	_check(charger != null, "charger present in encounter 2")
 	main12.player.take_damage(20.0)
 	var hp_road := main12.player.hp
-	main12.player.global_position = charger.global_position + Vector3(-10, 0.1, 0)
+	main12.player.global_position = charger.global_position + Vector3(0, 0.1, 8.0)
 	charger._begin_charge_windup()
 	await _wait_frames(50)
 	_check(charger.motion_state() == "charge", "charger enters its charge")
@@ -344,10 +371,75 @@ func _run() -> void:
 	_check(charger.motion_state() == "stagger", "a hit stops the mob charge (counter practice)")
 	for mob in main12._mobs.duplicate():
 		mob.take_damage(99999.0)
-	_check(main12.phase == StealMain.Phase.BATTLE, "clearing the road starts the boss fight")
+	_check(main12._road_cleared == 2, "clearing encounter 2 snuffs the second seal")
+	# Encounter 3: the gate guard.
+	main12.player.global_position = Vector3(0, 0.1, 26.0)
+	main12._update_road()
+	_check(main12._mobs.size() == 1, "gate guard triggers before the gate")
+	_check(main12._mobs[0].global_position.z > MeshKit.ROAD_GATE_Z,
+		"gate guard holds the road in front of the gate")
+	for mob in main12._mobs.duplicate():
+		mob.take_damage(99999.0)
+	_check(main12._road_gate_open, "clearing every encounter opens the boss gate")
+	_check(main12.phase == StealMain.Phase.ROAD, "gate opening alone does not start the boss")
+	_check(main12.boss.target == null, "boss still waits until the hero crosses")
+	# Crossing the threshold starts the arena fight, HP restored.
+	main12.player.global_position = Vector3(0, 0.1, 15.0)
+	main12._update_road()
+	_check(main12.phase == StealMain.Phase.BATTLE, "crossing the gate starts the boss fight")
 	_check(main12.player.hp > hp_road, "player HP is restored for the boss")
 	_check(main12.boss.target != null, "boss activates after the road")
+	_check(not main12.player.travel_mode, "arena bounds take over in the boss fight")
 	main12.queue_free()
+	await _wait_frames(3)
+
+	# Rushing past every encounter cannot soft-lock: all three
+	# trigger, the sealed gate corners the hero with the mobs, and
+	# clearing them there still opens the gate.
+	var main12b := await _make_main()
+	await _wait_frames(3)
+	main12b.debug_start_battle("ignis")
+	main12b.start_battle()
+	main12b.player.global_position = Vector3(0, 0.1, 19.0)
+	main12b._update_road()
+	_check(main12b._mobs.size() >= 4, "rushing triggers every encounter (%d mobs)" % main12b._mobs.size())
+	_check(not main12b._road_gate_open, "rushed gate stays sealed")
+	main12b.player.global_position = Vector3(0, 0.1, 10.0)
+	main12b.player._clamp_to_arena()
+	_check(main12b.player.global_position.z >= MeshKit.ROAD_CLOSED_MIN_Z - 0.01,
+		"sealed gate physically stops the rush")
+	for mob in main12b._mobs.duplicate():
+		mob.take_damage(99999.0)
+	_check(main12b._road_gate_open, "clearing the cornered fight still opens the gate")
+	main12b.queue_free()
+	await _wait_frames(3)
+
+	# Camera framing (v18): a distant boss pulls the camera back and
+	# weights the midpoint, instead of shrinking at the screen top.
+	var main12c := await _fresh_main()
+	main12c.start_battle()
+	main12c.player.global_position = Vector3(0, 0.1, 12.0)
+	main12c.boss.global_position = Vector3(0, 0.1, -8.0)
+	var far_frame := main12c._camera_frame()
+	main12c.player.global_position = Vector3(0, 0.1, -4.0)
+	var near_frame := main12c._camera_frame()
+	_check((far_frame["desired"] as Vector3).y > (near_frame["desired"] as Vector3).y + 2.0,
+		"camera pulls back when the boss is distant")
+	_check((far_frame["focus"] as Vector3).z < 4.0,
+		"distant-boss focus weights toward the midpoint")
+	# Mob hit weight: a blow from the hero knocks a chasing mob back.
+	var kb_mob := Mob.new()
+	kb_mob.spec = EnemyData.mob_spec("imp", "flame", "chase")
+	kb_mob.position = Vector3(3, 0.1, 0)
+	main12c.add_child(kb_mob)
+	kb_mob.activate(main12c.player)
+	var kb_before := kb_mob.global_position.x
+	kb_mob.take_damage(10.0, Vector3(0, 0.1, 0))
+	await _wait_frames(12)
+	_check(kb_mob.global_position.x > kb_before + 0.15,
+		"a landed blow knocks the mob back (%.2f -> %.2f)" % [kb_before, kb_mob.global_position.x])
+	main12c.queue_free()
+	await _wait_frames(3)
 
 	# ---- 15. branching data: exclusivity of the hunting map
 	_check(EnemyData.branch_options([]) == ["ignis", "volt"], "stage 1 branches ignis / volt")

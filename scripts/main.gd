@@ -40,9 +40,22 @@ var run_results: Array = []  ## [{name, skill_name, outcome, reason}]
 var codex: Dictionary = {}  ## skill_id -> {name, stolen, seen}
 var road_enabled := true  ## tests may disable to jump straight to the boss
 var _road_waves: Array = []
-var _wave_index := 0
+var _wave_index := 0  ## encounters spawned so far (v18: by trigger line)
 var _mobs: Array = []
 var _counter_taught := false
+## v18 traversable road: encounters wait at trigger lines along the
+## ruin corridor; the boss gate stays sealed until every encounter
+## is cleared, then crossing into the arena starts the boss fight.
+var _road_spawned: Array = []  ## per-encounter spawned flags
+var _road_alive: Array = []  ## per-encounter living mob counts
+var _road_cleared := 0  ## encounters fully cleared (gate seals)
+var _road_gate_open := false
+var _road_root: Node3D
+var _gate_doors: Array = []  ## the two sliding gate slabs
+var _gate_seal_mats: Array = []  ## one seal material per encounter
+var _road_accent_mats: Array = []  ## guide lights / torch flames (boss colour)
+var _road_cloths: Array = []  ## hanging banners, swayed in _process
+var _camera_kick := 0.0  ## brief FOV punch on heavy hits (v18 weight)
 var spec: Dictionary = {}
 var layers: Array = []  ## alias of variations[0]["layers"] (rank I)
 
@@ -118,6 +131,7 @@ var _steal_ignited := false
 func _ready() -> void:
 	_build_environment()
 	_build_arena()
+	_build_road()
 	_build_fx()
 	_dmg_numbers = DamageNumbers.new()
 	add_child(_dmg_numbers)
@@ -138,6 +152,12 @@ func _ready() -> void:
 
 	player.hp_changed.connect(func(c: float, m: float) -> void: hud.set_player_hp(c, m))
 	player.died.connect(_on_player_died)
+	player.landed.connect(func(strength: float) -> void:
+		# v18 landing weight: dust, a soft ring, a breath of shake.
+		_burst(_burst_dust, player.global_position + Vector3(0, 0.25, 0))
+		_spawn_ring(player.global_position, Color(0.62, 0.66, 0.78), 1.6 + strength * 1.4, 0.32)
+		_add_shake(0.05 + strength * 0.08)
+		sfx.play("step", -10.0, 0.8))
 	player.swung.connect(func(stage: int) -> void: sfx.play(["swing", "swing2", "swing3"][stage - 1], -5.0))
 	player.hit_connected.connect(_on_player_hit_connected)
 	player.damage_dealt.connect(_on_damage_dealt)
@@ -238,6 +258,19 @@ func _apply_debug_params() -> void:
 		return
 	if qs.contains("start=1"):
 		start_battle()
+	if qs.contains("roadz=") and phase == Phase.ROAD:
+		# Screenshot shortcut: stand at a road depth (triggers fire).
+		var rz := float(qs.split("roadz=")[1].split("&")[0])
+		player.global_position = Vector3(0, 0.1, rz)
+		_update_road()
+	if qs.contains("gate=1") and phase == Phase.ROAD:
+		# Screenshot shortcut: road cleared, gate open, hero at it.
+		for i in _road_waves.size():
+			if not bool(_road_spawned[i]):
+				_spawn_encounter(i)
+		for mob in _mobs.duplicate():
+			mob.take_damage(99999.0)
+		player.global_position = Vector3(0, 0.1, 22.5)
 	if qs.contains("charge=1"):
 		_debug_charge = true
 	if qs.contains("special="):
@@ -662,12 +695,19 @@ func _process(delta: float) -> void:
 	_update_rings(delta)
 	_update_scorches(delta)
 	_update_wet_zone(delta)
+	if phase == Phase.ROAD:
+		_update_road()
+	# Hanging road banners breathe in the storm wind.
+	var sway_t := Time.get_ticks_msec() * 0.001
+	for i in _road_cloths.size():
+		var cloth := _road_cloths[i] as Node3D
+		if is_instance_valid(cloth):
+			cloth.rotation.x = 0.10 + sin(sway_t * 1.7 + float(i) * 1.3) * 0.09
+			cloth.rotation.z = sin(sway_t * 1.1 + float(i) * 2.1) * 0.05
 	if _camera and player:
-		var focus := player.global_position
-		if boss and boss.hp > 0.0 and phase == Phase.BATTLE:
-			focus = player.global_position * 0.6 + boss.global_position * 0.4
-		focus.y = player.global_position.y * 0.55  # follow jumps and the flipped ceiling
-		var desired := focus + CAMERA_OFFSET
+		var frame := _camera_frame()
+		var focus: Vector3 = frame["focus"]
+		var desired: Vector3 = frame["desired"]
 		if _debug_closeup:
 			# Screenshot framing: tight on the hero, front three-quarter.
 			focus = player.global_position
@@ -678,6 +718,30 @@ func _process(delta: float) -> void:
 			var sh := _trauma * _trauma
 			_camera.global_position += Vector3(randf_range(-1, 1), randf_range(-0.7, 0.7), randf_range(-0.4, 0.4)) * sh * 0.55
 		_camera.look_at(focus + Vector3(0, 1.1, 0), Vector3.UP)
+		# v18 hit weight: a brief FOV punch on connected blows,
+		# decaying in ~0.15 s. Presentation only.
+		_camera_kick = maxf(0.0, _camera_kick - delta * 6.5)
+		_camera.fov = 52.0 - _camera_kick * 2.6
+
+## Camera framing (v18). The road camera sits higher and looks
+## ahead of the hero, so the route, the next encounter and the gate
+## read before they are reached. The boss camera pulls back with
+## player-boss distance and weights the midpoint more evenly, so a
+## distant boss no longer shrinks against the top of the screen;
+## close in, it tightens for telegraph readability.
+func _camera_frame() -> Dictionary:
+	var focus := player.global_position
+	var offset := CAMERA_OFFSET
+	if phase == Phase.ROAD:
+		focus = player.global_position + Vector3(0, 0, -3.4)
+		offset = Vector3(0, 8.7, 9.9)
+	elif boss and boss.hp > 0.0 and phase == Phase.BATTLE:
+		var dist := player.global_position.distance_to(boss.global_position)
+		var k := clampf((dist - 5.0) / 11.0, 0.0, 1.0)
+		focus = player.global_position.lerp(boss.global_position, lerpf(0.34, 0.52, k))
+		offset = Vector3(0, lerpf(8.9, 13.2, k), lerpf(6.3, 10.2, k))
+	focus.y = player.global_position.y * 0.55  # follow jumps and the flipped ceiling
+	return {"focus": focus, "desired": focus + offset}
 
 # ---------------------------------------------------------------- juice
 
@@ -951,6 +1015,7 @@ func _on_player_hit_connected(at: Vector3, heavy: bool) -> void:
 	_burst(_burst_sparks, at)
 	_burst(_burst_debris, at)
 	_flash_skill_light(at, 2.6 if heavy else 1.4)
+	_camera_kick = maxf(_camera_kick, 1.0 if heavy else 0.45)
 	if heavy:
 		_spawn_ring(at, Color(1.0, 0.75, 0.45), 2.6, 0.35)
 		_time_warp(0.03, 75)
@@ -1310,6 +1375,303 @@ func _build_arena() -> void:
 	embers.position = Vector3(0, 0.6, 0)
 	add_child(embers)
 
+# ---------------------------------------------------------------- road world (v18)
+## The traversable ruin road: a walled classical causeway running
+## south from the boss gate to the stage entrance. Geometry mixes
+## SimpleDungeon pieces (MIT, Ascaron50 -- walls / doorway / pillar /
+## torch, converted by tools/blender/build_road_props.py and
+## re-skinned with the baked PBR sets so they sit in the same navy
+## night as the arena) with in-house columns, lintels, banners and
+## rubble. Attribute-coloured guide lights and torch flames carry
+## the boss's colour down the road: the way forward glows, nothing
+## else does.
+
+var _road_lights: Array = []
+
+func _road_mats() -> Dictionary:
+	var accent_mat := MeshKit.glow_mat(_accent, 2.6, 0.4)
+	_road_accent_mats.append(accent_mat)
+	return {
+		"stone": TexLib.pbr("stone1k", Color(0.30, 0.32, 0.41), 0.0, 0.92, 0.85).duplicate(),
+		"dark": TexLib.pbr("stone1k", Color(0.17, 0.18, 0.24), 0.0, 0.95, 0.85).duplicate(),
+		"metal": TexLib.pbr("metal1k", Color(0.42, 0.46, 0.56)).duplicate(),
+		"leather": TexLib.pbr("leather", Color(0.55, 0.42, 0.30)).duplicate(),
+		"glow": accent_mat,
+	}
+
+## One converted SimpleDungeon prop, re-materialised by name prefix.
+func _road_prop(model: String, pos: Vector3, yaw_deg: float, scl: Vector3, mats: Dictionary) -> Node3D:
+	var path := "res://models/%s.glb" % model
+	if not ResourceLoader.exists(path):
+		return null
+	var root := (load(path) as PackedScene).instantiate() as Node3D
+	if root == null:
+		return null
+	root.position = pos
+	root.rotation_degrees.y = yaw_deg
+	root.scale = scl
+	_road_root.add_child(root)
+	MeshKit.map_materials(root, mats)
+	return root
+
+func _road_box(size: Vector3, pos: Vector3, mat: Material, yaw_deg := 0.0, parent: Node = null) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	var bm := BoxMesh.new()
+	bm.size = size
+	mi.mesh = bm
+	mi.material_override = mat
+	mi.position = pos
+	mi.rotation_degrees.y = yaw_deg
+	(parent if parent != null else _road_root).add_child(mi)
+	return mi
+
+func _build_road() -> void:
+	_road_root = Node3D.new()
+	_road_root.name = "Road"
+	add_child(_road_root)
+	var mats := _road_mats()
+	var stone: Material = mats["stone"]
+	var dark: Material = mats["dark"]
+	var metal: Material = mats["metal"]
+	var glow: Material = mats["glow"]
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 20261206
+
+	# Ground: a broad dark apron under the whole road, then the
+	# causeway surface itself, a step brighter so the route reads
+	# by value alone (readability before mood).
+	var floor_body := StaticBody3D.new()
+	_road_root.add_child(floor_body)
+	var apron := MeshInstance3D.new()
+	var am := BoxMesh.new()
+	am.size = Vector3(34, 1, 48)
+	apron.mesh = am
+	apron.material_override = _paved_mat(Color(0.065, 0.07, 0.095), 0.97, 9.0)
+	apron.position = Vector3(0, -0.52, 38)
+	floor_body.add_child(apron)
+	var floor_col := CollisionShape3D.new()
+	var fs := BoxShape3D.new()
+	fs.size = Vector3(34, 1, 48)
+	floor_col.shape = fs
+	floor_col.position = Vector3(0, -0.5, 38)
+	floor_body.add_child(floor_col)
+	var causeway := MeshInstance3D.new()
+	var cm := BoxMesh.new()
+	cm.size = Vector3(13.8, 0.12, 39.0)
+	causeway.mesh = cm
+	var causeway_mat := _paved_mat(Color(0.085, 0.105, 0.17), 0.6, 7.0)
+	causeway_mat.metallic = 0.10
+	causeway.material_override = causeway_mat
+	causeway.position = Vector3(0, 0.0, 35.0)
+	_road_root.add_child(causeway)
+	# Worn centre slabs: the walking line, broken up so the paving
+	# does not read as one repeated tile.
+	var slab_mat := _paved_mat(Color(0.07, 0.085, 0.135), 0.85, 2.0)
+	for i in 12:
+		var slab := _road_box(Vector3(rng.randf_range(1.8, 2.8), 0.07, rng.randf_range(1.3, 2.1)),
+			Vector3(rng.randf_range(-2.4, 2.4), 0.075, 19.5 + float(i) * 3.0), slab_mat, rng.randf_range(-7.0, 7.0))
+		slab.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# Attribute guide stones along both edges: the way to the boss.
+	var guide_mat := MeshKit.glow_mat(_accent, 0.9, 0.4)
+	_road_accent_mats.append(guide_mat)
+	for i in 9:
+		for sx in [-1.0, 1.0]:
+			var guide := _road_box(Vector3(0.16, 0.09, 0.42),
+				Vector3(sx * 6.05, 0.12, 20.0 + float(i) * 4.0), guide_mat)
+			guide.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
+	# Side walls from the SimpleDungeon variants, ruined unevenly:
+	# some segments stand full height, some are sheared down, one
+	# leans. The corridor they form is the playable bound.
+	var wall_models := ["road_wall_a", "road_wall_b", "road_wall_c"]
+	for side in [-1.0, 1.0]:
+		for i in 8:
+			var z := 20.6 + float(i) * 4.45
+			var broken := (i + (1 if side > 0.0 else 0)) % 3 == 2
+			var h := 0.68 if broken else rng.randf_range(1.02, 1.22)
+			var wall := _road_prop(wall_models[(i + (1 if side > 0.0 else 0)) % 3],
+				Vector3(side * 7.35, -0.12, z), 90.0, Vector3(1.0, h, 1.0), mats)
+			if wall and broken:
+				wall.rotation_degrees.z = side * rng.randf_range(2.0, 5.0)
+	# Alcove doorways where the first two encounters emerge.
+	for z in [40.5, 30.5]:
+		for side in [-1.0, 1.0]:
+			_road_prop("road_doorway", Vector3(side * 7.05, 0.0, z),
+				-90.0 * side, Vector3(0.92, 0.92, 0.92), mats)
+	# Classical columns outside the walls + cross lintels with
+	# hanging banners at the encounter thresholds.
+	for z in [24.0, 34.0, 44.0, 52.0]:
+		for side in [-1.0, 1.0]:
+			_column(Vector3(side * 9.4, 0, z), rng.randf_range(3.4, 6.2),
+				stone if int(z) % 20 == 4 else dark, z > 30.0, 0.03 * side, rng.randf_range(-0.1, 0.1))
+	# Threshold frames: paired columns with side banners. No cross
+	# lintel -- at road camera height it would band across the
+	# screen and hide the gate (checked on capture).
+	var cloth_mat := TexLib.pbr("cloth", Color(0.24, 0.30, 0.52)).duplicate() as StandardMaterial3D
+	for z in [36.0, 27.0]:
+		for side in [-1.0, 1.0]:
+			_column(Vector3(side * 8.3, 0, z), 5.6, stone, true, 0.0, 0.0)
+			_road_box(Vector3(2.0, 0.55, 1.1), Vector3(side * 7.6, 6.55, z), stone)
+			var banner := Node3D.new()
+			banner.position = Vector3(side * 7.15, 6.3, z)
+			_road_root.add_child(banner)
+			_road_box(Vector3(0.95, 2.3, 0.07), Vector3(0, -1.15, 0), cloth_mat, 0.0, banner)
+			_road_box(Vector3(0.95, 0.16, 0.09), Vector3(0, -2.24, 0), guide_mat, 0.0, banner)
+			_road_cloths.append(banner)
+	# Torches on the inner walls, flames in the boss's colour, with
+	# two real lights so the corridor pools with attribute light.
+	for i in 8:
+		var side := -1.0 if i % 2 == 0 else 1.0
+		_road_prop("road_torch", Vector3(side * 6.55, 1.1, 22.0 + float(i) * 4.2),
+			-90.0 * side, Vector3(1.9, 1.9, 1.9), mats)
+	for z in [27.0, 40.0]:
+		var light := OmniLight3D.new()
+		light.light_color = _accent
+		light.light_energy = 0.35
+		light.omni_range = 10.5
+		light.position = Vector3(0, 3.4, z)
+		_road_root.add_child(light)
+		_road_lights.append(light)
+	# Rubble, fallen drums and rain puddles along the edges.
+	for i in 26:
+		var side := -1.0 if i % 2 == 0 else 1.0
+		var s := rng.randf_range(0.35, 1.25)
+		var rock_h := s * rng.randf_range(0.45, 0.8)
+		var rock := _road_box(Vector3(s, rock_h, s),
+			Vector3(side * rng.randf_range(4.9, 6.1), rock_h * 0.5 - 0.03, rng.randf_range(19.0, 53.0)),
+			stone if i % 3 == 0 else dark, rng.randf_range(0.0, 180.0))
+		rock.rotation_degrees.z = rng.randf_range(-14.0, 14.0)
+	for spec_d in [[-5.2, 33.0], [5.4, 45.0], [-5.5, 49.5]]:
+		var drum := MeshInstance3D.new()
+		var dcm := CylinderMesh.new()
+		dcm.top_radius = 0.72
+		dcm.bottom_radius = 0.72
+		dcm.height = 1.6
+		dcm.radial_segments = 14
+		drum.mesh = dcm
+		drum.material_override = dark
+		drum.position = Vector3(spec_d[0], 0.72, spec_d[1])
+		drum.rotation_degrees = Vector3(0, rng.randf_range(0.0, 180.0), 88.0)
+		_road_root.add_child(drum)
+	var puddle_mat := StandardMaterial3D.new()
+	puddle_mat.albedo_color = Color(0.13, 0.19, 0.32, 0.82)
+	puddle_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	puddle_mat.metallic = 0.85
+	puddle_mat.roughness = 0.12
+	for spec_p in [[-2.6, 31.5, 1.7], [3.1, 42.5, 1.3], [0.8, 23.5, 1.1]]:
+		var puddle := MeshInstance3D.new()
+		var pm := CylinderMesh.new()
+		pm.top_radius = spec_p[2]
+		pm.bottom_radius = spec_p[2]
+		pm.height = 0.03
+		pm.radial_segments = 24
+		puddle.mesh = pm
+		puddle.material_override = puddle_mat
+		puddle.position = Vector3(spec_p[0], 0.075, spec_p[1])
+		puddle.scale = Vector3(1.0, 1.0, 0.62)
+		puddle.rotation_degrees.y = spec_p[0] * 18.0
+		puddle.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_road_root.add_child(puddle)
+	# Distant ruin silhouettes beyond the walls.
+	for spec_s in [[-14.0, 30.0, 7.5], [15.0, 42.0, 9.0], [-16.0, 50.0, 6.0], [13.5, 22.0, 5.5]]:
+		_column(Vector3(spec_s[0], 0, spec_s[1]), spec_s[2], dark, true, 0.05, rng.randf_range(-0.2, 0.2))
+	# Drifting embers over the road, tinted per boss like the arena's.
+	var embers := GPUParticles3D.new()
+	embers.amount = 90
+	embers.lifetime = 7.0
+	embers.preprocess = 7.0
+	var epm := ParticleProcessMaterial.new()
+	epm.emission_shape = ParticleProcessMaterial.EMISSION_SHAPE_BOX
+	epm.emission_box_extents = Vector3(7, 2.0, 18)
+	epm.direction = Vector3(0, 1, 0)
+	epm.spread = 22.0
+	epm.initial_velocity_min = 0.3
+	epm.initial_velocity_max = 0.75
+	epm.gravity = Vector3(0.12, 0.32, 0.05)
+	epm.scale_min = 0.6
+	epm.scale_max = 1.5
+	epm.color = _accent
+	embers.process_material = epm
+	var em := BoxMesh.new()
+	em.size = Vector3(0.06, 0.06, 0.06)
+	em.material = glow
+	embers.draw_pass_1 = em
+	embers.position = Vector3(0, 0.6, 35)
+	_road_root.add_child(embers)
+
+	_build_boss_gate(mats)
+
+## The boss gate at the arena's south edge: a great SimpleDungeon
+## arch, square pillars, and two stone doors sealed by one glowing
+## seal per road encounter. Clearing an encounter snuffs its seal;
+## clearing all three slides the doors into the walls.
+func _build_boss_gate(mats: Dictionary) -> void:
+	var stone: Material = mats["stone"]
+	var dark: Material = mats["dark"]
+	var metal: Material = mats["metal"]
+	# The arch itself (opening recentred: the model's doorway sits
+	# left of its bounding centre).
+	_road_prop("road_doorway", Vector3(1.46, 0, 16.9), 0.0, Vector3(3.1, 1.9, 1.6), mats)
+	for side in [-1.0, 1.0]:
+		_road_prop("road_pillar", Vector3(side * 4.1, 0, 17.6), 0.0,
+			Vector3(1.5, 1.95, 1.5), mats)
+		_road_prop("road_torch", Vector3(side * 3.35, 2.5, 18.15),
+			0.0, Vector3(2.6, 2.6, 2.6), mats)
+	# The two doors.
+	_gate_doors.clear()
+	for side in [-1.0, 1.0]:
+		var door := Node3D.new()
+		door.position = Vector3(side * 1.56, 0, MeshKit.ROAD_GATE_Z + 0.25)
+		_road_root.add_child(door)
+		_road_box(Vector3(3.08, 4.55, 0.5), Vector3(0, 2.28, 0), dark, 0.0, door)
+		for by in [0.75, 2.28, 3.8]:
+			_road_box(Vector3(3.14, 0.3, 0.56), Vector3(0, by, 0), metal, 0.0, door)
+		_road_box(Vector3(0.34, 4.55, 0.56), Vector3(-side * 1.38, 2.28, 0), stone, 0.0, door)
+		_gate_doors.append(door)
+	# One seal per encounter, burning above the doors.
+	_gate_seal_mats.clear()
+	for i in 3:
+		var seal_mat := MeshKit.glow_mat(_accent, 1.6, 0.4)
+		_gate_seal_mats.append(seal_mat)
+		var seal := MeshInstance3D.new()
+		var sm := CylinderMesh.new()
+		sm.top_radius = 0.32
+		sm.bottom_radius = 0.32
+		sm.height = 0.14
+		sm.radial_segments = 24
+		seal.mesh = sm
+		seal.material_override = seal_mat
+		seal.position = Vector3((float(i) - 1.0) * 1.7, 5.05, MeshKit.ROAD_GATE_Z + 0.55)
+		seal.rotation_degrees.x = 90.0
+		_road_root.add_child(seal)
+	# A lit threshold strip on the approach (guide-level glow;
+	# a full-glow slab blows out to a white rectangle on capture).
+	var threshold_mat := MeshKit.glow_mat(_accent, 0.55, 0.4)
+	_road_accent_mats.append(threshold_mat)
+	var threshold := _road_box(Vector3(1.8, 0.05, 0.5),
+		Vector3(0, 0.08, MeshKit.ROAD_GATE_Z + 1.5), threshold_mat)
+	threshold.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+
+## Reset the gate to sealed (stage setup / retry) and re-tint every
+## road accent to the current boss's attribute colour.
+func _reset_road_gate() -> void:
+	_road_gate_open = false
+	for i in _gate_doors.size():
+		var door := _gate_doors[i] as Node3D
+		if is_instance_valid(door):
+			door.position.x = (-1.56 if i == 0 else 1.56)
+	for mat in _gate_seal_mats:
+		var m := mat as StandardMaterial3D
+		m.albedo_color = _accent
+		m.emission = _accent
+		m.emission_energy_multiplier = 3.0
+	for mat in _road_accent_mats:
+		var m := mat as StandardMaterial3D
+		m.albedo_color = _accent
+		m.emission = _accent
+	for light in _road_lights:
+		(light as OmniLight3D).light_color = _accent
+
 # ---------------------------------------------------------------- battle setup
 
 func _setup_battle(enemy_id: String) -> void:
@@ -1321,6 +1683,9 @@ func _setup_battle(enemy_id: String) -> void:
 			mob.queue_free()
 	_mobs.clear()
 	_wave_index = 0
+	_road_spawned = [false, false, false]
+	_road_alive = [0, 0, 0]
+	_road_cleared = 0
 	_counter_taught = false
 	if boss:
 		boss.cleanup_visuals()
@@ -1344,14 +1709,9 @@ func _setup_battle(enemy_id: String) -> void:
 	boss.position = Vector3(0, 0.1, -6)
 	add_child(boss)
 	boss.look_at(Vector3(0, 0.1, 8), Vector3.UP)
-	# Entrance spectacle (v8): the colossus lands -- dust and
-	# debris burst outward, a shock ring rolls across the paving,
-	# and the attribute light flares at its position.
-	_burst(_burst_dust, boss.position + Vector3(0, 0.6, 0))
-	_burst(_burst_debris, boss.position + Vector3(0, 0.6, 0))
-	_spawn_ring(boss.position, Color(0.8, 0.75, 0.7), 5.5, 0.6)
-	_flash_skill_light(boss.position + Vector3(0, 2.0, 0), 4.5)
-	_add_shake(0.25)
+	# The entrance spectacle plays when the fight actually starts
+	# (_begin_boss_fight): on the road the boss is a sealed presence
+	# beyond the gate, not yet landed in front of the hero.
 	boss.hp_changed.connect(func(c: float, m: float) -> void: hud.set_boss_hp(c, m))
 	boss.died.connect(_on_boss_died)
 	boss.skill_fired.connect(_on_boss_skill_fired)
@@ -1375,7 +1735,20 @@ func _setup_battle(enemy_id: String) -> void:
 	boss.gravity_flip_started.connect(_on_gravity_flip_started)
 	boss.gravity_flip_ended.connect(_on_gravity_flip_ended)
 
-	player.global_position = Vector3(0, 0.1, 8)
+	# v18: the hero starts at the road's entrance, the boss sealed
+	# in its arena beyond the gate. Road-disabled stages (tests)
+	# keep the old arena start.
+	var has_road := road_enabled and not EnemyData.road_waves(enemy_id).is_empty()
+	player.travel_mode = has_road
+	player.gate_open = false
+	player.global_position = MeshKit.ROAD_START if has_road else Vector3(0, 0.1, 8)
+	if _camera:
+		# Snap to the stage framing: the disclosure is read from the
+		# road entrance (gate far ahead), not mid-pan from the arena.
+		var cam_offset := Vector3(0, 8.7, 9.9) if has_road else CAMERA_OFFSET
+		var cam_focus := player.global_position + (Vector3(0, 0, -3.4) if has_road else Vector3.ZERO)
+		_camera.global_position = cam_focus + cam_offset
+		_camera.look_at(cam_focus + Vector3(0, 1.1, 0), Vector3.UP)
 	player.reset_hp()
 	player.input_enabled = false
 	if _dummy:
@@ -1394,6 +1767,7 @@ func _setup_battle(enemy_id: String) -> void:
 	if _ring_mat:
 		_ring_mat.albedo_color = _accent
 		_ring_mat.emission = _accent
+	_reset_road_gate()  # seals relight in this boss's colour
 
 	hud.set_boss_name(spec["name"], Color(1.0, 0.9, 0.75))
 	hud.set_boss_fill(spec["bar_color"])
@@ -1415,7 +1789,7 @@ func _disclosure_text() -> String:
 	lines.append("")
 	lines.append("下のボタンで狙うバリエーションを宣言できる（任意・宣言なしでも最上位優先で奪える）。宣言中は進捗表示が詳しくなる。")
 	lines.append("満たさずに倒すと、その周回では二度と奪えない。")
-	lines.append("まずは道中（雑魚はボスの小型版＝予習）。ボス戦の開始時にHPは回復する。")
+	lines.append("まずは遺跡の道中を進む（雑魚はボスの小型版＝予習）。遭遇を退けるとボス門の封印が消え、全て消えれば門が開く。ボス戦の開始時にHPは回復する。")
 	if spec.get("note", "") != "":
 		lines.append(spec["note"])
 	lines.append("操作：WASD 移動 ／ J・クリック 攻撃（3段・空中可）／ Space・右クリック 回避 ／ U ジャンプ")
@@ -1642,12 +2016,23 @@ func start_battle() -> void:
 
 func _begin_boss_fight() -> void:
 	phase = Phase.BATTLE
+	player.travel_mode = false  # the arena disc takes over (v18)
+	player.gate_open = false
 	player.reset_hp()
 	player_hits = 0
+	hud.set_boss_bar_visible(true)
 	hud.set_player_hp(player.hp, player.max_hp)
 	_refresh_condition_hud(false)
 	hud.banner("%s が現れた！" % spec["name"], Color(1.0, 0.6, 0.3))
 	sfx.play("enrage", -3.0)
+	# Entrance spectacle (v8, moved to the real start in v18): the
+	# colossus lands -- dust and debris burst outward, a shock ring
+	# rolls across the paving, the attribute light flares.
+	_burst(_burst_dust, boss.position + Vector3(0, 0.6, 0))
+	_burst(_burst_debris, boss.position + Vector3(0, 0.6, 0))
+	_spawn_ring(boss.position, Color(0.8, 0.75, 0.7), 5.5, 0.6)
+	_flash_skill_light(boss.position + Vector3(0, 2.0, 0), 4.5)
+	_add_shake(0.25)
 	boss.activate(player)
 	# Volt's arena is rain-slick: a standing pool waits to conduct
 	# his own lightning back into him (his rank III condition).
@@ -1655,55 +2040,144 @@ func _begin_boss_fight() -> void:
 		_wet_respawn = 1.2
 
 # ---------------------------------------------------------------- road section
+## v18: the road is a traversable ruin corridor, not arena waves.
+## Encounters wait at trigger lines (MeshKit.ROAD_TRIGGER_Z) and
+## emerge from the alcoves / gate front as the hero advances. Each
+## cleared encounter snuffs one seal on the boss gate; clearing all
+## three slides the doors open, and crossing the threshold into the
+## arena starts the boss fight. Rushing past an encounter is legal
+## -- the mobs pursue down the corridor and the sealed gate corners
+## the hero with them -- so there is no soft-lock and no waiting.
 
 func _start_road() -> void:
 	phase = Phase.ROAD
 	_road_waves = EnemyData.road_waves(current_enemy_id)
 	_wave_index = 0
-	# v13: the road panel is the boss portrait + the rank I
-	# condition icons -- the rehearsal read at a glance. (The
-	# teaching sentences live in the disclosure's detail text.)
+	_road_spawned = [false, false, false]
+	_road_alive = [0, 0, 0]
+	_road_cleared = 0
+	player.travel_mode = true
+	player.gate_open = false
+	hud.set_boss_bar_visible(false)
+	_refresh_road_hud()
+	hud.banner("遺跡を進め — ボス門の封印を消せ")
+	sfx.play("zap", -10.0, 0.7)
+
+## The road panel: boss portrait + encounter pips + the rank I
+## condition icons (the rehearsal read at a glance, v13).
+func _refresh_road_hud() -> void:
 	var st := _condition_state()
 	st["mode"] = "road"
 	st["variations"] = [st["variations"][0]] if not st["variations"].is_empty() else []
+	st["road_done"] = _road_cleared
+	st["road_total"] = _road_waves.size()
 	hud.set_condition_state(st)
-	_spawn_wave(0)
 
-func _spawn_wave(i: int) -> void:
-	_wave_index = i
+## Per-frame road logic: trigger encounters by progress, and start
+## the boss fight when the hero crosses the open gate.
+func _update_road() -> void:
+	for i in _road_waves.size():
+		if not bool(_road_spawned[i]) and player.global_position.z <= MeshKit.ROAD_TRIGGER_Z[i]:
+			_spawn_encounter(i)
+	if _road_gate_open and player.global_position.z <= MeshKit.ROAD_ENTRY_Z:
+		hud.banner("道中突破！")
+		_begin_boss_fight()
+
+func _spawn_encounter(i: int) -> void:
+	_road_spawned[i] = true
+	_wave_index = i + 1
 	var wave: Array = _road_waves[i]
 	var n := wave.size()
+	_road_alive[i] = n
+	# Spawn posts: a lone mob steps from an alcove, a pair flanks
+	# the causeway, the gate guard holds the centre of the road.
+	var posts: Array = []
+	match n:
+		1:
+			posts = [Vector3(-4.6 if i == 0 else 0.0, 0.1, MeshKit.ROAD_SPAWN_Z[i])]
+		2:
+			posts = [Vector3(-4.5, 0.1, MeshKit.ROAD_SPAWN_Z[i]),
+				Vector3(4.5, 0.1, MeshKit.ROAD_SPAWN_Z[i] - 1.2)]
+		_:
+			for k in n:
+				posts.append(Vector3((float(k) - float(n - 1) * 0.5) * 3.6, 0.1,
+					MeshKit.ROAD_SPAWN_Z[i] - float(k % 2) * 1.4))
 	for k in n:
 		var parts: Dictionary = wave[k]
 		var mob := Mob.new()
 		mob.spec = EnemyData.mob_spec(parts["frame"], parts["core"], parts["pattern"])
-		var ang := TAU * float(k) / maxf(1.0, float(n)) + 0.7
-		mob.position = Vector3(cos(ang) * 8.5, 0.1, sin(ang) * 8.5 - 2.0)
+		mob.travel_mode = true
+		mob.position = posts[k]
+		mob.set_meta("road_encounter", i)
 		add_child(mob)
+		mob.look_at(Vector3(player.global_position.x, 0.1, player.global_position.z), Vector3.UP)
 		mob.died.connect(_on_mob_died)
 		mob.cast_fired.connect(_on_mob_cast_fired)
 		mob.melee_struck.connect(_on_mob_melee_struck)
 		mob.charge_stopped.connect(_on_mob_charge_stopped)
 		mob.activate(player)
 		_mobs.append(mob)
-		# v12 spawn cue: a ring and a light flash in the mob's
-		# attribute colour, so an appearance registers even at the
-		# arena's dark edge.
+		# Spawn cue: a ring and a light flash in the mob's attribute
+		# colour, so the emergence registers at the corridor's edge.
 		_spawn_ring(mob.position, mob.spec["light_color"], 2.4, 0.45)
 		_flash_skill_light(mob.position + Vector3(0, 1.2, 0), 2.5)
 	sfx.play("zap", -12.0, 0.8)
 	hud.banner("道中 遭遇 %d / %d" % [i + 1, _road_waves.size()])
 
+## Legacy alias: older callers/tests spawn by wave index.
+func _spawn_wave(i: int) -> void:
+	if i >= 0 and i < _road_waves.size() and not bool(_road_spawned[i]):
+		_spawn_encounter(i)
+
 func _on_mob_died(mob: Mob) -> void:
 	_mobs.erase(mob)
 	sfx.play("die", -6.0, 1.4)
-	if phase != Phase.ROAD or not _mobs.is_empty():
+	# v18 death weight: the core bursts in its attribute colour.
+	_burst(_burst_sparks, mob.global_position + Vector3(0, 1.1, 0))
+	_spawn_ring(mob.global_position, mob.spec["light_color"], 2.6, 0.4)
+	if phase != Phase.ROAD:
 		return
-	if _wave_index + 1 < _road_waves.size():
-		_spawn_wave(_wave_index + 1)
-	else:
-		hud.banner("道中突破！")
-		_begin_boss_fight()
+	var enc := int(mob.get_meta("road_encounter", -1))
+	if enc >= 0 and enc < _road_alive.size():
+		_road_alive[enc] = maxi(0, int(_road_alive[enc]) - 1)
+		if int(_road_alive[enc]) == 0 and bool(_road_spawned[enc]):
+			_road_cleared += 1
+			_snuff_gate_seal(_road_cleared - 1)
+			_refresh_road_hud()
+			if _road_cleared >= _road_waves.size():
+				_open_boss_gate()
+			else:
+				hud.banner("封印が消えた %d / %d — 先へ進め" % [_road_cleared, _road_waves.size()])
+
+func _snuff_gate_seal(i: int) -> void:
+	if i < 0 or i >= _gate_seal_mats.size():
+		return
+	var m := _gate_seal_mats[i] as StandardMaterial3D
+	m.albedo_color = Color(0.16, 0.17, 0.22)
+	m.emission = Color(0.16, 0.17, 0.22)
+	m.emission_energy_multiplier = 0.15
+	_spawn_ring(Vector3((float(i) - 1.0) * 1.7, 0.2, MeshKit.ROAD_GATE_Z + 1.6), _accent, 3.0, 0.5)
+	sfx.play("counter", -6.0, 0.8)
+
+func _open_boss_gate() -> void:
+	if _road_gate_open:
+		return
+	_road_gate_open = true
+	player.gate_open = true
+	hud.banner("ボス門が開いた！")
+	sfx.play("enrage", -5.0, 0.7)
+	_add_shake(0.3)
+	_spawn_ring(Vector3(0, 0.2, MeshKit.ROAD_GATE_Z + 1.0), _accent, 6.0, 0.65)
+	_burst(_burst_dust, Vector3(0, 1.2, MeshKit.ROAD_GATE_Z + 0.6))
+	_flash_skill_light(Vector3(0, 2.6, MeshKit.ROAD_GATE_Z + 1.0), 5.0)
+	for i in _gate_doors.size():
+		var door := _gate_doors[i] as Node3D
+		if not is_instance_valid(door):
+			continue
+		var target_x := -4.85 if i == 0 else 4.85
+		var tw := create_tween()
+		tw.tween_property(door, "position:x", target_x, 1.15) \
+			.set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN_OUT)
 
 func _on_mob_cast_fired(center: Vector3, radius: float, tag: String, damage: float) -> void:
 	if phase != Phase.ROAD:

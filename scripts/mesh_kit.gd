@@ -102,3 +102,41 @@ static func clamp_to_radius(pos: Vector3, center: Vector3, radius: float) -> Vec
 		p = p.normalized() * radius
 		return Vector3(center.x + p.x, pos.y, center.z + p.z)
 	return pos
+
+# ---------------------------------------------------------------- road (v18)
+## The traversable ruin road south of the boss arena. The arena disc
+## stays centred on the origin; the road is a corridor running from
+## the boss gate (z ~ 17) to the stage entrance (z ~ 54). Only the
+## boss fight is arena-shaped -- the road is a journey (Hisa's stage
+## structure rule), so player and mobs clamp to the corridor while
+## travelling and to the disc once the fight starts.
+const ROAD_HALF_WIDTH := 6.4
+const ROAD_GATE_Z := 17.4  ## the boss gate's plane
+const ROAD_CLOSED_MIN_Z := 18.3  ## how far north a closed gate lets you stand
+const ROAD_ENTRY_Z := 15.2  ## crossing this (gate open) starts the boss fight
+const ROAD_MAX_Z := 54.0
+const ROAD_START := Vector3(0, 0.1, 52.0)
+const ROAD_TRIGGER_Z := [46.0, 36.0, 27.0]  ## encounter trigger lines
+const ROAD_SPAWN_Z := [40.5, 30.5, 21.5]  ## where each encounter waits
+
+## Clamp the player to the road corridor. A closed gate stops the
+## player at its face; an open gate funnels them through the doorway
+## (narrower than the corridor) into the arena disc.
+static func clamp_player_to_road(pos: Vector3, gate_open: bool) -> Vector3:
+	var p := pos
+	var min_z := 14.6 if gate_open else ROAD_CLOSED_MIN_Z
+	p.z = clampf(p.z, min_z, ROAD_MAX_Z)
+	var half := ROAD_HALF_WIDTH
+	if gate_open and p.z < 21.0:
+		half = 2.6  # the doorway itself
+	p.x = clampf(p.x, -half, half)
+	return p
+
+## Clamp a road mob to the corridor. Mobs never enter the arena and
+## never leave through the entrance: rushing past them to the gate
+## means they pursue and corner you there, never a soft-lock.
+static func clamp_mob_to_road(pos: Vector3) -> Vector3:
+	var p := pos
+	p.x = clampf(p.x, -6.0, 6.0)
+	p.z = clampf(p.z, ROAD_GATE_Z + 1.2, ROAD_MAX_Z - 0.6)
+	return p

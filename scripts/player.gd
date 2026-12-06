@@ -17,6 +17,7 @@ signal hurt
 ## breakable part / brand detonation). Emitted after the damage is
 ## applied, so a killing blow is recognisable by the target's HP.
 signal damage_dealt(amount: float, at: Vector3, kind: String, target_node: Node)
+signal landed(strength: float)  ## v18: touchdown after a real fall (dust / weight)
 
 ## v11: the last hit taken, and where it came from -- main turns
 ## the source position into the hurt-direction indicator.
@@ -82,7 +83,7 @@ const HURT_TIME := 0.22
 const COMBO_DUR := [0.34, 0.34, 0.52]
 const COMBO_HIT_AT := [0.16, 0.16, 0.27]
 const COMBO_DMG := [10.0, 12.0, 20.0]
-const COMBO_LUNGE := [2.6, 2.6, 5.4]
+const COMBO_LUNGE := [3.1, 3.1, 6.4]
 
 ## Build (proposal ch.08): stolen skills are OWNED forever (for
 ## this run), but only EQUIPPED ones -- at most four -- can fire.
@@ -98,6 +99,13 @@ var fresh_ids: Array = []  ## Stolen since the build screen last closed (新着)
 var current_skill := ""  ## Skill id of the dash in progress.
 var touch_move := Vector2.ZERO  ## Set by HUD virtual joystick.
 var arena_center := Vector3.ZERO
+## v18 road travel: while true the player clamps to the ruin corridor
+## (MeshKit.clamp_player_to_road) instead of the arena disc. Main
+## flips this off when the boss fight starts; gate_open widens the
+## corridor through the boss gate doorway.
+var travel_mode := false
+var gate_open := false
+var _fall_speed := 0.0  ## fastest downward speed of the current fall
 
 # Active dash parameters (resolved from SKILL_SPECS at dash start).
 var _dash_speed := SKILL_SPEED
@@ -857,6 +865,8 @@ func _physics_process(delta: float) -> void:
 		if _combo_stage > 0 and airborne:
 			_vy = maxf(_vy, -2.2)  # air combos hang for a breath
 	velocity = Vector3(planar.x, _vy, planar.z)
+	if not is_on_floor() and _vy < _fall_speed:
+		_fall_speed = _vy
 	move_and_slide()
 	if gravity_flip:
 		if global_position.y >= FLIP_CEILING:
@@ -868,8 +878,15 @@ func _physics_process(delta: float) -> void:
 			_on_ceiling = false
 	else:
 		_on_ceiling = false
-		if is_on_floor() and _vy < 0.0:
-			_vy = 0.0
+		if is_on_floor():
+			# v18 landing weight: a real fall ends in dust and a
+			# soft thud (main presents it); a hop's touchdown is
+			# silent. Presentation only -- no timing changes.
+			if _fall_speed < -5.0 and _drop_phase == "":
+				landed.emit(clampf(-_fall_speed / 16.0, 0.3, 1.0))
+			_fall_speed = 0.0
+			if _vy < 0.0:
+				_vy = 0.0
 	_clamp_to_arena()
 	_update_trail(delta)
 	_update_zones(delta)
@@ -878,7 +895,17 @@ func _physics_process(delta: float) -> void:
 	_update_step5(delta)
 
 func _clamp_to_arena() -> void:
-	global_position = MeshKit.clamp_to_radius(global_position, arena_center, ARENA_RADIUS)
+	if travel_mode:
+		global_position = MeshKit.clamp_player_to_road(global_position, gate_open)
+	else:
+		global_position = MeshKit.clamp_to_radius(global_position, arena_center, ARENA_RADIUS)
+
+## Clamp an arbitrary destination (blink skills) to wherever the
+## player is currently allowed to stand: road corridor or arena.
+func clamp_destination(pos: Vector3) -> Vector3:
+	if travel_mode:
+		return MeshKit.clamp_player_to_road(pos, gate_open)
+	return MeshKit.clamp_to_radius(pos, arena_center, ARENA_RADIUS)
 
 # ---------------------------------------------------------------- aiming
 
@@ -1070,7 +1097,13 @@ func _damage_enemy(node: Node, dmg: float, element := "") -> void:
 	if node.has_method("set_hit_context"):
 		node.set_hit_context(is_airborne())
 	if node.has_method("take_damage"):
-		node.take_damage(dmg)
+		# v18: road mobs take the hit's origin so they can be
+		# knocked back along it (weight); bosses keep the plain
+		# one-argument contract their conditions rely on.
+		if node is Mob:
+			(node as Mob).take_damage(dmg, global_position)
+		else:
+			node.take_damage(dmg)
 		if node is Node3D:
 			emit_signal("damage_dealt", dmg, (node as Node3D).global_position + Vector3(0, 1.5, 0), "normal", node)
 	if element == "lightning":
@@ -1392,8 +1425,7 @@ func _cast_lightning_step(sp: Dictionary) -> void:
 	var fwd := -global_transform.basis.z
 	fwd.y = 0.0
 	var from := global_position
-	global_position = MeshKit.clamp_to_radius(
-		global_position + fwd.normalized() * 6.0, arena_center, ARENA_RADIUS)
+	global_position = clamp_destination(global_position + fwd.normalized() * 6.0)
 	for i in 5:
 		var piece := _acquire_trail_piece()
 		piece.global_position = from.lerp(global_position, float(i) / 4.0) + Vector3(0, 0.6, 0)

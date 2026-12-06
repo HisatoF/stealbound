@@ -605,8 +605,10 @@ static func mob_spec(frame_id: String, core_id: String, pattern_id: String) -> D
 		"anim_style": anim_style(frame_id, core_id),
 	}
 
-## Encounters per boss stage: 2 short waves of part-built mobs whose
-## tricks are small versions of that stage's boss.
+## Encounters per boss stage (v18: three beats along the traversable
+## road -- a lone rehearsal, a mixed pair, then a gate guard in front
+## of the boss gate). Each mob's tricks are small versions of that
+## stage's boss.
 static func road_waves(enemy_id: String) -> Array:
 	match enemy_id:
 		"volt", "volt_ii":
@@ -614,12 +616,14 @@ static func road_waves(enemy_id: String) -> Array:
 				[{"frame": "imp", "core": "lightning", "pattern": "cast"}],
 				[{"frame": "imp", "core": "lightning", "pattern": "charge"},
 				 {"frame": "knight", "core": "lightning", "pattern": "chase"}],
+				[{"frame": "knight", "core": "lightning", "pattern": "charge"}],
 			]
 		"gravia", "gravia_ii":
 			return [
 				[{"frame": "imp", "core": "gravity", "pattern": "cast"}],
 				[{"frame": "knight", "core": "gravity", "pattern": "chase"},
 				 {"frame": "imp", "core": "gravity", "pattern": "cast"}],
+				[{"frame": "float", "core": "gravity", "pattern": "chase"}],
 			]
 		"ignis_ii", "ignis_iii":
 			return [
@@ -627,12 +631,14 @@ static func road_waves(enemy_id: String) -> Array:
 				 {"frame": "imp", "core": "none", "pattern": "chase"}],
 				[{"frame": "imp", "core": "flame", "pattern": "cast"},
 				 {"frame": "imp", "core": "flame", "pattern": "chase"}],
+				[{"frame": "knight", "core": "flame", "pattern": "chase"}],
 			]
 		_:  # ignis and any future flame stage
 			return [
 				[{"frame": "imp", "core": "flame", "pattern": "chase"}],
 				[{"frame": "imp", "core": "flame", "pattern": "cast"},
 				 {"frame": "knight", "core": "none", "pattern": "chase"}],
+				[{"frame": "knight", "core": "flame", "pattern": "charge"}],
 			]
 
 ## Teaching lines shown during the road: what to practise, and how it
