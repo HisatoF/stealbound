@@ -32,7 +32,7 @@ func _run() -> void:
 	var main0 := await _fresh_main()
 	_check(main0.player != null, "player exists")
 	_check(main0.phase == StealMain.Phase.MAP, "run starts on the branch map")
-	_check(main0.current_options == ["ignis", "volt"], "stage 1 offers ignis or volt")
+	_check(main0.current_options == ["ignis", "volt", "cinder_knight"], "stage 1 offers ignis, volt or the cinder knight mid-boss")
 	_check(main0.boss == null, "no boss before a branch is chosen")
 	_check(main0.counter_count == 0, "counter starts at 0")
 	main0.choose_branch("volt")
@@ -260,7 +260,7 @@ func _run() -> void:
 	_check(main11.phase == StealMain.Phase.WON, "battle 1 won")
 	main11.advance_run()
 	_check(main11.phase == StealMain.Phase.MAP, "advance returns to the branch map")
-	_check(main11.current_options == ["gravia", "volt_ii"], "stage 2 offers gravia or the unchosen boss's elite")
+	_check(main11.current_options == ["gravia", "storm_imp", "volt_ii"], "stage 2 offers gravia, the storm imp mid-boss or the unchosen elite")
 	_check("flame_dash" in main11.player.skill_ids, "stolen skill carries into stage 2")
 	main11.choose_branch("ignis")
 	_check(main11.phase == StealMain.Phase.MAP, "a fought boss cannot be chosen again")
@@ -276,7 +276,7 @@ func _run() -> void:
 	_check(main11.phase == StealMain.Phase.WON, "battle 2 won")
 	_check("gravity_orb" in main11.player.skill_ids, "gravity orb stolen")
 	main11.advance_run()
-	_check(main11.current_options == ["volt_ii"], "final stage is the unfought boss's elite")
+	_check(main11.current_options == ["volt_ii"], "final stage is the unfought elite")
 	main11.choose_branch("volt_ii")
 	main11.start_battle()
 	main11.boss._skill_timer = 99999.0
@@ -442,9 +442,9 @@ func _run() -> void:
 	await _wait_frames(3)
 
 	# ---- 15. branching data: exclusivity of the hunting map
-	_check(EnemyData.branch_options([]) == ["ignis", "volt"], "stage 1 branches ignis / volt")
-	_check(EnemyData.branch_options(["ignis"]) == ["gravia", "volt_ii"], "after ignis: gravia or volt elite")
-	_check(EnemyData.branch_options(["volt"]) == ["gravia", "ignis_ii"], "after volt: gravia or ignis elite")
+	_check(EnemyData.branch_options([]) == ["ignis", "volt", "cinder_knight"], "stage 1 branches ignis / volt / cinder knight")
+	_check(EnemyData.branch_options(["ignis"]) == ["gravia", "storm_imp", "volt_ii"], "after ignis: gravia / storm imp / volt elite")
+	_check(EnemyData.branch_options(["volt"]) == ["gravia", "storm_imp", "ignis_ii"], "after volt: gravia / storm imp / ignis elite")
 	_check(EnemyData.branch_options(["ignis", "gravia"]) == ["volt_ii"], "final is the unfought volt elite")
 	_check(EnemyData.branch_options(["volt", "gravia"]) == ["ignis_iii"], "final is the unfought ignis elite")
 	_check(EnemyData.branch_options(["ignis", "volt"]) == ["gravia_ii"], "final is the unfought gravia elite")
@@ -1138,7 +1138,7 @@ func _run() -> void:
 		"volt III is a finish-only component with the electrocution icon")
 	# The map offers its branches as icon cards.
 	var main37 := await _fresh_main()
-	_check(main37.hud.map_option_count() == 2, "the map shows two icon branch cards")
+	_check(main37.hud.map_option_count() == 3, "the map shows three icon branch cards")
 	# Disclosure: cards up front, sentences behind the detail toggle.
 	main37.choose_branch("ignis")
 	_check(not main37.hud.detail_open(), "the disclosure detail text starts closed")
@@ -1805,6 +1805,92 @@ func _run() -> void:
 			shield_rim = true
 	_check(shield_rim, "v19: knight shield carries the strong attribute rim")
 	main42.queue_free()
+	await _wait_frames(3)
+
+	# ---- 47. v20 mid-bosses + codex screen
+	var cinder_spec := EnemyData.enemy_spec("cinder_knight")
+	_check(cinder_spec["frame_id"] == "knight" and cinder_spec["core_id"] == "flame" \
+			and cinder_spec["pattern_id"] == "orbit",
+		"v20: cinder knight is knight x flame x orbit")
+	var storm_spec := EnemyData.enemy_spec("storm_imp")
+	_check(storm_spec["frame_id"] == "imp" and storm_spec["core_id"] == "lightning" \
+			and bool(storm_spec["has_charge"]),
+		"v20: storm imp is imp x lightning x storm with a charge")
+	for mid in EnemyData.MID_BOSSES:
+		_check(EnemyData.variations_for(mid).size() == 2,
+			"v20: %s offers two steal variations" % mid)
+		_check(EnemyData.road_waves(mid).size() == 3,
+			"v20: %s road rehearses in three encounters" % mid)
+		_check(not EnemyData.parts_for(mid).is_empty(),
+			"v20: %s has a breakable part core" % mid)
+	_check(EnemyData.codex_entries().size() == 5, "v20: codex catalogues five huntable enemies")
+	var main43 := await _fresh_main()
+	main43.open_codex()
+	_check(main43.hud.is_codex_visible() and main43.hud.codex_entry_count() == 5,
+		"v20: codex screen opens from the map with five entries")
+	main43.close_codex()
+	_check(not main43.hud.is_codex_visible() and main43.phase == StealMain.Phase.MAP,
+		"v20: codex closes back to the hunting map")
+	# Shield-core route: break the part, kill, steal rank II only.
+	main43.debug_start_battle("cinder_knight")
+	main43.start_battle()
+	main43.boss._skill_timer = 99999.0
+	main43.boss._melee_cooldown = 99999.0
+	_check(main43.boss.part_positions().has("arm_l"), "v20: cinder shield core is targetable")
+	main43.boss.damage_part("arm_l", 99999.0)
+	_check(main43.boss.part_is_broken("arm_l"), "v20: cinder shield core breaks")
+	main43.boss.take_damage(99999.0)
+	_check(main43.phase == StealMain.Phase.WON and "ember_brand" in main43.player.skill_ids,
+		"v20: breaking the shield steals the ember brand")
+	_check("ember_step" not in main43.player.skill_ids,
+		"v20: mid-boss still grants only one skill per fight")
+	var cinder_rec: Dictionary = main43._codex_enemy_record("cinder_knight")
+	_check(bool(cinder_rec.get("seen", false)) and int(cinder_rec.get("defeated", 0)) >= 1 \
+			and int(cinder_rec.get("stolen_count", 0)) >= 1,
+		"v20: codex records cinder seen / defeated / stolen")
+	main43.queue_free()
+	await _wait_frames(3)
+	# Counter route at imp speed.
+	var main44 := await _fresh_main()
+	main44.debug_start_battle("storm_imp")
+	main44.start_battle()
+	main44.boss._skill_timer = 99999.0
+	main44.boss._melee_cooldown = 99999.0
+	await _counter_charge_once(main44)
+	await _wait_frames(30)
+	await _counter_charge_once(main44)
+	_check(main44.steal_ready, "v20: two counter-stops expose the storm imp core")
+	main44.boss.take_damage(99999.0)
+	_check("spark_hop" in main44.player.skill_ids, "v20: counter route steals the spark hop")
+	main44.queue_free()
+	await _wait_frames(3)
+	# New stolen skills actually fire through the equip slots.
+	var main45 := await _fresh_main()
+	main45.debug_start_battle("cinder_knight", ["ember_step", "spark_hop", "ember_brand", "thunder_chain"])
+	main45.start_battle()
+	main45.boss._skill_timer = 99999.0
+	main45.boss._melee_cooldown = 99999.0
+	for slot45 in 4:
+		main45.player._skill_cooldown = 0.0
+		main45.player._skill_timer = 0.0
+		main45.player._drop_phase = ""
+		main45.player.try_skill_slot(slot45)
+		_check(main45.player._skill_cooldown > 0.0,
+			"v20: mid-boss skill in slot %d activates" % slot45)
+		await _wait_frames(20)
+	# Weathering patch: irregular fan, rim alpha fades to zero.
+	var patch45 := main45._ground_patch(main45, Vector3(0, 0.2, 0), 1.2, 0.6, 20.0,
+		main45._weather_mats()["wet"])
+	var patch_arrays: Array = (patch45.mesh as ArrayMesh).surface_get_arrays(0)
+	var patch_colors: PackedColorArray = patch_arrays[Mesh.ARRAY_COLOR]
+	var min_alpha := 1.0
+	var max_alpha := 0.0
+	for pc in patch_colors:
+		min_alpha = minf(min_alpha, pc.a)
+		max_alpha = maxf(max_alpha, pc.a)
+	_check(min_alpha <= 0.001 and max_alpha > 0.2,
+		"v20: weathering patch rim fades out instead of ending as a disc")
+	main45.queue_free()
 	await _wait_frames(3)
 
 	print("RESULT: passes=%d failures=%d" % [_passes, _failures])

@@ -34,10 +34,13 @@ static func skill_image(skill_id: String) -> Image:
 ## Slots whose approved main glyph read poorly on the real
 ## screens (v14 check): the sun-spear read as a burst, not a
 ## lance, so the lance rides on the crossed zeus-sword instead.
-const SKILL_GLYPH_ALIAS := {"lightning_lance": "alt_lance1"}
+const SKILL_GLYPH_ALIAS := {"lightning_lance": "alt_lance1",
+	"ember_step": "flame_dash_2", "ember_brand": "brand_flare",
+	"spark_hop": "lightning_step", "thunder_chain": "storm_judgment"}
 ## The knight-helm read as a tower and the witch-face as a
 ## Halloween mask; the chess-knight and the robe read instantly.
-const BOSS_GLYPH_ALIAS := {"volt": "alt_volt", "gravia": "alt_gravia"}
+const BOSS_GLYPH_ALIAS := {"volt": "alt_volt", "gravia": "alt_gravia",
+	"cinder_knight": "alt_volt", "storm_imp": "volt"}
 
 static func _skill_glyph_name(skill_id: String) -> String:
 	return String(SKILL_GLYPH_ALIAS.get(skill_id, skill_id))
@@ -320,7 +323,7 @@ static func boss_icon(base_id: String) -> Texture2D:
 static func render_strip(skill_id: String, rank: int, components: Array, ready: bool) -> Texture2D:
 	if ready:
 		var rimg := _canvas(200, 112)
-		rimg.fill(Color(0.02, 0.03, 0.06, 0.55))
+		rimg.fill(Color(0.02, 0.03, 0.06, 0.18))
 		_core(rimg, Vector2(100, 56), 50.0, GOLD)
 		_ring(rimg, Vector2(100, 56), 45.0, 3.0, _light(GOLD, 0.3))
 		return _tex(rimg)
@@ -329,7 +332,7 @@ static func render_strip(skill_id: String, rank: int, components: Array, ready: 
 	var img := _canvas(w, 112)
 	# A translucent backing so the strip reads as one unit
 	# wherever it lands on screen (v13 framing pass).
-	img.fill(Color(0.02, 0.03, 0.06, 0.55))
+	img.fill(Color(0.02, 0.03, 0.06, 0.18))
 	# Skill block: icon + rank dots under it.
 	var simg := skill_icon(skill_id).get_image()
 	simg.resize(68, 68)

@@ -23,7 +23,7 @@ enum Phase { MAP, INTRO, ROAD, BATTLE, WON, MISSED, DEAD, RUN_END }
 ## instant, or the dodge started within this window before it.
 const JUST_WINDOW_MSEC := 320
 const AREA_MARGIN := 0.4
-const CAMERA_OFFSET := Vector3(0, 9.6, 7.0)
+const CAMERA_OFFSET := Vector3(0, 7.0, 7.6)  # v20: lower angle, boss reads tall
 const CODEX_PATH := "user://stealbound_codex.json"
 const RUN_STAGES := 3
 
@@ -37,7 +37,8 @@ var current_options: Array = []  ## enemy ids offered on the map now
 var current_enemy_id := ""
 var fought: Array = []  ## base ids already fought this run, in order
 var run_results: Array = []  ## [{name, skill_name, outcome, reason}]
-var codex: Dictionary = {}  ## skill_id -> {name, stolen, seen}
+var codex: Dictionary = {}  ## skill_id -> {name, stolen, seen}; "_enemies" -> per-enemy records (v20)
+var codex_open := false
 var road_enabled := true  ## tests may disable to jump straight to the boss
 var _road_waves: Array = []
 var _wave_index := 0  ## encounters spawned so far (v18: by trigger line)
@@ -202,6 +203,8 @@ func _ready() -> void:
 	hud.build_closed.connect(close_build)
 	hud.build_owned_pressed.connect(build_owned_pressed)
 	hud.build_slot_pressed.connect(build_slot_pressed)
+	hud.codex_pressed.connect(open_codex)
+	hud.codex_closed.connect(close_codex)
 	hud.next_pressed.connect(advance_run)
 	hud.retry_pressed.connect(retry_stage)
 	hud.restart_pressed.connect(func() -> void: get_tree().reload_current_scene())
@@ -246,6 +249,8 @@ func _apply_debug_params() -> void:
 		for g in gtoken.split(","):
 			if EnemyData.SKILLS.has(g):
 				player.unlock_skill(g)
+	if qs.contains("codex=1"):
+		open_codex()
 	if qs.contains("build=1"):
 		# v12 screenshot shortcut: five owned skills (one fresh and
 		# unequipped), the build screen open on the map.
@@ -397,11 +402,22 @@ func _show_map() -> void:
 		for v in sp["variations"]:
 			skills.append({"skill_id": String(v["skill_id"]), "rank": int(v["rank"])})
 		var v1: Dictionary = EnemyData.variation_states(sp)[0]
+		var rec := _codex_enemy_record(String(sp["base_id"]))
+		var state := "未遭遇"
+		if int(rec.get("stolen_count", 0)) > 0:
+			state = "奪取済み"
+		elif int(rec.get("defeated", 0)) > 0:
+			state = "撃破済み・未奪取"
+		elif bool(rec.get("seen", false)):
+			state = "遭遇済み"
 		options.append({
 			"id": eid,
 			"place": sp["place"],
 			"boss": sp["name"],
 			"base_id": String(sp["base_id"]),
+			"recipe": "%s×%s核×%s" % [EnemyData.FRAMES[sp["frame_id"]]["label"],
+				EnemyData.CORES[sp["core_id"]]["label"], EnemyData.PATTERNS[sp["pattern_id"]]["label"]],
+			"codex_state": state,
 			"skills": skills,
 			"conds": IconKit.components_of(v1, 0),
 		})
@@ -416,7 +432,8 @@ func _map_footer_data() -> Dictionary:
 		eq.append(player.equipped_skill(i))
 	var stolen_total := 0
 	for sid in codex:
-		if int(codex[sid].get("stolen", 0)) > 0:
+		if not String(sid).begins_with("_") and typeof(codex[sid]) == TYPE_DICTIONARY \
+				and int(codex[sid].get("stolen", 0)) > 0:
 			stolen_total += 1
 	return {"equip_ids": eq, "owned": player.skill_ids.size(), "codex": stolen_total}
 
@@ -598,7 +615,7 @@ func _codex_record(spec: Dictionary, stolen: bool) -> void:
 	_codex_record_skill(String(spec.get("skill_id", "")), String(spec.get("skill_name", "")), stolen)
 
 func _codex_record_skill(sid: String, sname: String, stolen: bool) -> void:
-	if sid == "":
+	if sid == "" or sid.begins_with("_"):
 		return
 	var e: Dictionary = codex.get(sid, {"name": sname, "stolen": 0, "seen": false})
 	e["name"] = sname
@@ -607,6 +624,92 @@ func _codex_record_skill(sid: String, sname: String, stolen: bool) -> void:
 		e["stolen"] = int(e.get("stolen", 0)) + 1
 	codex[sid] = e
 	_save_codex()
+
+## Per-enemy codex record (v20), stored under "_enemies" inside the
+## same JSON so older saves keep working untouched: skill entries
+## stay top-level, enemy history rides alongside them.
+func _codex_enemy_record(base_id: String) -> Dictionary:
+	var enemies: Dictionary = codex.get("_enemies", {})
+	return enemies.get(base_id, {})
+
+func _codex_record_enemy(enemy_spec: Dictionary, event: String, granted: Dictionary = {}) -> void:
+	var base := String(enemy_spec.get("base_id", ""))
+	if base == "":
+		return
+	var enemies: Dictionary = codex.get("_enemies", {})
+	var e: Dictionary = enemies.get(base, {"seen": false, "defeated": 0,
+		"stolen_count": 0, "best_rank": 0, "stolen_skills": {}, "conditions": []})
+	e["seen"] = true
+	var conds: Array = []
+	for v in enemy_spec.get("variations", []):
+		conds.append(String(v["desc"]))
+	e["conditions"] = conds
+	if event == "defeated":
+		e["defeated"] = int(e.get("defeated", 0)) + 1
+		if not granted.is_empty():
+			e["stolen_count"] = int(e.get("stolen_count", 0)) + 1
+			e["best_rank"] = maxi(int(e.get("best_rank", 0)), int(granted.get("rank", 0)))
+			var stolen_skills: Dictionary = e.get("stolen_skills", {})
+			var sid := String(granted.get("skill_id", ""))
+			stolen_skills[sid] = int(stolen_skills.get(sid, 0)) + 1
+			e["stolen_skills"] = stolen_skills
+	enemies[base] = e
+	codex["_enemies"] = enemies
+	_save_codex()
+
+func codex_screen_data() -> Dictionary:
+	var entries: Array = []
+	var seen_n := 0
+	var defeated_n := 0
+	for entry in EnemyData.codex_entries():
+		var e: Dictionary = entry.duplicate(true)
+		var rec := _codex_enemy_record(String(e["base_id"]))
+		var stolen_skills: Dictionary = rec.get("stolen_skills", {})
+		# A skill stolen before v20 still marks its enemy in the
+		# codex, even with no enemy record yet (old-save merge).
+		var legacy_stolen := 0
+		for v in e["variations"]:
+			var sid := String(v["skill_id"])
+			var skill_rec: Dictionary = codex.get(sid, {})
+			var stolen := int(stolen_skills.get(sid, 0)) > 0 or int(skill_rec.get("stolen", 0)) > 0
+			v["stolen"] = stolen
+			if stolen:
+				legacy_stolen += 1
+		e["seen"] = bool(rec.get("seen", false)) or legacy_stolen > 0
+		e["defeated"] = int(rec.get("defeated", 0))
+		e["stolen_count"] = maxi(int(rec.get("stolen_count", 0)), legacy_stolen)
+		e["best_rank"] = int(rec.get("best_rank", 0))
+		e["recipe"] = "%s×%s核×%s・ランク%s" % [e["frame_label"], e["core_label"],
+			e["pattern_label"], EnemyData.rank_label(int(e["rank"]))]
+		if bool(e["seen"]):
+			seen_n += 1
+		if int(e["defeated"]) > 0:
+			defeated_n += 1
+		entries.append(e)
+	var stolen_kinds := 0
+	for sid in codex:
+		if not String(sid).begins_with("_") and typeof(codex[sid]) == TYPE_DICTIONARY \
+				and int(codex[sid].get("stolen", 0)) > 0:
+			stolen_kinds += 1
+	return {"entries": entries, "seen": seen_n, "defeated": defeated_n,
+		"stolen_kinds": stolen_kinds, "total": entries.size()}
+
+func open_codex() -> void:
+	if codex_open or build_open or not can_edit_build():
+		return
+	codex_open = true
+	hud.show_codex(codex_screen_data())
+
+func close_codex() -> void:
+	if not codex_open:
+		return
+	codex_open = false
+	hud.hide_codex()
+	if phase == Phase.INTRO:
+		var stage_title := "最終戦" if run_stage >= RUN_STAGES - 1 else "第%d戦" % (run_stage + 1)
+		hud.show_disclosure("%s — %s" % [stage_title, spec["place"]], String(spec["base_id"]), String(spec["name"]), _disclosure_text())
+	else:
+		_show_map()
 
 ## G cycles the guide density (v11): full -> standard -> minimal.
 ## While the build screen is open, keys drive it instead (v12).
@@ -617,6 +720,11 @@ func _input(event: InputEvent) -> void:
 			return
 		if build_open:
 			_handle_build_key(k.keycode)
+		elif codex_open:
+			if k.keycode == KEY_ESCAPE or k.keycode == KEY_C:
+				close_codex()
+		elif k.keycode == KEY_C:
+			open_codex()
 		elif k.keycode == KEY_G:
 			cycle_guide_level()
 
@@ -720,7 +828,7 @@ func _process(delta: float) -> void:
 		if _trauma > 0.0:
 			var sh := _trauma * _trauma
 			_camera.global_position += Vector3(randf_range(-1, 1), randf_range(-0.7, 0.7), randf_range(-0.4, 0.4)) * sh * 0.55
-		_camera.look_at(focus + Vector3(0, 1.1, 0), Vector3.UP)
+		_camera.look_at(focus + Vector3(0, 1.85, 0), Vector3.UP)
 		# v18 hit weight: a brief FOV punch on connected blows,
 		# decaying in ~0.15 s. Presentation only.
 		_camera_kick = maxf(0.0, _camera_kick - delta * 6.5)
@@ -737,12 +845,15 @@ func _camera_frame() -> Dictionary:
 	var offset := CAMERA_OFFSET
 	if phase == Phase.ROAD:
 		focus = player.global_position + Vector3(0, 0, -3.4)
-		offset = Vector3(0, 8.7, 9.9)
+		offset = Vector3(0, 7.4, 10.4)
 	elif boss and boss.hp > 0.0 and phase == Phase.BATTLE:
+		# v20 framing: lower俯角 and a boss-weighted focus so the
+		# boss occupies real screen height and its head stays clear
+		# of the top HUD instead of shrinking under it.
 		var dist := player.global_position.distance_to(boss.global_position)
 		var k := clampf((dist - 5.0) / 11.0, 0.0, 1.0)
-		focus = player.global_position.lerp(boss.global_position, lerpf(0.34, 0.52, k))
-		offset = Vector3(0, lerpf(8.9, 13.2, k), lerpf(6.3, 10.2, k))
+		focus = player.global_position.lerp(boss.global_position, lerpf(0.42, 0.48, k))
+		offset = Vector3(0, lerpf(5.6, 8.4, k), lerpf(6.4, 9.6, k))
 	focus.y = player.global_position.y * 0.55  # follow jumps and the flipped ceiling
 	return {"focus": focus, "desired": focus + offset}
 
@@ -901,8 +1012,8 @@ func _update_scorches(delta: float) -> void:
 func _build_steal_beam() -> void:
 	_steal_beam = MeshInstance3D.new()
 	var cm := CylinderMesh.new()
-	cm.top_radius = 0.10
-	cm.bottom_radius = 0.16
+	cm.top_radius = 0.17
+	cm.bottom_radius = 0.26
 	cm.height = 1.0
 	cm.radial_segments = 10
 	_steal_beam.mesh = cm
@@ -941,7 +1052,7 @@ func _update_steal_beam() -> void:
 	var basis := Basis(x, y, z).scaled(Vector3(1.0, len, 1.0))
 	_steal_beam.global_transform = Transform3D(basis, mid)
 	var bm := _steal_beam.material_override as StandardMaterial3D
-	bm.albedo_color = Color(_accent.r, _accent.g, _accent.b, 0.4)
+	bm.albedo_color = Color(_accent.r, _accent.g, _accent.b, 0.55)
 
 func _make_burst(color: Color, count: int, speed: float, size: float, gravity: float) -> GPUParticles3D:
 	var p := GPUParticles3D.new()
@@ -1102,13 +1213,13 @@ func _build_environment() -> void:
 	# Readability is carried by the emissives (cores, telegraphs, rim
 	# light, ground markers) and value contrast, not by ambient wash.
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color(0.36, 0.42, 0.58)
-	env.ambient_light_energy = 0.55
+	env.ambient_light_color = Color(0.24, 0.32, 0.52)
+	env.ambient_light_energy = 0.38
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
 	env.adjustment_enabled = true
-	env.adjustment_brightness = 1.05
-	env.adjustment_saturation = 0.85
-	env.adjustment_contrast = 1.05
+	env.adjustment_brightness = 0.98
+	env.adjustment_saturation = 0.92
+	env.adjustment_contrast = 1.08
 	env.fog_enabled = true
 	env.fog_light_color = Color(0.045, 0.06, 0.105)
 	env.fog_light_energy = 1.0
@@ -1122,7 +1233,7 @@ func _build_environment() -> void:
 	env.glow_enabled = true
 	env.glow_intensity = 0.45
 	env.glow_strength = 1.15
-	env.glow_bloom = 0.08
+	env.glow_bloom = 0.03
 	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SOFTLIGHT
 	env.ssao_enabled = true
 	env.ssao_radius = 1.4
@@ -1148,7 +1259,7 @@ func _build_environment() -> void:
 		dome.sun_azimuth = deg_to_rad(140.0)
 		dome.moon_altitude = deg_to_rad(46.0)
 		dome.moon_azimuth = deg_to_rad(-38.0)
-		dome.moon_light_energy = 1.15  # the old hand-placed moonlight, now Sky3D's
+		dome.moon_light_energy = 0.95  # the old hand-placed moonlight, now Sky3D's
 		dome.moon_light_color = Color(0.55, 0.66, 0.98)
 		dome.atm_night_tint = Color(0.13, 0.17, 0.28)
 		dome.clouds_night_color = Color(0.05, 0.06, 0.10)
@@ -1158,12 +1269,14 @@ func _build_environment() -> void:
 		dome.wind_speed = 3.2  # storm drift
 		if we.sky_material != null:
 			we.sky_material.set_shader_parameter("cumulus_coverage", 0.82)
-	# Warm rim from behind the boss (Sky3D's MoonLight, created with
-	# the dome, is the cold key light now and casts the shadows).
+	# Cold moon rim from behind the boss. v20: the old constant
+	# orange rim washed every arena warm grey-brown and broke the
+	# art direction; attribute colour must come from the boss's
+	# own core / telegraphs, never from a standing wash.
 	var rim := DirectionalLight3D.new()
 	rim.rotation_degrees = Vector3(-18, 145, 0)
-	rim.light_color = Color(1.0, 0.5, 0.2)
-	rim.light_energy = 0.55
+	rim.light_color = Color(0.45, 0.60, 0.98)
+	rim.light_energy = 0.38
 	rim.shadow_enabled = false
 	add_child(rim)
 
@@ -1198,20 +1311,20 @@ func detail_instance_count() -> int:
 ## age and water, never a new gameplay colour.
 func _weather_mats() -> Dictionary:
 	var wet := StandardMaterial3D.new()
-	wet.albedo_color = Color(0.04, 0.055, 0.09, 0.62)
+	wet.albedo_color = Color(0.04, 0.055, 0.09, 0.42)
 	wet.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	wet.metallic = 0.72
 	wet.roughness = 0.16
 	var ash := StandardMaterial3D.new()
-	ash.albedo_color = Color(0.10, 0.105, 0.13, 0.55)
+	ash.albedo_color = Color(0.10, 0.105, 0.13, 0.38)
 	ash.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	ash.roughness = 0.98
 	var moss := StandardMaterial3D.new()
-	moss.albedo_color = Color(0.035, 0.075, 0.07, 0.52)
+	moss.albedo_color = Color(0.035, 0.075, 0.07, 0.36)
 	moss.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	moss.roughness = 0.96
 	var scorch := StandardMaterial3D.new()
-	scorch.albedo_color = Color(0.02, 0.02, 0.03, 0.55)
+	scorch.albedo_color = Color(0.02, 0.02, 0.03, 0.42)
 	scorch.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	scorch.roughness = 0.9
 	var crack := StandardMaterial3D.new()
@@ -1225,16 +1338,65 @@ func _weather_mats() -> Dictionary:
 ## the flat rectangular centre slabs that looked like placeholders.
 func _ground_patch(parent: Node, pos: Vector3, radius: float, stretch: float,
 		yaw_deg: float, mat: Material) -> MeshInstance3D:
+	# v20: an irregular fan with a fading rim instead of a disc --
+	# the v19 cylinders read as coloured coins on capture. Vertex
+	# alpha carries the fade; radii jitter per patch (seeded by
+	# position, so the layout is stable) breaks the circle.
 	var mi := MeshInstance3D.new()
-	var cm := CylinderMesh.new()
-	cm.top_radius = radius
-	cm.bottom_radius = radius * 1.04
-	cm.height = 0.035
-	cm.radial_segments = 9
-	mi.mesh = cm
-	mi.material_override = mat
+	var rng := RandomNumberGenerator.new()
+	rng.seed = int(absf(pos.x * 131.0 + pos.z * 197.0 + yaw_deg * 17.0)) + 7
+	var segs := 14
+	var verts := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var colors := PackedColorArray()
+	var uvs := PackedVector2Array()
+	var tint := Color.WHITE
+	if mat is StandardMaterial3D:
+		tint = (mat as StandardMaterial3D).albedo_color
+	var rings := [[0.0, 1.0], [0.55, 0.62], [1.0, 0.0]]
+	var ring_pts: Array = []
+	for ri in rings.size():
+		var pts: Array = []
+		for i in segs:
+			var a := TAU * float(i) / float(segs)
+			var jitter := 1.0 if ri == 0 else rng.randf_range(0.72, 1.18)
+			var r := radius * float(rings[ri][0]) * jitter
+			pts.append(Vector3(cos(a) * r, 0.0, sin(a) * r * stretch))
+		ring_pts.append(pts)
+	for ri in rings.size() - 1:
+		for i in segs:
+			var j := (i + 1) % segs
+			var quad := [ring_pts[ri][i], ring_pts[ri][j], ring_pts[ri + 1][j],
+				ring_pts[ri][i], ring_pts[ri + 1][j], ring_pts[ri + 1][i]]
+			var alphas := [float(rings[ri][1]), float(rings[ri][1]), float(rings[ri + 1][1]),
+				float(rings[ri][1]), float(rings[ri + 1][1]), float(rings[ri + 1][1])]
+			for k in 6:
+				verts.append(quad[k])
+				normals.append(Vector3.UP)
+				colors.append(Color(tint.r, tint.g, tint.b, tint.a * alphas[k]))
+				uvs.append(Vector2(quad[k].x, quad[k].z) * 0.35 + Vector2(0.5, 0.5))
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_COLOR] = colors
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	mi.mesh = mesh
+	var m := mat.duplicate() as StandardMaterial3D
+	if m:
+		# The tint rides in the vertex colour (with the rim fade in
+		# its alpha); the material keeps texture / roughness.
+		m.vertex_color_use_as_albedo = true
+		m.vertex_color_is_srgb = true
+		m.albedo_color = Color.WHITE
+		if tint.a < 0.999:
+			m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mi.material_override = m
+	else:
+		mi.material_override = mat
 	mi.position = pos
-	mi.scale = Vector3(1.0, 1.0, stretch)
 	mi.rotation_degrees.y = yaw_deg
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	parent.add_child(mi)
@@ -1325,7 +1487,7 @@ func _build_arena() -> void:
 	var fm := BoxMesh.new()
 	fm.size = Vector3(46, 1, 46)
 	floor_mesh.mesh = fm
-	floor_mesh.material_override = _paved_mat(Color(0.115, 0.12, 0.15), 0.97, 10.0)
+	floor_mesh.material_override = _paved_mat(Color(0.04, 0.05, 0.075), 0.97, 10.0)
 	floor_mesh.position.y = -0.5
 	floor_body.add_child(floor_mesh)
 	var floor_col := CollisionShape3D.new()
@@ -1343,7 +1505,7 @@ func _build_arena() -> void:
 	dm.bottom_radius = 16.0
 	dm.height = 0.06
 	disc.mesh = dm
-	var disc_mat := _paved_mat(Color(0.20, 0.205, 0.24), 0.55, 8.0)
+	var disc_mat := _paved_mat(Color(0.065, 0.075, 0.11), 0.55, 8.0)
 	disc_mat.metallic = 0.12
 	disc.material_override = disc_mat
 	disc.position.y = 0.03
@@ -1353,8 +1515,8 @@ func _build_arena() -> void:
 	# (A squashed torus: a filled cylinder here would carpet the arena.)
 	var ring := MeshInstance3D.new()
 	var tm := TorusMesh.new()
-	tm.inner_radius = 15.3
-	tm.outer_radius = 15.9
+	tm.inner_radius = 15.55
+	tm.outer_radius = 15.85
 	tm.rings = 96
 	tm.ring_segments = 8
 	ring.mesh = tm
@@ -1363,7 +1525,7 @@ func _build_arena() -> void:
 	_ring_mat.albedo_color = Color(1.0, 0.42, 0.06)
 	_ring_mat.emission_enabled = true
 	_ring_mat.emission = Color(1.0, 0.38, 0.04)
-	_ring_mat.emission_energy_multiplier = 0.9
+	_ring_mat.emission_energy_multiplier = 0.45
 	ring.material_override = _ring_mat
 	ring.position.y = 0.05
 	add_child(ring)
@@ -1371,8 +1533,8 @@ func _build_arena() -> void:
 	# Ruined classical architecture (v6): round columns with bases
 	# and capitals at the corners, each ruined differently, a broken
 	# arch standing behind the boss, and fallen column drums.
-	var pillar_mat := _paved_mat(Color(0.21, 0.215, 0.27), 0.9, 1.5)
-	var pillar_mat2 := _paved_mat(Color(0.15, 0.155, 0.20), 0.94, 1.5)
+	var pillar_mat := _paved_mat(Color(0.13, 0.14, 0.19), 0.9, 1.5)
+	var pillar_mat2 := _paved_mat(Color(0.09, 0.10, 0.14), 0.94, 1.5)
 	var heights := [5.5, 3.1, 6.4, 2.2]
 	var idx := 0
 	for sx in [-1.0, 1.0]:
@@ -1441,7 +1603,7 @@ func _build_arena() -> void:
 		var bm := BoxMesh.new()
 		var flat := i >= 22
 		if flat:
-			bm.size = Vector3(rng.randf_range(1.4, 2.4), 0.14, rng.randf_range(1.0, 1.8))
+			bm.size = Vector3(rng.randf_range(0.9, 1.6), 0.22, rng.randf_range(0.7, 1.2))
 		else:
 			var s := rng.randf_range(0.3, 1.3)
 			bm.size = Vector3(s, s * rng.randf_range(0.5, 0.9), s)
@@ -1451,7 +1613,12 @@ func _build_arena() -> void:
 		var rad := rng.randf_range(9.5, 15.2) if flat else rng.randf_range(13.0, 20.0)
 		r.position = Vector3(cos(ang) * rad, bm.size.y * 0.5 + 0.02, sin(ang) * rad)
 		r.rotation.y = rng.randf_range(0.0, TAU)
-		if not flat:
+		if flat:
+			# Broken slabs sit tilted and half-sunk, never as flat plates.
+			r.rotation.x = rng.randf_range(-0.16, 0.16)
+			r.rotation.z = rng.randf_range(-0.16, 0.16)
+			r.position.y = 0.05
+		else:
 			r.rotation.z = rng.randf_range(-0.25, 0.25)
 		add_child(r)
 
@@ -1752,10 +1919,10 @@ func _build_road() -> void:
 		road_ash.append(Vector3(rng.randf_range(-5.8, 5.8), 0.085, rng.randf_range(18.5, 53.5)))
 	_scatter_multimesh(_road_root, road_ash, wm["ash"], rng, true)
 	var puddle_mat := StandardMaterial3D.new()
-	puddle_mat.albedo_color = Color(0.13, 0.19, 0.32, 0.82)
+	puddle_mat.albedo_color = Color(0.07, 0.11, 0.20, 0.58)
 	puddle_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	puddle_mat.metallic = 0.85
-	puddle_mat.roughness = 0.12
+	puddle_mat.metallic = 0.65
+	puddle_mat.roughness = 0.22
 	for spec_p in [[-2.6, 31.5, 1.7], [3.1, 42.5, 1.3], [0.8, 23.5, 1.1], [-3.4, 48.0, 1.2], [2.2, 36.5, 0.9]]:
 		# Irregular main pool + a satellite lobe + a thin streak of
 		# the boss's colour reflected toward the gate (v19).
@@ -1895,6 +2062,7 @@ func _setup_battle(enemy_id: String) -> void:
 	player_hits = 0
 	for v in variations:
 		_codex_record_skill(v["skill_id"], v["skill_name"], false)
+	_codex_record_enemy(spec, "seen")
 	counter_count = 0
 	steal_ready = false
 	_clear_wet_zone()
@@ -1942,7 +2110,7 @@ func _setup_battle(enemy_id: String) -> void:
 	if _camera:
 		# Snap to the stage framing: the disclosure is read from the
 		# road entrance (gate far ahead), not mid-pan from the arena.
-		var cam_offset := Vector3(0, 8.7, 9.9) if has_road else CAMERA_OFFSET
+		var cam_offset := Vector3(0, 7.4, 10.4) if has_road else CAMERA_OFFSET
 		var cam_focus := player.global_position + (Vector3(0, 0, -3.4) if has_road else Vector3.ZERO)
 		_camera.global_position = cam_focus + cam_offset
 		_camera.look_at(cam_focus + Vector3(0, 1.1, 0), Vector3.UP)
@@ -2706,6 +2874,7 @@ func _on_boss_died() -> void:
 		if _variation_met(v, ctx):
 			if granted.is_empty() or int(v["rank"]) > int(granted["rank"]):
 				granted = v
+	_codex_record_enemy(spec, "defeated", granted)
 	if not granted.is_empty():
 		phase = Phase.WON
 		player.unlock_skill(granted["skill_id"])
@@ -2822,7 +2991,7 @@ func _show_run_summary() -> void:
 	else:
 		lines.append_array(missed_lines)
 	var untaken := PackedStringArray()
-	for base in EnemyData.BASE_BOSSES:
+	for base in EnemyData.CODEX_BOSSES:
 		if not fought.has(base):
 			var sp := EnemyData.enemy_spec(base)
 			untaken.append("・%s（%s／%s）" % [sp["skill_name"], sp["name"], sp["place"]])
@@ -2832,7 +3001,8 @@ func _show_run_summary() -> void:
 		lines.append_array(untaken)
 	var kinds := 0
 	for sid in codex:
-		if int(codex[sid].get("stolen", 0)) > 0:
+		if not String(sid).begins_with("_") and typeof(codex[sid]) == TYPE_DICTIONARY \
+				and int(codex[sid].get("stolen", 0)) > 0:
 			kinds += 1
 	lines.append("")
 	lines.append("図鑑に記録された技は通算 %d 種。次の周回は素の状態から始まる。" % kinds)
@@ -2856,7 +3026,7 @@ func _show_run_summary() -> void:
 		rows.append({"skill_id": String(r.get("skill_id", "")),
 			"boss_id": String(r.get("boss_id", "")), "outcome": String(r["outcome"]),
 			"met": r["outcome"] == "stolen", "unmet": unmet})
-	for base in EnemyData.BASE_BOSSES:
+	for base in EnemyData.CODEX_BOSSES:
 		if not fought.has(base):
 			var sp := EnemyData.enemy_spec(base)
 			rows.append({"skill_id": String(sp["skill_id"]), "boss_id": base,
@@ -2886,7 +3056,7 @@ func _start_steal_fx(from: Vector3) -> void:
 	# only positions/control points are rolled per steal.
 	if _orb_mesh == null:
 		_orb_mesh = SphereMesh.new()
-		_orb_mesh.radius = 0.09
+		_orb_mesh.radius = 0.14
 		_orb_mesh.height = 0.18
 		_orb_mat = StandardMaterial3D.new()
 		_orb_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED

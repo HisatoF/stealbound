@@ -47,6 +47,62 @@ static func add_rim(mat: StandardMaterial3D, tint: Color, amount := 0.32) -> Sta
 	mat.rim_tint = clampf(tint.get_luminance() + 0.25, 0.35, 0.9)
 	return mat
 
+## v20 telegraph shader: rim + radial cracks + glyph ticks, centre
+## near-transparent. The flat alpha disc it replaces dominated the
+## picture and hid the paving (third-party evaluation).
+static func telegraph_mat(col: Color, strength: float) -> ShaderMaterial:
+	var sh := Shader.new()
+	sh.code = """
+shader_type spatial;
+render_mode unshaded, blend_add, depth_draw_never, cull_disabled;
+uniform vec4 tint : source_color = vec4(1.0, 0.3, 0.05, 1.0);
+uniform float strength = 0.6;
+void fragment() {
+	vec2 p = UV * 2.0 - 1.0;
+	float r = length(p);
+	if (r > 1.0) { discard; }
+	float ang = atan(p.y, p.x);
+	float rim = smoothstep(0.86, 0.985, r) * (1.0 - smoothstep(0.985, 1.0, r));
+	float glyph = step(0.72, sin(ang * 18.0 + TIME * 1.5)) * smoothstep(0.62, 0.78, r) * (1.0 - smoothstep(0.80, 0.88, r));
+	float crack = pow(abs(sin(ang * 7.0 + sin(r * 9.0) * 1.4)), 24.0) * smoothstep(0.08, 0.5, r) * (1.0 - smoothstep(0.75, 1.0, r));
+	float fill = 0.02 * (1.0 - r);
+	float a = (fill + rim * 0.80 + glyph * 0.28 + crack * 0.34) * strength;
+	ALBEDO = tint.rgb;
+	ALPHA = a;
+	EMISSION = tint.rgb * a * 1.1;
+}
+"""
+	var m := ShaderMaterial.new()
+	m.shader = sh
+	m.set_shader_parameter("tint", col)
+	m.set_shader_parameter("strength", strength)
+	return m
+
+## v20 lane shader: bright edges, chevron flow toward the target,
+## transparent middle -- a direction, not a colour slab.
+static func lane_mat(col: Color, strength: float) -> ShaderMaterial:
+	var sh := Shader.new()
+	sh.code = """
+shader_type spatial;
+render_mode unshaded, blend_add, depth_draw_never, cull_disabled;
+uniform vec4 tint : source_color = vec4(1.0, 0.3, 0.05, 1.0);
+uniform float strength = 0.8;
+void fragment() {
+	float edge = smoothstep(0.32, 0.5, abs(UV.x - 0.5));
+	float chev = step(0.78, fract(UV.y * 6.0 - TIME * 1.2 + abs(UV.x - 0.5) * 1.6));
+	float head = smoothstep(0.55, 1.0, UV.y);
+	float a = (edge * 0.60 + chev * 0.14) * strength;
+	ALBEDO = tint.rgb;
+	ALPHA = a;
+	EMISSION = tint.rgb * a * 1.5;
+}
+"""
+	var m := ShaderMaterial.new()
+	m.shader = sh
+	m.set_shader_parameter("tint", col)
+	m.set_shader_parameter("strength", strength)
+	return m
+
 ## Distance LOD for static scenery (v19). Small detail (chips,
 ## cracks, grime) stops drawing past `detail_end`, mid-size props
 ## past `mid_end`; large architecture and anything tagged with the

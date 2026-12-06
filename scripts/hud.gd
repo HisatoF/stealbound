@@ -19,6 +19,8 @@ signal build_pressed
 signal build_closed
 signal build_owned_pressed(skill_id: String)
 signal build_slot_pressed(idx: int)
+signal codex_pressed
+signal codex_closed
 
 var player_ref: Player
 
@@ -184,6 +186,10 @@ var _next_btn: Button
 var _retry_btn: Button
 var _font: Font
 ## v12 build screen (proposal ch.08): owned vs equipped skills.
+var _codex_panel: CenterContainer
+var _codex_grid: GridContainer
+var _codex_summary: Label
+var _codex_entry_count := 0
 var _build_panel: CenterContainer
 var _build_slots: HBoxContainer
 var _build_owned: GridContainer
@@ -218,6 +224,7 @@ func _ready() -> void:
 	_build_intro()
 	_build_result()
 	_build_build()
+	_build_codex()
 	_build_touch()
 
 ## v11 guide layer: JUST banner, edge flashes, the hurt-direction
@@ -614,9 +621,16 @@ func _build_map() -> void:
 	_map_options = VBoxContainer.new()
 	_map_options.add_theme_constant_override("separation", 10)
 	vb.add_child(_map_options)
-	_map_build_btn = _panel_button("ビルド", Vector2(300, 48), 17)
+	var btn_row := HBoxContainer.new()
+	btn_row.add_theme_constant_override("separation", 10)
+	btn_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	vb.add_child(btn_row)
+	_map_build_btn = _panel_button("ビルド", Vector2(220, 46), 17)
 	_map_build_btn.pressed.connect(func() -> void: emit_signal("build_pressed"))
-	vb.add_child(_map_build_btn)
+	btn_row.add_child(_map_build_btn)
+	var codex_btn := _panel_button("図鑑", Vector2(220, 46), 17)
+	codex_btn.pressed.connect(func() -> void: emit_signal("codex_pressed"))
+	btn_row.add_child(codex_btn)
 	_map_footer_box = VBoxContainer.new()
 	_map_footer_box.add_theme_constant_override("separation", 4)
 	vb.add_child(_map_footer_box)
@@ -639,19 +653,19 @@ func show_map(stage_title: String, intro: String, options: Array, footer: Dictio
 	_map_option_count = options.size()
 	for opt in options:
 		var o: Dictionary = opt
-		var btn := _card_button(Vector2(600, 140))
+		var btn := _card_button(Vector2(620, 132))
 		_card_style(btn, false)
 		var hb := HBoxContainer.new()
 		hb.set_anchors_preset(Control.PRESET_FULL_RECT)
 		hb.add_theme_constant_override("separation", 12)
 		btn.add_child(hb)
-		hb.add_child(_icon_rect(IconKit.boss_icon(String(o["base_id"])), 96))
+		hb.add_child(_icon_rect(IconKit.boss_icon(String(o["base_id"])), 88))
 		var vb2 := VBoxContainer.new()
 		vb2.add_theme_constant_override("separation", 4)
 		hb.add_child(vb2)
 		var nm := _label(String(o["boss"]), 19, Color(1.0, 0.92, 0.78))
 		vb2.add_child(nm)
-		var pl := _label(String(o["place"]), 13, Color(0.62, 0.68, 0.8))
+		var pl := _label("%s　%s" % [String(o["place"]), String(o.get("recipe", ""))], 13, Color(0.62, 0.68, 0.8))
 		vb2.add_child(pl)
 		var srow := HBoxContainer.new()
 		srow.add_theme_constant_override("separation", 8)
@@ -668,6 +682,7 @@ func show_map(stage_title: String, intro: String, options: Array, footer: Dictio
 		vb2.add_child(crow)
 		for comp in o["conds"]:
 			crow.add_child(_comp_view(comp, 22))
+		crow.add_child(_label(String(o.get("codex_state", "")), 12, Color(0.95, 0.82, 0.45)))
 		_ignore_mouse(hb)
 		var id := String(o["id"])
 		btn.pressed.connect(func() -> void: emit_signal("map_chosen", id))
@@ -690,6 +705,8 @@ func show_map(stage_title: String, intro: String, options: Array, footer: Dictio
 	_result_panel.visible = false
 	if _build_panel:
 		_build_panel.visible = false
+	if _codex_panel:
+		_codex_panel.visible = false
 	_map_panel.visible = true
 
 func hide_map() -> void:
@@ -1068,6 +1085,8 @@ func show_build(data: Dictionary) -> void:
 	_map_panel.visible = false
 	_intro_panel.visible = false
 	_result_panel.visible = false
+	if _codex_panel:
+		_codex_panel.visible = false
 	_build_panel.visible = true
 
 func hide_build() -> void:
@@ -1083,7 +1102,7 @@ func build_synergy_active() -> bool:
 ## The map's build button advertises unreviewed steals with a
 ## dot + count (the star glyph is not in the bundled font).
 func set_build_button_fresh(count: int) -> void:
-	_map_build_btn.text = "ビルド" + (" ●%d" % count if count > 0 else "")
+	_map_build_btn.text = "ビルド" + (" (%d)" % count if count > 0 else "")
 
 ## The combat-HUD equip strip: four icon slots, key letter in
 ## the corner, empty ring when a slot is free.
@@ -1107,6 +1126,111 @@ func set_equip_display(ids: Array) -> void:
 ## Skill ids currently shown in the equip strip (verification).
 func equip_icon_ids() -> Array:
 	return _equip_ids
+
+
+# ---------------------------------------------------------------- codex (v20)
+
+## The codex: every huntable enemy as a card -- portrait, factory
+## recipe (frame x core x pattern), seen / defeated / stolen pips,
+## and each steal variation with its condition record. Undiscovered
+## entries stay silhouettes; the hunt itself is the disclosure.
+func _build_codex() -> void:
+	var pair := _panel_shell(10)
+	var cc := pair[0] as CenterContainer
+	var vb := pair[1] as VBoxContainer
+	var t := _label("図鑑", 28, Color(1.0, 0.85, 0.4))
+	t.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(t)
+	_codex_summary = _label("", 14, Color(0.82, 0.86, 0.95))
+	_codex_summary.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(_codex_summary)
+	var scroll := ScrollContainer.new()
+	scroll.custom_minimum_size = Vector2(660, 470)
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	vb.add_child(scroll)
+	_codex_grid = GridContainer.new()
+	_codex_grid.columns = 2
+	_codex_grid.add_theme_constant_override("h_separation", 10)
+	_codex_grid.add_theme_constant_override("v_separation", 10)
+	scroll.add_child(_codex_grid)
+	var close := _panel_button("閉じる", Vector2(220, 46), 17)
+	close.pressed.connect(func() -> void: emit_signal("codex_closed"))
+	vb.add_child(close)
+	_codex_panel = cc
+	_codex_panel.visible = false
+
+## data: {entries: [{base_id,name,place,recipe,seen,defeated,
+## stolen_count,best_rank,variations:[{rank,skill_id,desc,stolen}]}],
+## seen, defeated, stolen_kinds, total}
+func show_codex(data: Dictionary) -> void:
+	for c in _codex_grid.get_children():
+		c.queue_free()
+	var entries: Array = data.get("entries", [])
+	_codex_entry_count = entries.size()
+	_codex_summary.text = "遭遇 %d/%d　撃破 %d　奪取した技 %d種" % [
+		int(data.get("seen", 0)), int(data.get("total", entries.size())),
+		int(data.get("defeated", 0)), int(data.get("stolen_kinds", 0))]
+	for e in entries:
+		var ed: Dictionary = e
+		var seen := bool(ed.get("seen", false))
+		var card := PanelContainer.new()
+		card.custom_minimum_size = Vector2(322, 168)
+		var sb := StyleBoxFlat.new()
+		sb.bg_color = Color(0.09, 0.10, 0.15, 0.96)
+		sb.set_corner_radius_all(9)
+		sb.set_content_margin_all(10)
+		sb.set_border_width_all(2 if int(ed.get("stolen_count", 0)) > 0 else 1)
+		sb.border_color = Color(1.0, 0.82, 0.3, 0.9) if int(ed.get("stolen_count", 0)) > 0 else Color(1, 1, 1, 0.20)
+		card.add_theme_stylebox_override("panel", sb)
+		var hb := HBoxContainer.new()
+		hb.add_theme_constant_override("separation", 10)
+		card.add_child(hb)
+		var icon := _icon_rect(IconKit.boss_icon(String(ed["base_id"])), 72)
+		if not seen:
+			icon.modulate = Color(0.12, 0.13, 0.18, 0.9)
+		hb.add_child(icon)
+		var vb2 := VBoxContainer.new()
+		vb2.add_theme_constant_override("separation", 3)
+		hb.add_child(vb2)
+		vb2.add_child(_label(String(ed["name"]) if seen else "？？？", 16, Color(1.0, 0.92, 0.78)))
+		vb2.add_child(_label(String(ed.get("recipe", "")) if seen else "未遭遇", 12, Color(0.62, 0.68, 0.8)))
+		var state := "遭遇:未　撃破:未　奪取:未"
+		if seen:
+			state = "遭遇:済　撃破:%s　奪取:%s" % [
+				"済" if int(ed.get("defeated", 0)) > 0 else "未",
+				"済" if int(ed.get("stolen_count", 0)) > 0 else "未"]
+		vb2.add_child(_label(state, 12, Color(0.95, 0.82, 0.45)))
+		if seen:
+			for v in ed.get("variations", []):
+				var vd: Dictionary = v
+				var row := HBoxContainer.new()
+				row.add_theme_constant_override("separation", 4)
+				var si := _icon_rect(IconKit.skill_icon(String(vd["skill_id"])), 26)
+				if not bool(vd.get("stolen", false)):
+					si.modulate = Color(0.45, 0.47, 0.55, 0.8)
+				row.add_child(si)
+				row.add_child(_rank_badge(int(vd["rank"]), String(EnemyData.skill_info(String(vd["skill_id"]))["element_key"])))
+				var dl := _label(String(vd["desc"]), 11, Color(0.82, 0.86, 0.95))
+				dl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+				dl.custom_minimum_size = Vector2(150, 0)
+				row.add_child(dl)
+				vb2.add_child(row)
+		_codex_grid.add_child(card)
+	_map_panel.visible = false
+	_intro_panel.visible = false
+	_result_panel.visible = false
+	if _build_panel:
+		_build_panel.visible = false
+	_codex_panel.visible = true
+
+func hide_codex() -> void:
+	_codex_panel.visible = false
+
+func is_codex_visible() -> bool:
+	return _codex_panel.visible
+
+func codex_entry_count() -> int:
+	return _codex_entry_count
 
 # ---------------------------------------------------------------- touch
 

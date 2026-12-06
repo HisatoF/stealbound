@@ -44,7 +44,6 @@ var _anim: EnemyAnim
 var _skeletal := false
 var _body_mats: Array = []
 var _tele_disc: MeshInstance3D
-var _tele_mat: StandardMaterial3D
 ## v11: the mob cast gets the same timing ring as the boss's --
 ## it contracts onto the cast radius exactly at the firing instant.
 var _tele_ring: MeshInstance3D
@@ -52,7 +51,6 @@ var _tele_ring_mat: StandardMaterial3D
 var _cast_t0 := 0.0
 var _beam: MeshInstance3D
 var _lane: MeshInstance3D
-var _lane_mat: StandardMaterial3D
 ## v12 visibility + telegraphs: attribute ground marker, the
 ## core material (charges up during the melee windup), and the
 ## strike flash that marks the firing instant.
@@ -71,7 +69,6 @@ var _leap_from := Vector3.ZERO
 var _leap_to := Vector3.ZERO
 var _leap_dur := 0.4
 var _residue: MeshInstance3D
-var _residue_mat: StandardMaterial3D
 var _residue_t := 0.0
 var _residue_tick := 0.0
 
@@ -704,16 +701,12 @@ func skeleton_bone_names() -> Array:
 
 func _build_fx() -> void:
 	var fx_parent := get_parent()
-	_tele_mat = MeshKit.glow_mat(spec["tele_color"], 1.8, 0.5)
-	_tele_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	_tele_mat.albedo_color = Color(spec["tele_color"], 0.5)
 	_tele_disc = MeshInstance3D.new()
-	var dm := CylinderMesh.new()
-	dm.top_radius = 1.0
-	dm.bottom_radius = 1.0
-	dm.height = 0.05
+	var dm := QuadMesh.new()
+	dm.size = Vector2(2.0, 2.0)
+	dm.orientation = PlaneMesh.FACE_Y
 	_tele_disc.mesh = dm
-	_tele_disc.material_override = _tele_mat
+	_tele_disc.material_override = MeshKit.telegraph_mat(spec["tele_color"], 0.8)
 	_tele_disc.visible = false
 	fx_parent.add_child(_tele_disc)
 	_tele_ring_mat = MeshKit.glow_mat(Color(0.9, 0.98, 1.0), 2.2, 0.4)
@@ -741,29 +734,22 @@ func _build_fx() -> void:
 	_beam.material_override = beam_mat
 	_beam.visible = false
 	fx_parent.add_child(_beam)
-	_lane_mat = MeshKit.glow_mat(spec["tele_color"], 1.6, 0.5)
-	_lane_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	_lane_mat.albedo_color = Color(spec["tele_color"], 0.4)
 	_lane = MeshInstance3D.new()
-	var lm := BoxMesh.new()
-	lm.size = Vector3(1.1, 0.04, 1.0)
+	var lm := QuadMesh.new()
+	lm.size = Vector2(1.1, 1.0)
+	lm.orientation = PlaneMesh.FACE_Y
 	_lane.mesh = lm
-	_lane.material_override = _lane_mat
+	_lane.material_override = MeshKit.lane_mat(spec["tele_color"], 0.8)
 	_lane.visible = false
 	fx_parent.add_child(_lane)
 	# Attribute residue patch (v15): a flat disc in the core's
 	# colour -- embers for flame, a sparking pool for lightning.
-	_residue_mat = MeshKit.glow_mat(spec["core_color"], 2.6, 0.5)
-	_residue_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	_residue_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
-	_residue_mat.albedo_color = Color(spec["core_color"], 0.55)
 	_residue = MeshInstance3D.new()
-	var rm := CylinderMesh.new()
-	rm.top_radius = 0.95
-	rm.bottom_radius = 0.95
-	rm.height = 0.04
+	var rm := QuadMesh.new()
+	rm.size = Vector2(1.9, 1.9)
+	rm.orientation = PlaneMesh.FACE_Y
 	_residue.mesh = rm
-	_residue.material_override = _residue_mat
+	_residue.material_override = MeshKit.telegraph_mat(spec["core_color"], 0.9)
 	_residue.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_residue.visible = false
 	fx_parent.add_child(_residue)
@@ -907,10 +893,10 @@ func _process(delta: float) -> void:
 	if _residue_t > 0.0 and _residue:
 		# Embers gutter / arcs sputter, and the patch fades out
 		# over its short life so its end is never a surprise.
-		_residue_mat.albedo_color.a = clampf(_residue_t / 1.6, 0.0, 1.0) * 0.55
-		_residue_mat.emission_energy_multiplier = 2.2 + sin(Time.get_ticks_msec() * 0.03) * 0.7
+		(_residue.material_override as ShaderMaterial).set_shader_parameter("strength", clampf(_residue_t / 1.6, 0.0, 1.0) * 0.9)
+		pass  # residue pulse rides the shader TIME glyphs
 	if _tele_disc.visible:
-		_tele_mat.emission_energy_multiplier = 1.6 + sin(Time.get_ticks_msec() * 0.02) * 0.7
+		(_tele_disc.material_override as ShaderMaterial).set_shader_parameter("strength", 0.8 + sin(Time.get_ticks_msec() * 0.02) * 0.25)
 	if not _rig:
 		return
 	# v18 hit squash: the body compresses for a frame or two under

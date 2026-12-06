@@ -146,7 +146,7 @@ var _breath_dir := Vector3.FORWARD
 var _breath_phase := ""     ## "tele" / "fire"
 var _breath_timer := 0.0
 var _breath_lane: MeshInstance3D
-var _breath_lane_mat: StandardMaterial3D
+var _breath_lane_mat: ShaderMaterial
 var _leap_phase := ""       ## "windup" / "air" / "recover"
 var _leap_timer := 0.0
 var _leap_from := Vector3.ZERO
@@ -475,7 +475,7 @@ func _build_core_fx(core_col: Color, light_col: Color, model_ok: bool) -> void:
 	halo_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	halo_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
 	halo_mat.albedo_texture = _radial_texture()
-	halo_mat.albedo_color = Color(core_col.r, core_col.g, core_col.b, 0.4)
+	halo_mat.albedo_color = Color(core_col.r, core_col.g, core_col.b, 0.22)
 	halo_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
 	_core_halo.material_override = halo_mat
 	if _skeletal and _core != null:
@@ -666,34 +666,28 @@ func _radial_texture() -> Texture2D:
 func core_world_position() -> Vector3:
 	return _core.global_position
 
+
 func _build_skill_visuals() -> void:
 	var tele_col: Color = spec.get("tele_color", Color(1.0, 0.2, 0.05))
-	# Telegraph: translucent disc + shrinking inner disc (timing cue).
-	var ring_mat := StandardMaterial3D.new()
-	ring_mat.albedo_color = Color(tele_col.r, tele_col.g, tele_col.b, 0.5)
-	ring_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	ring_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	# Telegraph (v20): NOT a flat colour disc. A shader quad whose
+	# centre stays near-transparent, with a bright rim, radial
+	# crack seams and a rotating glyph ring -- the boundary and
+	# the attribute colour read, the paving stays visible inside.
 	_telegraph_ring = MeshInstance3D.new()
-	var rm := CylinderMesh.new()
-	rm.top_radius = _area_radius
-	rm.bottom_radius = _area_radius
-	rm.height = 0.06
+	var rm := QuadMesh.new()
+	rm.size = Vector2(_area_radius * 2.0, _area_radius * 2.0)
+	rm.orientation = PlaneMesh.FACE_Y
 	_telegraph_ring.mesh = rm
-	_telegraph_ring.material_override = ring_mat
+	_telegraph_ring.material_override = MeshKit.telegraph_mat(tele_col, 0.35)
 	_telegraph_ring.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_telegraph_ring.visible = false
 
-	var inner_mat := StandardMaterial3D.new()
-	inner_mat.albedo_color = Color(tele_col.r, tele_col.g, tele_col.b, 0.68)
-	inner_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	inner_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	_telegraph_inner = MeshInstance3D.new()
-	var im := CylinderMesh.new()
-	im.top_radius = _area_radius
-	im.bottom_radius = _area_radius
-	im.height = 0.08
+	var im := QuadMesh.new()
+	im.size = Vector2(_area_radius * 2.0, _area_radius * 2.0)
+	im.orientation = PlaneMesh.FACE_Y
 	_telegraph_inner.mesh = im
-	_telegraph_inner.material_override = inner_mat
+	_telegraph_inner.material_override = MeshKit.telegraph_mat(tele_col, 0.55)
 	_telegraph_inner.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_telegraph_inner.visible = false
 
@@ -705,8 +699,8 @@ func _build_skill_visuals() -> void:
 	edge_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	_telegraph_edge = MeshInstance3D.new()
 	var tm := TorusMesh.new()
-	tm.inner_radius = _area_radius - 0.1
-	tm.outer_radius = _area_radius + 0.1
+	tm.inner_radius = _area_radius - 0.055
+	tm.outer_radius = _area_radius + 0.055
 	tm.rings = 64
 	tm.ring_segments = 6
 	_telegraph_edge.mesh = tm
@@ -720,14 +714,14 @@ func _build_skill_visuals() -> void:
 	# on the edge torus at the firing instant. White-cyan and
 	# additive so it reads as a guide, not as part of the blast.
 	_telegraph_timing_mat = StandardMaterial3D.new()
-	_telegraph_timing_mat.albedo_color = Color(0.85, 0.98, 1.0, 0.4)
+	_telegraph_timing_mat.albedo_color = Color(0.85, 0.98, 1.0, 0.20)
 	_telegraph_timing_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	_telegraph_timing_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
 	_telegraph_timing_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	_telegraph_timing = MeshInstance3D.new()
 	var ttm := TorusMesh.new()
-	ttm.inner_radius = _area_radius - 0.07
-	ttm.outer_radius = _area_radius + 0.07
+	ttm.inner_radius = _area_radius - 0.035
+	ttm.outer_radius = _area_radius + 0.035
 	ttm.rings = 64
 	ttm.ring_segments = 6
 	_telegraph_timing.mesh = ttm
@@ -777,33 +771,23 @@ func _build_skill_visuals() -> void:
 
 	# Charge lane: a glowing strip on the ground during the windup, so
 	# the charge line can be read and sidestepped (or intercepted).
-	var lane_mat := StandardMaterial3D.new()
-	lane_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	lane_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	lane_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
-	lane_mat.albedo_color = Color(tele_col.r, tele_col.g, tele_col.b, 0.3)
 	_lane = MeshInstance3D.new()
-	var lm := BoxMesh.new()
-	lm.size = Vector3(2.4, 0.05, 1.0)
+	var lm := QuadMesh.new()
+	lm.size = Vector2(2.4, 1.0)
+	lm.orientation = PlaneMesh.FACE_Y
 	_lane.mesh = lm
-	_lane.material_override = lane_mat
+	_lane.material_override = MeshKit.lane_mat(tele_col, 0.8)
 	_lane.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_lane.visible = false
 
 	# Breath lane (Ignis, v15): the same strip language as the
 	# charge lane, wider, and its material alpha RAMPS as ignition
 	# nears -- the telegraph's rhythm is the brightening.
-	_breath_lane_mat = StandardMaterial3D.new()
-	_breath_lane_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	_breath_lane_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	_breath_lane_mat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
-	_breath_lane_mat.albedo_color = Color(1.0, 0.45, 0.12, 0.3)
-	_breath_lane_mat.emission_enabled = true
-	_breath_lane_mat.emission = Color(1.0, 0.4, 0.1)
-	_breath_lane_mat.emission_energy_multiplier = 1.4
+	_breath_lane_mat = MeshKit.lane_mat(Color(1.0, 0.42, 0.10), 0.55)
 	_breath_lane = MeshInstance3D.new()
-	var bm := BoxMesh.new()
-	bm.size = Vector3(4.4, 0.05, 1.0)
+	var bm := QuadMesh.new()
+	bm.size = Vector2(4.4, 1.0)
+	bm.orientation = PlaneMesh.FACE_Y
 	_breath_lane.mesh = bm
 	_breath_lane.material_override = _breath_lane_mat
 	_breath_lane.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -849,7 +833,7 @@ func _update_timing_ring(frac: float, center: Vector3, y := 0.09) -> void:
 	var k := lerpf(1.0, TIMING_START, clampf(frac, 0.0, 1.0)) * (_eff_radius() / _area_radius)
 	_telegraph_timing.global_position = center + Vector3(0, y, 0)
 	_telegraph_timing.scale = Vector3(k, 0.15, k)
-	_telegraph_timing_mat.albedo_color.a = lerpf(0.95, 0.35, clampf(frac, 0.0, 1.0))
+	_telegraph_timing_mat.albedo_color.a = lerpf(0.50, 0.18, clampf(frac, 0.0, 1.0))
 	_telegraph_timing.visible = true
 
 # ------------------------------------------------- condition display
@@ -862,7 +846,7 @@ func _update_timing_ring(frac: float, center: Vector3, y := 0.09) -> void:
 func _build_condition_label() -> void:
 	_cond_sprite = Sprite3D.new()
 	_cond_sprite.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	_cond_sprite.pixel_size = 0.0105
+	_cond_sprite.pixel_size = 0.0085
 	_cond_sprite.shaded = false
 	_cond_sprite.double_sided = true
 	_cond_sprite.position = Vector3(0, 4.55 * float(spec.get("scale", 1.0)), 0)
@@ -1324,7 +1308,7 @@ func _physics_process(delta: float) -> void:
 			if _breath_phase == "tele":
 				var bfrac := clampf(_breath_timer / 0.95, 0.0, 1.0)
 				_update_timing_ring(bfrac, global_position + _breath_dir * 4.25)
-				_breath_lane_mat.albedo_color.a = lerpf(0.85, 0.3, bfrac)
+				_breath_lane_mat.set_shader_parameter("strength", lerpf(0.95, 0.38, bfrac))
 				if _breath_timer <= 0.0:
 					_fire_breath()
 			elif _breath_timer <= 0.0:
@@ -2455,7 +2439,7 @@ func _build_parts(core_col: Color) -> void:
 		var attach := String(p["attach"])
 		var pivot: Node3D = null
 		var pos := Vector3(0, -1.5, -0.38)
-		var radius := 0.30
+		var radius := 0.19
 		if attach == "arm_r":
 			pivot = _arm_r
 		elif attach == "arm_l":
@@ -2463,7 +2447,7 @@ func _build_parts(core_col: Color) -> void:
 		elif attach == "spear":
 			pivot = _arm_r
 			pos = Vector3(0, -2.42, -0.05)
-			radius = 0.20
+			radius = 0.13
 		if pivot == null and not _skeletal:
 			continue
 		var mat := StandardMaterial3D.new()
@@ -2501,7 +2485,8 @@ func _build_parts(core_col: Color) -> void:
 		cm.height = radius * 2.5
 		cup.mesh = cm
 		cup.material_override = MeshKit.std_mat(Color(0.10, 0.10, 0.13), 0.6)
-		cup.position = Vector3(0, 0, 0.10)
+		cup.scale = Vector3(1.0, 1.0, 0.32)  # flattened housing, never a black ball over the core
+		cup.position = Vector3(0, 0, 0.20)
 		mi.add_child(cup)
 		_parts[String(p["id"])] = {"hp": float(p["hp"]), "max_hp": float(p["hp"]),
 			"label": String(p["label"]), "node": mi, "mat": mat, "broken": false,

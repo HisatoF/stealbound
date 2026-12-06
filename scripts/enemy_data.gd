@@ -153,6 +153,11 @@ const SKILLS := {
 	"gravity_orb_2": {"name": "反重力オーブ", "rank": 2},
 	"anti_gravity_field": {"name": "反重力フィールド", "rank": 2},
 	"heaven_drop": {"name": "天落とし", "rank": 3},
+	# v20 mass-produced mid-bosses: two stealable variations each.
+	"ember_step": {"name": "灰燼ステップ", "rank": 1},
+	"ember_brand": {"name": "灰燼の刻印", "rank": 2},
+	"spark_hop": {"name": "火花跳び", "rank": 1},
+	"thunder_chain": {"name": "連雷", "rank": 2},
 }
 
 ## Display metadata for the build screen (proposal ch.08): the
@@ -172,6 +177,10 @@ const SKILL_INFO := {
 	"gravity_orb_2": {"element": "重力", "element_key": "gravity", "desc": "より強く引き寄せる反重力の球"},
 	"anti_gravity_field": {"element": "重力", "element_key": "gravity", "desc": "敵を減速させる反重力ドーム"},
 	"heaven_drop": {"element": "重力", "element_key": "gravity", "desc": "天高く跳び、重力ごと叩き落とす"},
+	"ember_step": {"element": "炎", "element_key": "fire", "desc": "敵を貫き、灰の残り火を置く短い突進"},
+	"ember_brand": {"element": "刻印", "element_key": "brand", "desc": "盾の灰で印を刻む突進。雷で起爆できる"},
+	"spark_hop": {"element": "雷", "element_key": "lightning", "desc": "短距離を跳び、両端に小さな落雷を落とす"},
+	"thunder_chain": {"element": "雷", "element_key": "lightning", "desc": "周囲へ連鎖する小さな落雷を呼ぶ"},
 }
 
 static func skill_info(skill_id: String) -> Dictionary:
@@ -258,6 +267,25 @@ const VARIATIONS := {
 		{"rank": 3, "skill_id": "heaven_drop", "finish": "flipped",
 			"desc": "彼女の重力反転を利用し、天井側からとどめ"},
 	],
+	# v20 mid-bosses: the same component grammar, different verbs.
+	# Cinder Knight asks for pillar + melee reads, then shield work;
+	# Storm Imp is a counter-stop lesson at imp speed; Grave
+	# (grave colossus cut: same shell and verbs as existing bosses)
+	"cinder_knight": [
+		{"rank": 1, "skill_id": "ember_step",
+			"layers": [{"source": "pillar", "needed": 2, "text": "炎柱の瞬間、範囲内でジャスト回避"},
+				{"source": "melee", "needed": 1, "text": "騎士の振りをジャスト回避"}],
+			"desc": "炎柱を2回、騎士の振りを1回ジャスト回避"},
+		{"rank": 2, "skill_id": "ember_brand", "parts": 1,
+			"desc": "盾のコアを破壊してから倒す"},
+	],
+	"storm_imp": [
+		{"rank": 1, "skill_id": "spark_hop",
+			"layers": [{"source": "charge", "needed": 2, "text": "雷の突進を攻撃で迎え撃ち、止めろ"}],
+			"desc": "雷の突進をカウンターで2回止める"},
+		{"rank": 2, "skill_id": "thunder_chain", "parts": 1,
+			"desc": "雷槍の穂先のコアを破壊してから倒す"},
+	],
 }
 
 ## Breakable part cores per base boss (proposal ch.04: 装甲・弱点).
@@ -271,6 +299,12 @@ const PARTS := {
 		{"id": "spear", "label": "雷槍の穂先", "hp": 50.0, "attach": "spear"},
 	],
 	"gravia": [],
+	"cinder_knight": [
+		{"id": "arm_l", "label": "盾のコア", "hp": 45.0, "attach": "arm_l"},
+	],
+	"storm_imp": [
+		{"id": "spear", "label": "雷槍の穂先", "hp": 35.0, "attach": "spear"},
+	],
 }
 
 static func variations_for(base_id: String) -> Array:
@@ -314,20 +348,27 @@ static func variation_states(spec: Dictionary) -> Array:
 ## base (Gravia) or the elite of the unchosen one, and the final
 ## stage is the elite of whichever base is still unfought.
 const BASE_BOSSES := ["ignis", "volt", "gravia"]
+const MID_BOSSES := ["cinder_knight", "storm_imp"]
+const CODEX_BOSSES := ["ignis", "volt", "gravia", "cinder_knight", "storm_imp"]
 const ELITE_OF := {"ignis": "ignis_iii", "volt": "volt_ii", "gravia": "gravia_ii"}
 
 ## Branch options for the skill-hunting map, given the base ids
-## already fought this run (in order). Pure data: main.gd drives it.
+## already fought this run (in order). v20: each stage offers a
+## real hunt choice -- a symbolic boss, a mass-produced mid-boss
+## with different steal verbs, or an elite -- and the road not
+## taken stays closed for this run. Pure data: main.gd drives it.
 static func branch_options(fought: Array) -> Array:
 	if fought.is_empty():
-		return ["ignis", "volt"]
+		return ["ignis", "volt", "cinder_knight"]
 	if fought.size() == 1:
-		var alt := "volt_ii" if String(fought[0]) == "ignis" else "ignis_ii"
-		return ["gravia", alt]
+		var alt := "ignis_ii" if String(fought[0]) == "volt" else "volt_ii"
+		return ["gravia", "storm_imp", alt]
+	var elite := "gravia_ii"
 	for base in BASE_BOSSES:
 		if not fought.has(base):
-			return [ELITE_OF[base]]
-	return []
+			elite = ELITE_OF[base]
+			break
+	return [elite]
 
 # ------------------------------------------------------------------ compose
 
@@ -507,6 +548,27 @@ static func _enemy_spec_raw(enemy_id: String) -> Dictionary:
 				"真重力のグラヴィアの重力が乱れる！",
 				"上位個体：数値が上がっている。狙うバリエーションは戦闘前に宣言できる。",
 				"gravia", "重力の庭園", "gravia")
+		"cinder_knight":
+			var cinder := compose("knight", "flame", "orbit", 2, "cinder_knight",
+				"灰燼の騎士 カルデラ", "ember_step",
+				[{"source": "pillar", "needed": 2, "text": "炎柱の瞬間、範囲内でジャスト回避"},
+				 {"source": "melee", "needed": 1, "text": "騎士の振りをジャスト回避"}],
+				"カルデラの盾が赤熱する！",
+				"騎士型×炎核×旋回。炎柱と炎ブレスで間合いを焼き、盾のコアが弱点。",
+				"knight", "灰燼の回廊", "cinder_knight")
+			cinder["max_hp"] = 215.0
+			cinder["model_scale"] = float(cinder["model_scale"]) * 1.30
+			return cinder
+		"storm_imp":
+			var imp := compose("imp", "lightning", "storm", 2, "storm_imp",
+				"雷小鬼 ピリカ", "spark_hop",
+				[{"source": "charge", "needed": 2, "text": "雷の突進を攻撃で迎え撃ち、止めろ"}],
+				"ピリカの雷が跳ね回る！",
+				"小鬼型×雷核×嵐。小さく速い突進と跳躍突き、穂先のコアが弱点。",
+				"imp_lightning", "雷鳴の梁", "storm_imp")
+			imp["max_hp"] = 155.0
+			imp["model_scale"] = 3.20
+			return imp
 	return compose("colossus", "flame", "siege", 1, enemy_id)
 
 ## Fresh, mutable copy of the spec's condition layers with counters.
@@ -611,6 +673,20 @@ static func mob_spec(frame_id: String, core_id: String, pattern_id: String) -> D
 ## stage's boss.
 static func road_waves(enemy_id: String) -> Array:
 	match enemy_id:
+		"cinder_knight":
+			return [
+				[{"frame": "imp", "core": "flame", "pattern": "chase"}],
+				[{"frame": "knight", "core": "flame", "pattern": "chase"},
+				 {"frame": "imp", "core": "flame", "pattern": "cast"}],
+				[{"frame": "knight", "core": "flame", "pattern": "charge"}],
+			]
+		"storm_imp":
+			return [
+				[{"frame": "imp", "core": "lightning", "pattern": "charge"}],
+				[{"frame": "imp", "core": "lightning", "pattern": "cast"},
+				 {"frame": "imp", "core": "lightning", "pattern": "charge"}],
+				[{"frame": "knight", "core": "lightning", "pattern": "charge"}],
+			]
 		"volt", "volt_ii":
 			return [
 				[{"frame": "imp", "core": "lightning", "pattern": "cast"}],
@@ -645,6 +721,18 @@ static func road_waves(enemy_id: String) -> Array:
 ## maps onto the boss waiting at the end of the stage.
 static func road_hint(enemy_id: String) -> PackedStringArray:
 	match enemy_id:
+		"cinder_knight":
+			return PackedStringArray([
+				"灰燼の騎士：炎柱と盾の振りを読む練習を",
+				"炎柱は発動の瞬間に回避で抜ける",
+				"盾側へ回り込むと、盾のコアを狙える",
+			])
+		"storm_imp":
+			return PackedStringArray([
+				"雷小鬼：小さい突進を攻撃で止める練習を",
+				"突進は照準が固定されてから迎え撃つ",
+				"穂先のコアは突進を止めた隙に狙える",
+			])
 		"volt", "volt_ii":
 			return PackedStringArray([
 				"雷の小鬼：落雷の小型版と雷の突進を使う",
@@ -663,3 +751,25 @@ static func road_hint(enemy_id: String) -> PackedStringArray:
 				"炎柱は発動の瞬間に回避で抜ける練習を",
 				"ボスの炎柱も同じ読みで避けられる",
 			])
+
+## Codex catalogue (v20): every huntable base enemy with its
+## factory recipe and steal variations, as pure data for the
+## codex screen. Saved progress is merged by main.gd.
+static func codex_entries() -> Array:
+	var out: Array = []
+	for base in CODEX_BOSSES:
+		var sp := enemy_spec(base)
+		var vars: Array = []
+		for v in sp["variations"]:
+			vars.append({"rank": int(v["rank"]), "skill_id": String(v["skill_id"]),
+				"skill_name": SKILLS[v["skill_id"]]["name"], "desc": String(v["desc"])})
+		out.append({
+			"base_id": base, "name": sp["name"], "place": sp["place"],
+			"frame_id": sp["frame_id"], "core_id": sp["core_id"],
+			"pattern_id": sp["pattern_id"], "rank": int(sp["rank"]),
+			"frame_label": FRAMES[sp["frame_id"]]["label"],
+			"core_label": CORES[sp["core_id"]]["label"],
+			"pattern_label": PATTERNS[sp["pattern_id"]]["label"],
+			"variations": vars,
+		})
+	return out

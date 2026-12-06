@@ -69,6 +69,16 @@ const SKILL_SPECS := {
 		"color": Color(0.8, 0.45, 1.0), "element": "gravity"},
 	"heaven_drop": {"kind": "drop", "damage": 55.0, "cooldown": 2.6,
 		"color": Color(0.85, 0.55, 1.0), "element": "gravity"},
+	# v20 mid-boss steals: same verbs, different trade-offs, so a
+	# mid-boss route changes the build instead of duplicating it.
+	"ember_step": {"kind": "dash", "speed": 18.0, "time": 0.36, "damage": 18.0, "cooldown": 0.9,
+		"color": Color(1.0, 0.52, 0.14), "trail": "fire_zone", "multi": true, "element": "fire"},
+	"ember_brand": {"kind": "dash", "speed": 20.0, "time": 0.30, "damage": 24.0, "cooldown": 1.15,
+		"color": Color(1.0, 0.38, 0.10), "trail": "fire", "multi": false, "element": "brand"},
+	"spark_hop": {"kind": "step", "damage": 16.0, "cooldown": 0.65,
+		"color": Color(0.55, 0.92, 1.0), "element": "lightning"},
+	"thunder_chain": {"kind": "judgment", "damage": 28.0, "cooldown": 1.7,
+		"color": Color(0.50, 0.90, 1.0), "element": "lightning"},
 }
 const GRAVITY := 24.0
 const JUMP_VELOCITY := 9.0
@@ -340,17 +350,12 @@ func _build_body() -> void:
 
 	# Ground marker: a soft cyan disc + bright rim under the feet, so the
 	# player can be located at a glance even on dark stone / small screens.
-	var marker_mat := StandardMaterial3D.new()
-	marker_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	marker_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	marker_mat.albedo_color = Color(0.25, 0.9, 1.0, 0.22)
 	var marker := MeshInstance3D.new()
-	var mm := CylinderMesh.new()
-	mm.top_radius = 0.62
-	mm.bottom_radius = 0.62
-	mm.height = 0.02
+	var mm := QuadMesh.new()
+	mm.size = Vector2(1.24, 1.24)
+	mm.orientation = PlaneMesh.FACE_Y
 	marker.mesh = mm
-	marker.material_override = marker_mat
+	marker.material_override = MeshKit.telegraph_mat(Color(0.25, 0.9, 1.0), 0.55)
 	marker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	marker.position.y = 0.09  # above the arena disc's top surface (0.06)
 	add_child(marker)
