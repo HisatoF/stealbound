@@ -1,8 +1,9 @@
 class_name Boss
 extends CharacterBody3D
 ## A boss assembled from parts (see EnemyData): frame x core x pattern
-## x rank. The body is primitive meshes on a posed rig (body pivot,
-## head pivot, two arm pivots, hover base), tinted by the core.
+## x rank. The body is a Blender shell bound to the standard enemy
+## skeleton (EnemyAnim, v17) and posed by the shared clip library;
+## the old pivot rig remains only as the model-missing fallback.
 ## Cores bring the signature area skill (flame = fire pillar,
 ## lightning = thunder strike) and the storm pattern adds a charge
 ## that can be countered by attacking it head-on.
@@ -219,6 +220,12 @@ var _p_head := Vector3.ZERO
 var _p_arm_r := Vector3.ZERO
 var _p_arm_l := Vector3.ZERO
 var _p_rig_y := 0.0
+# v17 skeletal presentation: standard skeleton + shared clips.
+var _skel: Skeleton3D
+var _anim: EnemyAnim
+var _skeletal := false
+var _was_downed := false
+var _was_enraged := false
 
 func _ready() -> void:
 	add_to_group("hostile")
@@ -325,7 +332,7 @@ func _build_body() -> void:
 	add_child(col)
 
 	_rig = Node3D.new()
-	_rig.scale = Vector3.ONE * float(spec.get("scale", 1.0))
+	_rig.scale = Vector3.ONE * float(spec.get("scale", 1.0)) * float(spec.get("model_scale", 1.0))
 	add_child(_rig)
 
 	_body_mat = MeshKit.std_mat(body_col)
@@ -373,11 +380,20 @@ func _build_body() -> void:
 	_has_spear = String(spec.get("core_id", "")) == "lightning"
 	if _has_spear:
 		_arc_tip = _make_arc_emitter(22)
-		_arc_tip.position = Vector3(0, -2.55, -0.02)
-		_arm_r.add_child(_arc_tip)
 		_arc_core = _make_arc_emitter(14)
-		_arc_core.position = Vector3(0, 1.2, -0.8)
-		_body_p.add_child(_arc_core)
+		if _skeletal:
+			# Arcs ride the spear tip / chest bones (v17).
+			var tip_attach := EnemyAnim.attachment_at(_skel, "Prop_WeaponR",
+				Vector3(1.33, 0.30, -0.05), "Attach_ArcTip")
+			tip_attach.get_node("Holder").add_child(_arc_tip)
+			var core_attach := EnemyAnim.attachment_at(_skel, "Chest",
+				Vector3(0, 2.22, -0.85), "Attach_ArcCore")
+			core_attach.get_node("Holder").add_child(_arc_core)
+		else:
+			_arc_tip.position = Vector3(0, -2.55, -0.02)
+			_arm_r.add_child(_arc_tip)
+			_arc_core.position = Vector3(0, 1.2, -0.8)
+			_body_p.add_child(_arc_core)
 	if not model_ok:
 		# Hover base (floating colossus: a rock cone instead of legs).
 		_base = MeshInstance3D.new()
@@ -462,15 +478,23 @@ func _build_core_fx(core_col: Color, light_col: Color, model_ok: bool) -> void:
 	halo_mat.albedo_color = Color(core_col.r, core_col.g, core_col.b, 0.4)
 	halo_mat.billboard_mode = BaseMaterial3D.BILLBOARD_ENABLED
 	_core_halo.material_override = halo_mat
-	_core_halo.position = Vector3(0, 1.2, front_z)
-	_body_p.add_child(_core_halo)
+	if _skeletal and _core != null:
+		_core_halo.position = Vector3(0, 0, -0.30)
+		_core.add_child(_core_halo)
+	else:
+		_core_halo.position = Vector3(0, 1.2, front_z)
+		_body_p.add_child(_core_halo)
 
 	_core_light = OmniLight3D.new()
 	_core_light.light_color = light_col
 	_core_light.light_energy = 1.7
 	_core_light.omni_range = 7.0
-	_core_light.position = Vector3(0, 1.2, front_z - 0.3)
-	_body_p.add_child(_core_light)
+	if _skeletal and _core != null:
+		_core_light.position = Vector3(0, 0, -0.45)
+		_core.add_child(_core_light)
+	else:
+		_core_light.position = Vector3(0, 1.2, front_z - 0.3)
+		_body_p.add_child(_core_light)
 
 ## Small white-cyan sparks for the lightning knight's arcs: short
 ## lived, thrown in every direction, switched by fight state.
@@ -527,11 +551,15 @@ func _ensure_heat() -> void:
 			img.set_pixel(x, y, Color(g, g, g))
 	_heat_tex = ImageTexture.create_from_image(img)
 
-## Loads models/<model_id>.glb and hangs its parts (Body / Head /
-## ArmR / ArmL / Base) on the rig pivots, remapping the Blender
-## material names (Stone / StoneDark / Metal / Core / Eye / Glow)
-## onto spec-tinted game materials. Returns false when the model is
-## missing or incomplete, so the caller can fall back to primitives.
+## Loads models/<model_id>.glb: a Blender shell rigidly bound to
+## the standard enemy skeleton (tools/blender/build_enemy_skeletal.py),
+## posed by the shared clip library through EnemyAnim. Material
+## names (Stone / StoneDark / Metal / Core / Eye / Glow / Hot /
+## Cloth / Leather) map onto spec-tinted game materials. The core
+## and its shutters are extracted onto bone attachments so code
+## can hinge / pulse them while the chest bone carries them.
+## Returns false when the model or library is missing, so the
+## caller falls back to the primitive pivot rig.
 func _attach_model(model_id: String, trim_col: Color, core_col: Color, eye_col: Color) -> bool:
 	if model_id == "":
 		return false
@@ -541,35 +569,23 @@ func _attach_model(model_id: String, trim_col: Color, core_col: Color, eye_col: 
 	var packed := load(path) as PackedScene
 	if packed == null:
 		return false
-	var root := packed.instantiate()
-	var parts := {}
-	for pname in ["Body", "Head", "ArmR", "ArmL", "Base"]:
-		var n := root.get_node_or_null(pname) as Node3D
-		if n == null:
-			root.free()
-			return false
-		parts[pname] = n
-	for pname in parts:
-		var n := parts[pname] as Node3D
-		root.remove_child(n)
-		n.transform = Transform3D.IDENTITY
-	root.free()
-
-	# Baked PBR sets (v8, TexLib): Blender-baked stone / metal /
-	# cloth / leather replace the runtime noise grain. The body
-	# material stays a private duplicate so the hit flash can keep
-	# driving its albedo colour.
+	var root := packed.instantiate() as Node3D
+	if root == null:
+		return false
+	var skel := root.find_child("Skeleton3D", true, false) as Skeleton3D
+	if skel == null:
+		root.free()
+		return false
+	_rig.add_child(root)
+	# Baked PBR sets (v8, TexLib). The body material stays a
+	# private duplicate so the hit flash can drive its albedo.
 	_body_mat = TexLib.pbr("stone", _body_color, 0.0, 1.0, 0.9).duplicate() as StandardMaterial3D
-
 	var dark_mat := TexLib.pbr("stone", trim_col, 0.0, 1.0, 0.8).duplicate() as StandardMaterial3D
 	var metal_mat := TexLib.pbr("metal", trim_col.lerp(Color(0.62, 0.66, 0.75), 0.6)).duplicate() as StandardMaterial3D
 	var cloth_mat := TexLib.pbr("cloth", trim_col.lerp(Color(0.30, 0.36, 0.58), 0.45)).duplicate() as StandardMaterial3D
 	var leather_mat := TexLib.pbr("leather", Color(0.92, 0.74, 0.55)).duplicate() as StandardMaterial3D
 	var eye_mat := MeshKit.glow_mat(eye_col, 3.0, 1.0)
 	var glow_mat := MeshKit.glow_mat(core_col, 2.2, 1.0)
-	# Red-hot metal (flame core heating its armour from inside):
-	# the baked metal set underneath, its emission broken into
-	# mottled hot patches by the heat-noise texture.
 	_ensure_heat()
 	var hot_mat := TexLib.pbr("metal", Color(0.62, 0.20, 0.08)).duplicate() as StandardMaterial3D
 	hot_mat.emission_enabled = true
@@ -588,24 +604,30 @@ func _attach_model(model_id: String, trim_col: Color, core_col: Color, eye_col: 
 		"core": _core_mat, "eye": eye_mat, "glow": glow_mat,
 		"hot": hot_mat, "cloth": cloth_mat, "leather": leather_mat,
 	}
-	_body_p.add_child(parts["Body"])
-	_head_p.add_child(parts["Head"])
-	_arm_r.add_child(parts["ArmR"])
-	_arm_l.add_child(parts["ArmL"])
-	_rig.add_child(parts["Base"])
-	for pname in parts:
-		var core_found := MeshKit.map_materials(parts[pname], mats)
-		if core_found != null:
-			_core = core_found as MeshInstance3D
-	# The core's armour shutters (modelled closed, origins on their
-	# hinges): set_core_exposed swings them open.
-	_cover_l = _find_named(parts["Body"], "CoreCoverL")
-	_cover_r = _find_named(parts["Body"], "CoreCoverR")
+	var core_found := MeshKit.map_materials(root, mats)
+	if core_found != null:
+		_core = core_found as MeshInstance3D
+	_skel = skel
+	_anim = EnemyAnim.attach(root)
+	if _anim == null:
+		_rig.remove_child(root)
+		root.free()
+		_skel = null
+		_core = null
+		return false
+	_skeletal = true
+	if _core != null:
+		EnemyAnim.extract_to_bone(_skel, _core, "Chest")
+		_core_home_z = _core.position.z
+	_cover_l = _find_named(root, "CoreCoverL")
+	_cover_r = _find_named(root, "CoreCoverR")
+	if _cover_l != null:
+		EnemyAnim.extract_to_bone(_skel, _cover_l, "Prop_CoreCoverL")
+	if _cover_r != null:
+		EnemyAnim.extract_to_bone(_skel, _cover_r, "Prop_CoreCoverR")
 	for cv in [_cover_l, _cover_r]:
 		if cv != null:
 			_cover_home[cv] = [cv.position, cv.rotation]
-	if _core != null:
-		_core_home_z = _core.position.z
 	return true
 
 func _find_named(node: Node, target: String) -> Node3D:
@@ -1409,6 +1431,14 @@ func _begin_melee_windup(duration: float) -> void:
 		var look := Vector3(target.global_position.x, global_position.y, target.global_position.z)
 		if look.distance_to(global_position) > 0.05:
 			look_at(look, Vector3.UP)
+	if _anim != null:
+		var clip := _melee_kind
+		match _melee_kind:
+			"double":
+				clip = "double_slam"
+			"sweep", "slam":
+				clip = _melee_kind + ("_l" if _melee_use_left_arm else "")
+		_anim.play_impact(clip, duration)
 
 func _do_melee_strike(dist: float) -> void:
 	_state = State.MELEE_STRIKE
@@ -1539,6 +1569,8 @@ func _begin_breath() -> void:
 	_breath_lane.rotation.y = atan2(_breath_dir.x, _breath_dir.z) + PI
 	_breath_lane.visible = true
 	_update_timing_ring(1.0, global_position + _breath_dir * 4.25)
+	if _anim != null:
+		_anim.play_impact("cast", _breath_timer)
 
 func _fire_breath() -> void:
 	_breath_phase = "fire"
@@ -1589,6 +1621,8 @@ func _begin_leap() -> void:
 	_tele_radius = 2.3
 	_place_telegraph(_leap_to)
 	_update_timing_ring(1.0, _leap_to)
+	if _anim != null:
+		_anim.play_impact("leap", 0.95)  # windup + air time to landing
 
 func _land_leap() -> void:
 	_leap_phase = "recover"
@@ -1623,6 +1657,8 @@ func _begin_pull() -> void:
 	_tele_radius = 5.6
 	_place_telegraph(global_position)
 	_update_timing_ring(1.0, global_position)
+	if _anim != null:
+		_anim.play_timed("cast", 1.8)  # warn + drag, arms held high
 
 func _fire_pull() -> void:
 	_hide_telegraph_only()
@@ -1708,6 +1744,9 @@ func _begin_telegraph(duration := -1.0) -> void:
 	_telegraph_center.y = 0.0
 	_place_telegraph(_telegraph_center)
 	_update_timing_ring(1.0, _telegraph_center)
+	if _anim != null:
+		_anim.play_impact("throw" if _area_tag == "rubble" else "cast",
+			_telegraph_duration)
 	emit_signal("skill_telegraphed", _telegraph_center)
 
 ## Position the telegraph disc set at a center, scaled to the
@@ -1938,6 +1977,9 @@ func _begin_charge(allow_feint := false) -> void:
 	_lane.global_position = global_position + _charge_dir * (len * 0.5) + Vector3(0, 0.09, 0)
 	_lane.rotation.y = atan2(_charge_dir.x, _charge_dir.z) + PI
 	_lane.visible = true
+	if _anim != null:
+		# Feint delay stretches the REAL windup; the clip follows it.
+		_anim.play_impact("charge_windup", _charge_windup_duration)
 
 ## The cancel feint's payoff: the charge dissolves in a burst of
 ## arcs and a standard lightning strike telegraph opens at the
@@ -2264,6 +2306,17 @@ func _process(delta: float) -> void:
 		# windup is lying. A plain charge windup stays quiet.
 		_arc_core.emitting = enraged or state == "cast" or (state == "charge_windup" and _feint_mode != "")
 
+	if _skeletal:
+		_drive_animation(delta, state)
+		_apply_auxiliary_pose()
+		_p_rig_y = lerpf(_p_rig_y, t_rig_y, clampf(delta * blend, 0.0, 1.0))
+		_rig.position.y = _p_rig_y
+		var halo_a2 := 0.0 if _core_dead else (0.55 if _core_exposed else (0.4 if enraged else 0.26))
+		var hm2 := _core_halo.material_override as StandardMaterial3D
+		var hc2 := hm2.albedo_color
+		hc2.a = halo_a2 + 0.08 * sin(_time * 2.2)
+		hm2.albedo_color = hc2
+		return
 	var w := clampf(delta * blend, 0.0, 1.0)
 	_p_body = Vector3(lerp_angle(_p_body.x, t_body.x, w), lerp_angle(_p_body.y, t_body.y, w), lerp_angle(_p_body.z, t_body.z, w))
 	_p_head = Vector3(lerp_angle(_p_head.x, t_head.x, w), lerp_angle(_p_head.y, t_head.y, w), lerp_angle(_p_head.z, t_head.z, w))
@@ -2280,6 +2333,108 @@ func _process(delta: float) -> void:
 	var hc := hm.albedo_color
 	hc.a = halo_a + 0.08 * sin(_time * 2.2)
 	hm.albedo_color = hc
+
+## v17 presentation driver: the state machine chooses clips; the
+## clips never choose gameplay. Attack / cast clips are started
+## by their begin hooks (impact-synced) and locked; this driver
+## owns locomotion and the priority states.
+func _drive_animation(delta: float, state: String) -> void:
+	if _anim == null:
+		return
+	if _was_downed and state != "downed" and hp > 0.0:
+		_anim.play_timed("getup", 0.8)
+	_was_downed = state == "downed"
+	if enraged and not _was_enraged and state in ["idle", "walk"]:
+		_anim.play_timed("roar", 0.9)
+	_was_enraged = enraged
+	if _flinch > 0.10 and state in ["idle", "walk"] \
+			and _anim.current() not in ["hit", "roar", "getup"]:
+		_anim.play_timed("hit", 0.35, 0.05)
+	var desired := ""
+	var speed := 1.0
+	match state:
+		"dead":
+			desired = "death"
+		"downed":
+			desired = "down"
+		"stagger":
+			desired = "stagger"
+		"charge":
+			desired = "charge"
+			speed = 1.15
+		"walk":
+			desired = "hover" if _hover else "walk"
+			speed = float(spec.get("anim_style", {}).get("tempo", 1.0)) \
+				* (1.35 if enraged else 1.0)
+		"idle":
+			desired = "hover" if _hover else "idle"
+			speed = float(spec.get("anim_style", {}).get("tempo", 1.0))
+	_anim.update(delta, desired, speed)
+
+## Poses clips cannot express, applied after the AnimationPlayer
+## (physics callback) each frame: destroyed arms hang, a broken
+## spear droops and shrinks, cape / orbit ring / base keep their
+## slow secondary motion. Nothing here feeds gameplay.
+func _apply_auxiliary_pose() -> void:
+	if _skel == null:
+		return
+	EnemyAnim.apply_amplitude(_skel,
+		float(spec.get("anim_style", {}).get("amp", 1.0)),
+		float(spec.get("anim_style", {}).get("torso_amp", 1.0)))
+	for pair in [["arm_r", "RightUpperArm", -1.0], ["arm_l", "LeftUpperArm", 1.0]]:
+		if _arm_broken[pair[0]]:
+			var b := _skel.find_bone(pair[1])
+			if b >= 0:
+				var rest := _skel.get_bone_rest(b).basis.get_rotation_quaternion()
+				_skel.set_bone_pose_rotation(b, rest
+					* Quaternion(Vector3.RIGHT, 0.85)
+					* Quaternion(Vector3.BACK, 0.35 * float(pair[2])))
+	if _spear_broken:
+		var wb := _skel.find_bone("Prop_WeaponR")
+		if wb >= 0:
+			var wrest := _skel.get_bone_rest(wb).basis.get_rotation_quaternion()
+			_skel.set_bone_pose_rotation(wb,
+				wrest * Quaternion(Vector3.BACK, 0.45))
+			_skel.set_bone_pose_scale(wb, Vector3.ONE * 0.55)
+	# Frame posture over the clip: hunch + arm spread (v17 style).
+	var style: Dictionary = spec.get("anim_style", {})
+	var chest_b := _skel.find_bone("Chest")
+	if chest_b >= 0 and float(style.get("hunch", 0.0)) != 0.0:
+		_skel.set_bone_pose_rotation(chest_b,
+			_skel.get_bone_pose_rotation(chest_b)
+			* Quaternion(Vector3.RIGHT, float(style["hunch"])))
+	for pair2 in [["RightUpperArm", -1.0], ["LeftUpperArm", 1.0]]:
+		if _arm_broken.get("arm_r" if pair2[0] == "RightUpperArm" else "arm_l", false):
+			continue
+		var ab := _skel.find_bone(pair2[0])
+		if ab >= 0 and float(style.get("spread", 0.0)) != 0.0:
+			_skel.set_bone_pose_rotation(ab,
+				_skel.get_bone_pose_rotation(ab)
+				* Quaternion(Vector3.BACK, float(style["spread"]) * float(pair2[1])))
+	var cape := _skel.find_bone("Prop_Cape")
+	if cape >= 0:
+		var crest := _skel.get_bone_rest(cape).basis.get_rotation_quaternion()
+		_skel.set_bone_pose_rotation(cape,
+			crest * Quaternion(Vector3.RIGHT, 0.06 * sin(_time * 1.7)))
+	var orbit := _skel.find_bone("Prop_Orbit")
+	if orbit >= 0:
+		var orest := _skel.get_bone_rest(orbit).basis.get_rotation_quaternion()
+		_skel.set_bone_pose_rotation(orbit,
+			orest * Quaternion(Vector3.UP, _time * 0.35))
+
+## Test hooks (v17).
+func is_skeletal() -> bool:
+	return _skeletal
+
+func anim_state() -> String:
+	return _anim.current() if _anim != null else ""
+
+func skeleton_bone_names() -> Array:
+	var out: Array = []
+	if _skel != null:
+		for i in _skel.get_bone_count():
+			out.append(_skel.get_bone_name(i))
+	return out
 
 # ---------------------------------------------------------------- parts (STEP5)
 
@@ -2303,7 +2458,7 @@ func _build_parts(core_col: Color) -> void:
 			pivot = _arm_r
 			pos = Vector3(0, -2.42, -0.05)
 			radius = 0.20
-		if pivot == null:
+		if pivot == null and not _skeletal:
 			continue
 		var mat := StandardMaterial3D.new()
 		mat.albedo_color = core_col
@@ -2316,8 +2471,23 @@ func _build_parts(core_col: Color) -> void:
 		sm.height = radius * 2.0
 		mi.mesh = sm
 		mi.material_override = mat
-		mi.position = pos
-		pivot.add_child(mi)
+		if _skeletal:
+			# Part cores ride the arm / spear bones (v17), at the
+			# modelled arm positions, so they track every clip.
+			var bone_name := "RightLowerArm"
+			var model_pos := Vector3(1.42, 1.15, -0.38)
+			if attach == "arm_l":
+				bone_name = "LeftLowerArm"
+				model_pos = Vector3(-1.42, 1.15, -0.38)
+			elif attach == "spear":
+				bone_name = "Prop_WeaponR"
+				model_pos = Vector3(1.33, 0.30, -0.06)
+			var holder := EnemyAnim.attachment_at(_skel, bone_name,
+				model_pos, "Attach_Part_" + String(p["id"])).get_node("Holder")
+			holder.add_child(mi)
+		else:
+			mi.position = pos
+			pivot.add_child(mi)
 		# A dark housing cup behind the core so it reads as set in.
 		var cup := MeshInstance3D.new()
 		var cm := SphereMesh.new()
@@ -2325,8 +2495,8 @@ func _build_parts(core_col: Color) -> void:
 		cm.height = radius * 2.5
 		cup.mesh = cm
 		cup.material_override = MeshKit.std_mat(Color(0.10, 0.10, 0.13), 0.6)
-		cup.position = pos + Vector3(0, 0, 0.10)
-		pivot.add_child(cup)
+		cup.position = Vector3(0, 0, 0.10)
+		mi.add_child(cup)
 		_parts[String(p["id"])] = {"hp": float(p["hp"]), "max_hp": float(p["hp"]),
 			"label": String(p["label"]), "node": mi, "mat": mat, "broken": false,
 			"warned": false}
@@ -2471,9 +2641,13 @@ func take_damage(amount: float) -> void:
 		_dismiss_rubbles()
 		_core_light.light_energy = 0.4
 		emit_signal("died")
-		# Collapse: fall over and sink.
+		if _anim != null:
+			_anim.play_timed("death", 1.2, 0.08)
+		# Collapse: the death clip falls; the body then sinks.
+		# (Fallback rig has no clip, so it topples as before.)
 		var tw := create_tween()
-		tw.tween_property(self, "rotation:z", deg_to_rad(78.0), 0.7)
+		if not _skeletal:
+			tw.tween_property(self, "rotation:z", deg_to_rad(78.0), 0.7)
 		tw.tween_property(self, "position:y", -0.6, 0.8)
 		return
 	# Counter: a hit taken mid-charge stops the charge cold.

@@ -34,6 +34,10 @@ var _beam_t := 0.0
 var _rig: Node3D
 var _arm_r: Node3D
 var _arm_l: Node3D
+# v17 skeletal presentation (standard skeleton + shared clips).
+var _skel: Skeleton3D
+var _anim: EnemyAnim
+var _skeletal := false
 var _body_mats: Array = []
 var _tele_disc: MeshInstance3D
 var _tele_mat: StandardMaterial3D
@@ -72,7 +76,7 @@ func _ready() -> void:
 		spec = EnemyData.mob_spec("imp", "flame", "chase")
 	max_hp = float(spec["max_hp"])
 	hp = max_hp
-	scale = Vector3.ONE * float(spec["scale"])
+	scale = Vector3.ONE * float(spec["scale"]) * float(spec.get("model_scale", 1.0))
 	add_to_group("hostile")
 	var shape := CollisionShape3D.new()
 	var cap := CapsuleShape3D.new()
@@ -126,9 +130,13 @@ func take_damage(amount: float) -> void:
 	_flash = 1.0
 	if hp <= 0.0:
 		_die()
+	elif _anim != null and _state in [State.IDLE, State.CHASE]:
+		_anim.play_timed("hit", 0.35, 0.05)
 
 func _die() -> void:
 	_state = State.DEAD
+	if _anim != null:
+		_anim.play_timed("death", 0.6, 0.05)
 	_dead_t = 0.0
 	remove_from_group("hostile")
 	_hide_fx()
@@ -304,6 +312,9 @@ func _begin_melee(kind := "") -> void:
 			_windup_duration = float(spec["melee_windup"])
 	_t = _windup_duration
 	_face_target()  # aim once at the windup's start, then lock (v12)
+	if _anim != null:
+		var clip := _attack_kind if _attack_kind in ["bash", "thrust", "slam", "shove"] else "slash"
+		_anim.play_impact(clip, _windup_duration)
 
 func _strike() -> void:
 	_state = State.CHASE
@@ -365,6 +376,8 @@ func _begin_leap() -> void:
 	_leap_to = target.global_position
 	_leap_to.y = global_position.y
 	_leap_to = MeshKit.clamp_to_radius(_leap_to, Vector3.ZERO, ARENA_LIMIT)
+	if _anim != null:
+		_anim.play_impact("leap", _windup_duration + 0.35)
 
 func _land_leap() -> void:
 	_state = State.CHASE
@@ -453,6 +466,8 @@ func _begin_cast() -> void:
 	var rr0 := float(spec["cast_radius"]) * 1.9
 	_tele_ring.scale = Vector3(rr0, 0.15, rr0)
 	_tele_ring.visible = true
+	if _anim != null:
+		_anim.play_impact("cast", _t)
 
 func _fire_cast() -> void:
 	_state = State.CHASE
@@ -477,6 +492,8 @@ func _begin_charge_windup() -> void:
 	_lane.transform = Transform3D(Basis.looking_at(_charge_dir, Vector3.UP), _lane.global_position)
 	_lane.scale = Vector3(1.0, 1.0, len)
 	_lane.visible = true
+	if _anim != null:
+		_anim.play_impact("charge_windup", _t)
 
 # ------------------------------------------------------------------ visuals
 
@@ -535,9 +552,11 @@ func _build_body() -> void:
 
 # ------------------------------------------------------------- 3D model
 
-## Loads models/<model_id>.glb and hangs its parts (Body / ArmR /
-## ArmL) on the rig, remapping Blender material names onto the
-## spec-tinted materials (the flash-driven body/trim mats included).
+## Loads models/<model_id>.glb: a Blender shell bound to the
+## standard enemy skeleton (v17), posed by the shared clip
+## library. Every frame has a shell now (imp / knight / colossus
+## / float), so the primitive build below is only the
+## model-missing fallback.
 func _attach_model(body_mat: StandardMaterial3D, trim_mat: StandardMaterial3D) -> bool:
 	var model_id := String(spec.get("model_id", ""))
 	if model_id == "":
@@ -548,23 +567,17 @@ func _attach_model(body_mat: StandardMaterial3D, trim_mat: StandardMaterial3D) -
 	var packed := load(path) as PackedScene
 	if packed == null:
 		return false
-	var root := packed.instantiate()
-	var parts := {}
-	for pname in ["Body", "ArmR", "ArmL"]:
-		var n := root.get_node_or_null(pname) as Node3D
-		if n == null:
-			root.free()
-			return false
-		parts[pname] = n
-	for pname in parts:
-		var n := parts[pname] as Node3D
-		root.remove_child(n)
-		n.transform = Transform3D.IDENTITY
-	root.free()
-	# Baked PBR sets (v8, TexLib): the 1K stone/metal/cloth/leather
-	# sets replace the runtime noise grain. body/trim keep their
-	# material objects (the hit flash drives their emission), only
-	# their maps are swapped; the extra sets get flash-ready clones.
+	var root := packed.instantiate() as Node3D
+	if root == null:
+		return false
+	var skel := root.find_child("Skeleton3D", true, false) as Skeleton3D
+	if skel == null:
+		root.free()
+		return false
+	_rig.add_child(root)
+	# Baked PBR sets (v8, TexLib): body/trim keep their material
+	# objects (the hit flash drives their emission), only their
+	# maps are swapped; the extra sets get flash-ready clones.
 	var stone_src := TexLib.pbr("stone1k", Color.WHITE, 0.0, 1.0, 0.85)
 	for bm in [body_mat, trim_mat]:
 		bm.albedo_texture = stone_src.albedo_texture
@@ -578,32 +591,51 @@ func _attach_model(body_mat: StandardMaterial3D, trim_mat: StandardMaterial3D) -
 	var metal_mat := TexLib.pbr("metal1k", trim_col.lerp(Color(0.62, 0.66, 0.75), 0.55)).duplicate() as StandardMaterial3D
 	var cloth_mat := TexLib.pbr("cloth", trim_col.lerp(Color(0.30, 0.36, 0.58), 0.45)).duplicate() as StandardMaterial3D
 	var leather_mat := TexLib.pbr("leather", Color(0.92, 0.74, 0.55)).duplicate() as StandardMaterial3D
-	for extra in [metal_mat, cloth_mat, leather_mat]:
+	var hot_mat := TexLib.pbr("metal1k", Color(0.62, 0.20, 0.08)).duplicate() as StandardMaterial3D
+	hot_mat.emission_enabled = true
+	hot_mat.emission = Color(1.0, 0.24, 0.02)
+	hot_mat.emission_energy_multiplier = 1.4
+	for extra in [metal_mat, cloth_mat, leather_mat, hot_mat]:
 		extra.emission_enabled = true
-		extra.emission = spec["core_color"]
-		extra.emission_energy_multiplier = 0.0
+		if extra != hot_mat:
+			extra.emission = spec["core_color"]
+			extra.emission_energy_multiplier = 0.0
 		_body_mats.append(extra)
 	var core_glow := MeshKit.glow_mat(spec["core_color"], 3.4, 0.4)
 	_core_mat = core_glow
 	var mats := {
 		"stone": body_mat, "dark": trim_mat, "metal": metal_mat,
-		"cloth": cloth_mat, "leather": leather_mat,
+		"cloth": cloth_mat, "leather": leather_mat, "hot": hot_mat,
 		"core": core_glow,
 		"eye": MeshKit.glow_mat(spec["eye_color"], 3.0, 0.4),
 		"glow": MeshKit.glow_mat(spec["core_color"], 2.6, 0.4),
 	}
-	_rig.add_child(parts["Body"])
-	_arm_r = Node3D.new()
-	_arm_r.position = Vector3(-0.74, 1.55, 0)
-	_rig.add_child(_arm_r)
-	_arm_r.add_child(parts["ArmR"])
-	_arm_l = Node3D.new()
-	_arm_l.position = Vector3(0.74, 1.55, 0)
-	_rig.add_child(_arm_l)
-	_arm_l.add_child(parts["ArmL"])
-	for pname in parts:
-		MeshKit.map_materials(parts[pname], mats)
+	var core_found := MeshKit.map_materials(root, mats)
+	_skel = skel
+	_anim = EnemyAnim.attach(root)
+	if _anim == null:
+		_rig.remove_child(root)
+		root.free()
+		_skel = null
+		return false
+	_skeletal = true
+	if core_found != null:
+		EnemyAnim.extract_to_bone(_skel, core_found, "Chest")
 	return true
+
+## Test hooks (v17).
+func is_skeletal() -> bool:
+	return _skeletal
+
+func anim_state() -> String:
+	return _anim.current() if _anim != null else ""
+
+func skeleton_bone_names() -> Array:
+	var out: Array = []
+	if _skel != null:
+		for i in _skel.get_bone_count():
+			out.append(_skel.get_bone_name(i))
+	return out
 
 func _build_fx() -> void:
 	var fx_parent := get_parent()
@@ -724,6 +756,71 @@ func _exit_tree() -> void:
 		if is_instance_valid(n):
 			n.queue_free()
 
+## v17 presentation driver (see Boss._drive_animation): attack /
+## cast clips are impact-synced by their begin hooks and locked;
+## this owns locomotion and priority states.
+func _drive_animation(delta: float) -> void:
+	if _anim == null:
+		return
+	var desired := ""
+	var speed := 1.0
+	match _state:
+		State.DEAD:
+			desired = "death"
+		State.STAGGER:
+			desired = "stagger"
+		State.CHARGE:
+			desired = "charge"
+			speed = 1.2
+		State.CHASE:
+			var moving := Vector2(velocity.x, velocity.z).length() > 0.4
+			if String(spec.get("frame_id", "")) == "float":
+				desired = "hover"
+			elif moving:
+				desired = "walk"
+				speed = float(spec.get("anim_style", {}).get("tempo", 1.0))
+			else:
+				desired = "idle"
+				speed = float(spec.get("anim_style", {}).get("tempo", 1.0))
+		State.IDLE:
+			desired = "hover" if String(spec.get("frame_id", "")) == "float" else "idle"
+	_anim.update(delta, desired, speed)
+	# Secondary motion the clips do not carry: hover bob for the
+	# float frame, cape / orbit sway.
+	if String(spec.get("frame_id", "")) == "float" and _state != State.DEAD:
+		_rig.position.y = 0.16 + 0.06 * sin(Time.get_ticks_msec() * 0.004)
+	elif _state == State.CHASE and Vector2(velocity.x, velocity.z).length() > 0.4:
+		_walk_phase += delta * 10.0
+		_rig.position.y = absf(sin(_walk_phase)) * 0.05
+	else:
+		_rig.position.y = lerpf(_rig.position.y, 0.0, delta * 8.0)
+	if _skel != null:
+		EnemyAnim.apply_amplitude(_skel,
+			float(spec.get("anim_style", {}).get("amp", 1.0)),
+		float(spec.get("anim_style", {}).get("torso_amp", 1.0)))
+		var style: Dictionary = spec.get("anim_style", {})
+		var chest_b := _skel.find_bone("Chest")
+		if chest_b >= 0 and float(style.get("hunch", 0.0)) != 0.0:
+			_skel.set_bone_pose_rotation(chest_b,
+				_skel.get_bone_pose_rotation(chest_b)
+				* Quaternion(Vector3.RIGHT, float(style["hunch"])))
+		for pair2 in [["RightUpperArm", -1.0], ["LeftUpperArm", 1.0]]:
+			var ab := _skel.find_bone(pair2[0])
+			if ab >= 0 and float(style.get("spread", 0.0)) != 0.0:
+				_skel.set_bone_pose_rotation(ab,
+					_skel.get_bone_pose_rotation(ab)
+					* Quaternion(Vector3.BACK, float(style["spread"]) * float(pair2[1])))
+		var cape := _skel.find_bone("Prop_Cape")
+		if cape >= 0:
+			var crest := _skel.get_bone_rest(cape).basis.get_rotation_quaternion()
+			_skel.set_bone_pose_rotation(cape, crest
+				* Quaternion(Vector3.RIGHT, 0.08 * sin(Time.get_ticks_msec() * 0.005)))
+		var orbit := _skel.find_bone("Prop_Orbit")
+		if orbit >= 0:
+			var orest := _skel.get_bone_rest(orbit).basis.get_rotation_quaternion()
+			_skel.set_bone_pose_rotation(orbit, orest
+				* Quaternion(Vector3.UP, Time.get_ticks_msec() * 0.00035))
+
 func _process(delta: float) -> void:
 	_flash = maxf(0.0, _flash - delta * 6.0)
 	# v12: a constant attribute sheen (0.3) keeps the body from
@@ -750,6 +847,9 @@ func _process(delta: float) -> void:
 	if _tele_disc.visible:
 		_tele_mat.emission_energy_multiplier = 1.6 + sin(Time.get_ticks_msec() * 0.02) * 0.7
 	if not _rig:
+		return
+	if _skeletal:
+		_drive_animation(delta)
 		return
 	match _state:
 		State.CHASE:

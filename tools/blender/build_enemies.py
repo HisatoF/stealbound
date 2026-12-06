@@ -813,12 +813,119 @@ def build_imp(core_id):
     export_glb("imp_%s.glb" % core_id, uv_size=1.2)
 
 
+# ------------------------------------------------------------------ knight
+# Road brute (v17): the knight frame finally gets a real model
+# instead of the primitive fallback. A dark-steel knight in the
+# same language as Volt -- horned helm, kite shield, a long sword
+# carried point-down, a tattered cape and the attribute core set
+# into the cuirass. The skeletal converter (build_enemy_skeletal.py)
+# binds it to the standard enemy skeleton; part names here only
+# steer that binding (Weapon* -> Prop_WeaponR, Shield* ->
+# Prop_ShieldL, Cape* -> Prop_Cape).
+def build_knight():
+    reset_scene(1717)
+    stone, dark, metal = mat("Stone"), mat("StoneDark"), mat("Metal")
+    core_m, eye_m, glow_m = mat("Core"), mat("Eye"), mat("Glow")
+    cloth_m, leather_m = mat("Cloth"), mat("Leather")
+
+    body = []
+    for side in (1.0, -1.0):
+        tag = "R" if side > 0 else "L"
+        body.append(box("Cuisse" + tag, (0.19 * side, 0, 0.78), (0.27, 0.30, 0.52),
+                        metal, bevel=0.035))
+        body.append(sphere("Knee" + tag, (0.20 * side, 0.10, 0.52), 0.13, dark, detail=2))
+        body.append(box("Greave" + tag, (0.21 * side, -0.01, 0.28), (0.25, 0.28, 0.46),
+                        metal, bevel=0.03))
+        body.append(box("Sabaton" + tag, (0.21 * side, 0.10, 0.05), (0.24, 0.44, 0.10),
+                        dark, bevel=0.02))
+        body.append(cone("SabatonTip" + tag, (0.21 * side, 0.36, 0.05), 0.09, 0.0, 0.18,
+                         dark, verts=6, rot=(math.radians(90), 0, 0)))
+    body.append(box("Faulds", (0, 0, 1.04), (0.62, 0.42, 0.24), dark, bevel=0.04))
+    body.append(box("FauldLip", (0, 0.16, 0.94), (0.58, 0.10, 0.18), metal,
+                    rot=(math.radians(14), 0, 0), bevel=0.02))
+    body.append(torus("Belt", (0, 0, 1.17), 0.31, 0.035, leather_m, seg=20, seg2=6))
+    body.append(box("Cuirass", (0, 0.02, 1.42), (0.68, 0.44, 0.52), metal, bevel=0.06))
+    body.append(box("CuirassLow", (0, 0.05, 1.22), (0.58, 0.40, 0.20), dark, bevel=0.04))
+    body.append(box("ChestRidge", (0, 0.26, 1.44), (0.10, 0.06, 0.46), dark, bevel=0.015))
+    for side in (1.0, -1.0):
+        body.append(box("Pauldron", (0.46 * side, 0, 1.66), (0.34, 0.40, 0.24),
+                        metal, rot=(0, 0, -0.18 * side), bevel=0.045))
+        body.append(box("PauldronLip", (0.50 * side, 0, 1.54), (0.36, 0.42, 0.09),
+                        dark, rot=(0, 0, -0.18 * side), bevel=0.02))
+        body.append(cone("PauldronSpike", (0.52 * side, -0.05, 1.86), 0.055, 0.0, 0.26,
+                         dark, verts=6, rot=(0, -0.35 * side, 0)))
+    gem = sphere("CoreMesh", (0, 0.27, 1.46), 0.13, core_m, detail=2)
+    set_origin(gem, (0, 0.27, 1.46))
+    body.append(gem)
+    body.append(torus("CoreRing", (0, 0.27, 1.46), 0.15, 0.025, dark,
+                      rot=(math.radians(90), 0, 0), seg=20, seg2=6))
+    body.append(box("CapeMain", (0, -0.30, 1.22), (0.66, 0.05, 1.05), cloth_m,
+                    rot=(math.radians(-5), 0, 0), bevel=0.015))
+    body.append(box("CapeHem", (0, -0.36, 0.72), (0.72, 0.05, 0.22), cloth_m,
+                    rot=(math.radians(-9), 0, 0.04), bevel=0.015))
+    body.append(box("CapeClasp", (0, -0.24, 1.72), (0.52, 0.08, 0.12), dark, bevel=0.02))
+    make_part("Body", (0, 0, 0), body)
+
+    head = []
+    head.append(cyl("Helm", (0, 0, 1.92), 0.20, 0.23, 0.42, metal, verts=12))
+    head.append(box("Visor", (0, 0.18, 1.96), (0.30, 0.08, 0.16), dark, bevel=0.02))
+    head.append(box("EyeSlit", (0, 0.23, 1.98), (0.24, 0.02, 0.035), eye_m, bevel=0.004))
+    head.append(box("HelmRidge", (0, -0.02, 2.16), (0.07, 0.34, 0.10), dark, bevel=0.015))
+    for side in (1.0, -1.0):
+        head.append(cone("Horn", (0.24 * side, -0.04, 2.08), 0.055, 0.0, 0.42, dark,
+                         verts=7, rot=(0, -0.85 * side, 0)))
+        head.append(box("CheekGuard", (0.19 * side, 0.08, 1.80), (0.08, 0.24, 0.24),
+                        metal, bevel=0.02))
+    head.append(cyl("Gorget", (0, 0, 1.72), 0.24, 0.28, 0.12, dark, verts=12))
+    make_part("Head", (0, 0, 1.84), head)
+
+    def arm(side, weapon):
+        parts = []
+        x = 0.58 * side
+        parts.append(cyl("UpperArm", (x, 0, 1.40), 0.13, 0.15, 0.44, metal, verts=10))
+        parts.append(sphere("ElbowCop", (x + 0.03 * side, -0.04, 1.17), 0.11, dark, detail=2))
+        parts.append(cyl("Forearm", (x + 0.04 * side, 0, 0.96), 0.115, 0.13, 0.42,
+                         metal, verts=10))
+        parts.append(box("Gauntlet", (x + 0.05 * side, 0.01, 0.72), (0.17, 0.19, 0.20),
+                         dark, bevel=0.03))
+        if weapon:
+            hx = x + 0.05
+            parts.append(cyl("WeaponGrip", (hx, 0.02, 0.72), 0.032, 0.032, 0.26,
+                             leather_m, verts=8))
+            parts.append(box("WeaponGuard", (hx, 0.02, 0.58), (0.30, 0.05, 0.045),
+                             metal, bevel=0.01))
+            parts.append(box("WeaponBlade", (hx, 0.02, 0.16), (0.055, 0.018, 0.82),
+                             metal, bevel=0.006))
+            parts.append(box("WeaponInlay", (hx, 0.035, 0.18), (0.018, 0.008, 0.62),
+                             glow_m, bevel=0.003))
+            parts.append(cone("WeaponTip", (hx, 0.02, -0.30), 0.045, 0.0, 0.14, metal,
+                              verts=4, rot=(math.radians(180), 0, 0)))
+            parts.append(sphere("WeaponPommel", (hx, 0.02, 0.88), 0.05, glow_m, detail=1))
+        else:
+            sx = x - 0.16
+            parts.append(box("Shield", (sx, 0.02, 0.98), (0.07, 0.52, 0.86), metal,
+                             rot=(0, 0, 0.06), bevel=0.03))
+            parts.append(box("ShieldInner", (sx - 0.045, 0.02, 0.98), (0.04, 0.42, 0.72),
+                             dark, rot=(0, 0, 0.06), bevel=0.02))
+            parts.append(cone("ShieldSpike", (sx - 0.10, 0.02, 0.98), 0.07, 0.0, 0.18,
+                              dark, verts=6, rot=(0, math.radians(-90), 0)))
+            parts.append(sphere("ShieldGem", (sx - 0.06, 0.02, 1.22), 0.055, glow_m, detail=1))
+            parts.append(box("ShieldTrim", (sx - 0.05, 0.02, 0.70), (0.03, 0.40, 0.06),
+                             glow_m, bevel=0.008))
+        return parts
+
+    make_part("ArmR", (0.58, 0, 1.62), arm(1.0, True))
+    make_part("ArmL", (-0.58, 0, 1.62), arm(-1.0, False))
+    export_glb("knight.glb", uv_size=1.2)
+
+
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     build_ignis(elite=False)
     build_ignis(elite=True)
     build_volt()
     build_gravia()
+    build_knight()
     for core_id in ("flame", "lightning", "none", "gravity"):
         build_imp(core_id)
     print("ALL DONE ->", OUT_DIR)

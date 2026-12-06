@@ -91,6 +91,9 @@ var _debug_special_t := 0.0
 var _debug_stealfx := false  ## ?stealfx=1: loop the steal stream for screenshots
 var _debug_stealfx_t := 0.0
 var _debug_closeup := false  ## ?closeup=1: park the camera on the hero
+var _debug_anim := ""  ## ?anim=<slot>: loop an enemy clip (v17 screenshots)
+var _debug_anim_t := 0.0
+var _debug_mob: Mob  ## ?mob=<frame>_<core>_<pattern>: stage one mob
 var _skill_light: OmniLight3D
 var _burst_sparks: GPUParticles3D
 var _burst_dust: GPUParticles3D
@@ -250,6 +253,17 @@ func _apply_debug_params() -> void:
 		_debug_stealfx = true
 	if qs.contains("closeup=1"):
 		_debug_closeup = true
+	if qs.contains("anim="):
+		_debug_anim = String(qs.split("anim=")[1].split("&")[0])
+	if qs.contains("mob=") and phase == Phase.BATTLE:
+		var mtok := String(qs.split("mob=")[1].split("&")[0]).split("_")
+		if mtok.size() == 3:
+			_debug_mob = Mob.new()
+			_debug_mob.spec = EnemyData.mob_spec(mtok[0], mtok[1], mtok[2])
+			_debug_mob.position = player.global_position + Vector3(1.5, 0.1, -4.5)
+			add_child(_debug_mob)
+			_mobs.append(_debug_mob)
+			_debug_mob.activate(player)
 	if qs.contains("guide=1"):
 		# v11 screenshot loop: damage numbers of every kind, a
 		# near-break part gauge and a pinned telegraph timing ring.
@@ -626,6 +640,17 @@ func _process(delta: float) -> void:
 		if _debug_special_t > 2.6 and boss.motion_state() in ["walk", "idle"]:
 			_debug_special_t = 0.0
 			_debug_run_special()
+	if _debug_anim != "" and phase == Phase.BATTLE:
+		_debug_anim_t += delta
+		if _debug_anim_t > 1.8:
+			_debug_anim_t = 0.0
+			player.hp = player.max_hp
+			var anim: EnemyAnim = _debug_mob._anim if _debug_mob else (boss._anim if boss else null)
+			if anim != null:
+				if EnemyAnim.IMPACT.has(_debug_anim):
+					anim.play_impact(_debug_anim, 0.9)
+				else:
+					anim.play_timed(_debug_anim, 1.5)
 	if _debug_stealfx and phase == Phase.BATTLE and boss:
 		_debug_stealfx_t += delta
 		if _debug_stealfx_t > 1.6:

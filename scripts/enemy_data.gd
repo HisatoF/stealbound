@@ -382,9 +382,56 @@ static func compose(frame_id: String, core_id: String, pattern_id: String, rank:
 		"conditions": conditions,
 		"enrage_banner": enrage_banner,
 		"note": note,
-		"model_id": model_id,
+		"model_id": model_id if model_id != "" else frame_model(frame_id, core_id),
+		"model_scale": frame_model_scale(frame_id, true),
+		"anim_style": anim_style(frame_id, core_id),
 	}
 	return spec
+
+## v17: every frame has a skeletal shell on the standard enemy
+## skeleton (EnemyAnim), so any frame x core x pattern combination
+## the factory composes is posed by the shared clip library --
+## no combination falls back to primitives. Bosses keep their
+## handcrafted shells; generic combinations reuse the frame's.
+static func frame_model(frame_id: String, core_id: String) -> String:
+	match frame_id:
+		"imp":
+			return "imp_" + core_id
+		"knight":
+			return "knight"
+		"float":
+			return "gravia"
+		_:
+			return "ignis"
+
+## Per-frame presentation style on the shared clips (v17): the
+## same clip must not read as mass-produced -- locomotion tempo,
+## posture hunch and arm spread differ by frame, so a colossus
+## lumbers, a knight marches, an imp scampers and the float frame
+## drifts, while attack impacts stay locked to gameplay timing.
+static func anim_style(frame_id: String, _core_id: String) -> Dictionary:
+	match frame_id:
+		"knight":
+			return {"tempo": 0.95, "hunch": 0.08, "spread": 0.10, "amp": 0.90, "torso_amp": 0.60}
+		"imp":
+			return {"tempo": 1.30, "hunch": 0.18, "spread": 0.30, "amp": 1.0, "torso_amp": 0.85}
+		"float":
+			return {"tempo": 0.85, "hunch": 0.05, "spread": 0.26, "amp": 0.80, "torso_amp": 0.35}
+		_:
+			return {"tempo": 0.72, "hunch": 0.12, "spread": 0.18, "amp": 0.75, "torso_amp": 0.18}
+
+## Shell height compensation: the knight / imp shells are authored
+## near human size, the colossus / float shells at boss size.
+static func frame_model_scale(frame_id: String, boss: bool) -> float:
+	match frame_id:
+		"knight":
+			return 1.7 if boss else 1.0
+		"imp":
+			return 1.45 if boss else 1.0
+		"float":
+			return 1.0 if boss else 0.5
+		_:
+			return 1.0 if boss else 0.55
 
 static func enemy_spec(enemy_id: String) -> Dictionary:
 	var spec := _enemy_spec_raw(enemy_id)
@@ -553,7 +600,9 @@ static func mob_spec(frame_id: String, core_id: String, pattern_id: String) -> D
 		"charge_damage": p["charge_damage"], "charge_speed": p["charge_speed"],
 		"charge_cooldown": p["charge_cooldown"],
 		"skill_id": "",  # future expansion: mob steal skills
-		"model_id": ("imp_" + core_id) if frame_id == "imp" else "",
+		"model_id": frame_model(frame_id, core_id),
+		"model_scale": frame_model_scale(frame_id, false),
+		"anim_style": anim_style(frame_id, core_id),
 	}
 
 ## Encounters per boss stage: 2 short waves of part-built mobs whose

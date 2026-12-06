@@ -1521,6 +1521,153 @@ func _run() -> void:
 	main39.queue_free()
 	await _wait_frames(3)
 
+	# --- Test 40: v17 enemy skeleton standardisation ---------------------
+	# One standard skeleton + one shared in-place clip library for
+	# every enemy; gameplay timings and steal conditions unchanged
+	# (the whole suite above is the condition contract).
+	var lib40 := EnemyAnim.library()
+	_check(lib40 != null, "v17: shared enemy animation library loads")
+	var clips_ok := lib40 != null
+	var in_place := true
+	if lib40 != null:
+		for clip in EnemyAnim.CLIPS:
+			if not lib40.has_animation(clip):
+				clips_ok = false
+			else:
+				var a40 := lib40.get_animation(clip)
+				for t in a40.get_track_count():
+					if a40.track_get_type(t) == Animation.TYPE_POSITION_3D:
+						in_place = false
+	_check(clips_ok, "v17: every clip slot exists in the shared library")
+	_check(in_place, "v17: clips are in-place (no translation tracks)")
+	_check(EnemyAnim.mixamo_to_standard("mixamorig:LeftArm") == "LeftUpperArm",
+		"v17: Mixamo LeftArm maps to LeftUpperArm")
+	_check(EnemyAnim.mixamo_to_standard("mixamorig:RightUpLeg") == "RightUpperLeg",
+		"v17: Mixamo RightUpLeg maps to RightUpperLeg")
+	_check(EnemyAnim.mixamo_to_standard("mixamorig:Spine2") == "Chest",
+		"v17: Mixamo Spine2 maps to Chest")
+	var bmap40 := EnemyAnim.make_bone_map()
+	_check(bmap40.get_skeleton_bone_name("Hips") == "Hips"
+		and bmap40.get_skeleton_bone_name("LeftUpperArm") == "LeftUpperArm",
+		"v17: BoneMap covers the humanoid profile names")
+	for frame40 in ["colossus", "knight", "imp", "float"]:
+		_check(EnemyData.frame_model(frame40, "flame") != "",
+			"v17: frame %s has a skeletal shell" % frame40)
+	var main40 := await _fresh_main()
+	main40.debug_start_battle("ignis")
+	main40.start_battle()
+	await _wait_frames(5)
+	_check(main40.boss.is_skeletal(), "v17: ignis is skeletal")
+	var bones40: Array = main40.boss.skeleton_bone_names()
+	bones40.sort()
+	var want40: Array = EnemyAnim.BONES.duplicate()
+	want40.sort()
+	_check(bones40 == want40, "v17: ignis carries exactly the standard bones")
+	var sk40: Skeleton3D = main40.boss._skel
+	_check(sk40.get_bone_name(sk40.get_bone_parent(sk40.find_bone("Chest"))) == "Spine",
+		"v17: Chest hangs under Spine")
+	_check(sk40.get_bone_name(sk40.get_bone_parent(sk40.find_bone("RightLowerArm"))) == "RightUpperArm",
+		"v17: LowerArm hangs under UpperArm (elbow split)")
+	_check(sk40.get_bone_name(sk40.get_bone_parent(sk40.find_bone("Prop_WeaponR"))) == "RightHand",
+		"v17: weapon prop bone hangs under RightHand")
+	# Cast clip starts with the telegraph; impact-synced by design.
+	main40.boss._skill_timer = 99999.0
+	main40.player.global_position = main40.boss.global_position + Vector3(6, 0.1, 0)
+	main40.boss._begin_telegraph()
+	_check(main40.boss.anim_state() == "cast", "v17: telegraph plays the cast clip")
+	main40.boss._fire_skill()
+	# Melee clip + part core riding the arm bone.
+	main40.player.global_position = main40.boss.global_position + Vector3(2.5, 0.1, 0)
+	var part_before: Vector3 = main40.boss.part_positions()["arm_r"]
+	main40.boss._melee_kinds = ["slam"]
+	main40.boss._melee_chain_left = 1
+	main40.boss._begin_melee_windup(0.5)
+	_check(main40.boss.anim_state() in ["slam", "slam_l"],
+		"v17: melee windup plays the slam clip")
+	await _wait_frames(18)
+	var part_after: Vector3 = main40.boss.part_positions()["arm_r"]
+	_check(part_before.distance_to(part_after) > 0.15,
+		"v17: arm part core follows the arm bone (moved %.2f)" % part_before.distance_to(part_after))
+	# Core shutters still hinge open on exposure.
+	var cover_rot0: float = main40.boss._cover_r.rotation.y
+	main40.boss.set_core_exposed(true)
+	await _wait_frames(40)
+	_check(absf(main40.boss._cover_r.rotation.y - cover_rot0) > 0.3,
+		"v17: core shutters swing open on the skeletal shell")
+	# Enrage roar (presentation only; stats flip as before).
+	main40.boss.hp = main40.boss.max_hp
+	main40.boss.enraged = false
+	main40.boss._was_enraged = false
+	main40.boss._state = Boss.State.CHASE
+	main40.boss.take_damage(main40.boss.max_hp * 0.55)
+	var roar_seen := false
+	for i in 30:
+		await _wait_frames(1)
+		if main40.boss.anim_state() == "roar":
+			roar_seen = true
+			break
+	_check(roar_seen, "v17: enrage plays the roar clip")
+	main40.queue_free()
+	await _wait_frames(3)
+	# Gravia: hover idle, down, get-up.
+	var main41 := await _fresh_main()
+	main41.debug_start_battle("gravia")
+	main41.start_battle()
+	await _wait_frames(5)
+	_check(main41.boss.is_skeletal(), "v17: gravia is skeletal")
+	_check(main41.boss.anim_state() in ["hover", "walk", "idle"],
+		"v17: gravia hovers on the shared library")
+	main41.boss._enter_downed()
+	await _wait_frames(3)
+	_check(main41.boss.anim_state() == "down", "v17: toppled gravia plays down")
+	main41.boss._downed_timer = 0.01
+	var getup_seen := false
+	for i in 40:
+		await _wait_frames(1)
+		if main41.boss.anim_state() == "getup":
+			getup_seen = true
+			break
+	_check(getup_seen, "v17: gravia gets up with the getup clip")
+	# Mobs: knight (new shell), imp caster, colossus/float frames.
+	var knight40 := Mob.new()
+	knight40.spec = EnemyData.mob_spec("knight", "lightning", "chase")
+	knight40.position = Vector3(3, 0.1, 0)
+	main41.add_child(knight40)
+	await _wait_frames(3)
+	_check(knight40.is_skeletal(), "v17: knight mob has a skeletal shell (no primitives)")
+	var kbones: Array = knight40.skeleton_bone_names()
+	kbones.sort()
+	_check(kbones == want40, "v17: knight mob carries the standard bones")
+	knight40.activate(main41.player)
+	knight40.global_position = main41.player.global_position + Vector3(1.5, 0.1, 0)
+	knight40._face_target()
+	knight40._begin_melee("bash")
+	_check(knight40.anim_state() == "bash", "v17: knight shield bash plays bash")
+	knight40._strike()
+	_check(knight40.anim_state() == "thrust", "v17: bash chains into the thrust clip")
+	var caster40 := Mob.new()
+	caster40.spec = EnemyData.mob_spec("imp", "flame", "cast")
+	caster40.position = Vector3(-3, 0.1, 0)
+	main41.add_child(caster40)
+	await _wait_frames(3)
+	_check(caster40.is_skeletal(), "v17: imp caster is skeletal")
+	caster40.activate(main41.player)
+	caster40._begin_cast()
+	_check(caster40.anim_state() == "cast", "v17: imp cast plays the cast clip")
+	caster40.take_damage(99999.0)
+	_check(caster40.anim_state() == "death", "v17: mob death plays the death clip")
+	for frame41 in ["colossus", "float"]:
+		var brute40 := Mob.new()
+		brute40.spec = EnemyData.mob_spec(frame41, "gravity", "chase")
+		brute40.position = Vector3(0, 0.1, 5)
+		main41.add_child(brute40)
+		await _wait_frames(3)
+		_check(brute40.is_skeletal(), "v17: %s-frame mob is skeletal" % frame41)
+		brute40.queue_free()
+		await _wait_frames(2)
+	main41.queue_free()
+	await _wait_frames(3)
+
 	print("RESULT: passes=%d failures=%d" % [_passes, _failures])
 	get_tree().quit(1 if _failures > 0 else 0)
 

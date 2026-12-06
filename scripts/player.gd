@@ -988,7 +988,10 @@ func _apply_combo_hit(st: int) -> void:
 					part_hit = pid
 					part_dist = pv.length()
 					part_pos = pp
-		if part_hit != "" and (not in_body or part_dist < to.length()):
+		# Margin: skeletal arms swing the part core forward, so a
+		# frontal body attack must not be stolen by the part; the
+		# part wins only when the player clearly stands at it.
+		if part_hit != "" and (not in_body or part_dist < to.length() - 0.55):
 			node.set_hit_context(airborne)
 			node.damage_part(part_hit, dmg)
 			emit_signal("damage_dealt", dmg, part_pos + Vector3(0, 0.55, 0), "part", node)

@@ -1077,6 +1077,111 @@ Quaternius／Vefects）の統合。第1段＝空、第2段＝スケルタル
   商用利用可・再配布不可。PC 版ビルド内にのみ同梱し、
   リポジトリには含めない）
 
+## 第17イテレーション（2026-12-06）— 敵の骨格・アニメーション標準化
+
+ユーザー指示「敵もmixamoなどから無料で使えるアセットを持ってきて、ボーンを入れて
+標準化＆アニメーション適用できるようにしてほしい」への対応。ボスを汎用低ポリモデルへ
+置換して企画書の個性（イグニスの炉口・赤熱装甲・煙突、ヴォルトの雷槍・電弧・盾、
+グラヴィアの浮遊ローブ、各胸コアとシャッター）を消すのではなく、既存のダーク
+ファンタジー外殻を標準骨格へ剛体バインドし、共有クリップで駆動する形にした。
+道中がアリーナ型である問題の是正は今回の範囲外で、次回へ残す。
+
+### 標準骨格（全敵共通、30骨）
+
+階層・骨名・レスト方向は全敵で同一（体格比のみ敵ごと）。骨名はGodot
+`SkeletonProfileHumanoid` と同一で、`EnemyAnim.make_bone_map()` がBoneMapを返す。
+
+```
+Root > Hips > Spine > Chest > Neck > Head
+Chest > Left/RightShoulder > Left/RightUpperArm > Left/RightLowerArm > Left/RightHand
+Hips > Left/RightUpperLeg > Left/RightLowerLeg > Left/RightFoot > Left/RightToes
+追加骨: Prop_Base(Root) / Prop_Robe(Hips) / Prop_Cape・Prop_Orbit・
+        Prop_CoreCoverL/R(Chest) / Prop_WeaponR(RightHand) / Prop_ShieldL(LeftLowerArm)
+```
+
+Mixamo対応（`EnemyAnim.mixamo_to_standard()` と `docs/mixamo-import.md` に表）:
+`mixamorig:Hips→Hips`、`Spine→Spine`、`Spine2→Chest`、`LeftArm→LeftUpperArm`、
+`LeftForeArm→LeftLowerArm`、`LeftUpLeg→LeftUpperLeg`、`LeftLeg→LeftLowerLeg`、
+`LeftToeBase→LeftToes` など。
+
+### 対象敵と外殻
+
+- Ignis／Ignis elite（紅蓮）／Volt／Gravia：既存Blender外殻を骨格化。炉口・煙突・
+  赤熱装甲、雷槍・盾・電弧エミッタ、浮遊ローブ・軌道岩、胸コアとシャッター
+  （骨アタッチメント化し開閉・発光・破壊演出は維持）、部位コア（腕・槍先、骨追従）を保持。
+- imp各属性（炎／雷／重力／無）：既存外殻を骨格化。
+- knight mob：従来プリミティブ表示だったため、暗色鋼の騎士外殻を新規造形
+  （角兜・胸コア・片手剣・凧盾・ぼろマント、4,608 tris）し骨格化。
+- colossus／floatフレームの雑魚も工場（`EnemyData.frame_model`）で同じ標準骨格の
+  外殻へ載る。現在スポーンする敵にプリミティブのみの個体は残っていない
+  （モデル読込失敗時のプリミティブ・フォールバック自体は維持）。
+
+生成は `tools/blender/build_enemy_skeletal.py`（部位モデルを再生成し、装甲片単位の
+剛体バインドで腕は肘・脚は膝で曲がるよう割り当て、同一骨×材質は統合）。
+
+### 共有アニメーションライブラリ（`models/enemy_anims.glb`、25クリップ）
+
+`idle / hover / walk / run / slash / slash_l / sweep / sweep_l / thrust / slam /
+slam_l / double_slam / bash / shove / cast / throw / charge_windup / charge /
+leap / hit / stagger / down / getup / roar / death`
+
+- 出所：第16で導入済みの **Explosive LLC「RPG Animations GLB FREE」（MIT）** と
+  **Quaternius「Universal Animation Library」（CC0）** のクリップを、主人公モデル
+  経由で標準骨格へワールド空間リターゲットしたもの（回転トラックのみ＝
+  in-place化され、ルートモーションは構造的に除去）。CC0でもクレジットは残す。
+- 駆動は `scripts/enemy_anim.gd`（EnemyAnim）＋AnimationPlayer。攻撃・詠唱・
+  突進・跳躍は「衝撃時刻が既存の予備動作終了（発火時刻）に一致する」よう
+  再生速度で同期し、予備動作時間・照準固定・当たり判定・奪取条件は不変。
+  テレグラフ／タイミングリングの正直さも従来どおり。
+- コードポーズは補助のみ：コアシャッター開閉、破壊腕の垂れ、雷槍破損の
+  垂れ・縮小、浮遊の上下、マント／軌道岩の二次運動、フレーム別の姿勢
+  （前傾・腕の開き）と移動テンポ（巨像は鈍重、小鬼は小刻み）で量産感を抑える。
+- 被弾／よろけ／転倒／起き上がり／激昂（roar）／死亡もクリップ化。死亡は
+  クリップで倒れてから沈む（従来の全体回転はフォールバック時のみ）。
+
+### CC0候補の検討結果（モデル／部位）
+
+- **KayKit Skeletons（無料枠、CC0）／KayKit Character Animations（CC0）**：
+  公式配布元とCC0ライセンス文は確認したが、取得した内容が実行リスク検査で
+  ブロックされ、取り込み・加工が禁止されたため**未適用**。無理に迂回していない。
+- **Quaternius Ultimate Monsters（CC0）**：公式パックページで50体・FBX/OBJ/
+  Blend/glTFを確認。明るく様式化されたモンスター外殻は、暗い石／金属PBRと
+  属性発光の現行ボス外殻と並ぶと浮くため、ボスへの直接適用は見送り。
+  雑魚についても、再質感化なしの投入は世界観を壊すと判断し未適用。
+- **Darkplates Dark Fantasy系**：無料でもCC0ではなく再共有不可の独自
+  ライセンス（AI生成・巨大容量）のため対象外。出所不明のAllFree3D/Meshy系も不使用。
+- 結果として今回の新規外殻は自作knightのみで、外部素材は既存導入済みの
+  MIT/CC0アニメーションの敵への展開が中心。CC0モデルの実適用は未達であり、
+  次回以降に安全な取得経路が確保できた時点で再評価する。
+
+### Mixamo将来取り込み口（実素材は未取得）
+
+MixamoはAdobe IDが必要で、生ファイルの再配布は不可のため、公開リポジトリ／
+Webミラーへは一切入れていない（アカウント作成・ログイン・無許可ミラー利用なし）。
+代わりに取り込み口を実装した：
+
+- `assets/mixamo_incoming/`：gitignore済みローカル投入フォルダ（変換後も同配下）。
+  書き出しプリセットでも除外。
+- `tools/blender/import_mixamo.py`：FBX/glTF/GLBを標準骨名へ変換し、Spine1の
+  動きをChestへ折り込み、Hips水平移動（ルートモーション）を除去して
+  スロット名のGLBを出力。出力先ガード付き。
+- `tools/blender/make_mixamo_fixture.py`：実Mixamoデータではない自作の
+  Mixamo命名フィクスチャで変換を検証（標準22骨化、水平1.5m除去、
+  Spine1捻りのChest統合を確認）。
+- 手順・対応表・スロット一覧・ライセンス注意は `docs/mixamo-import.md`。
+
+### 検証
+
+- ロジックテスト：**414/414**（骨名／階層、クリップ存在とin-place性、
+  状態遷移、部位コアの骨追従、シャッター開閉、Mixamo命名変換、奪取条件不変）。
+- 画面確認：ヘッドレスChromiumで各ボスと雑魚の攻撃／詠唱／死亡等を撮影
+  （`docs/v17-*.png`）、コンソールエラー0。
+- Webミラー：pck **26,839,524 bytes**、SHA-256 `26725c188860c721a84fc737e73b076d0cc68c49361f2716529ace9063b32829`（配信済みをダウンロードして照合）。
+- Windowsダウンロード版は指示がないため準備していない。
+- 未確認：実機での手触り・視認性・クリップの重さの最終判断、実Mixamo素材の
+  取り込み、PC（Forward+）での見た目。商用クオリティ基準の自己評価と不足は
+  完了報告に明記する。
+
 ## 検証結果（2026-12-04、このVMで実施）
 
 - プロジェクトのインポートとヘッドレス起動: エラーなし（終了時のダミーレンダラ警告のみ、実害なし）
@@ -1125,6 +1230,7 @@ scripts/
   enemy_data.gd        敵の部品データと工場（素体×核×パターン×ランク）
   boss.gd              ボス全般：スペック駆動（追跡・近接・範囲スキル・突進・コア露出）
   mob.gd               道中の雑魚：スペック駆動（追跡／詠唱／突進）
+  enemy_anim.gd        敵の標準骨格・共有クリップ駆動・Mixamo対応表（第17〜）
   rubble.gd            グラヴィアの瓦礫（飛行→攻撃で弾き返し→着弾で爆発）
   hud.gd               HUD全部＋タッチ操作（仮想スティック/ボタン）
   damage_numbers.gd    浮動ダメージ数字のプール（種別色で判定を運ぶ、第11〜）
@@ -1163,8 +1269,8 @@ assets/
   （掛け合わせ量産・ランクII・バリエーション2種目・スキルスロットは STEP3 で実装済み。
   分岐制ラン・周回結果・図鑑の永続記録は STEP4 で実装済み。
   効果音は第2イテレーションでコード合成により実装済み。）
-- 敵・主人公ともBlenderモデル化済み（第8イテレーション）。モーションは
-  リグ＋コード駆動のまま。ポリゴン数とテクスチャ予算は第8イテレーションで
+- 敵・主人公ともBlenderモデル化済み。敵は第17で標準骨格＋共有クリップ化、
+  主人公は第16で骨格化済み。ポリゴン数とテクスチャ予算は第8イテレーションで
   PC（Forward+）前提に引き上げたが、Steam本番の要求水準（グラフィック
   スペック提案は開発スペースで検討中）とは別枠。
 - PCビルド（Windows／Forward+）は第8イテレーションで書き出し済み

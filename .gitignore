@@ -20,3 +20,12 @@ __pycache__/
 # them through existence-guarded paths and the game runs
 # identically without them.
 Vefects/
+
+# Mixamo (v17 intake, local only): raw downloads AND converted GLBs
+# must never enter this public repository or the Web mirror -- the
+# Mixamo terms allow embedding assets in a game but not
+# redistributing the files. Everything dropped into
+# assets/mixamo_incoming/ stays on this machine; only the empty
+# placeholder is tracked. See docs/mixamo-import.md.
+assets/mixamo_incoming/*
+!assets/mixamo_incoming/.gitkeep
