@@ -43,7 +43,7 @@ static func _cone(parent: Node, top_r: float, bottom_r: float, height: float,
 	cm.top_radius = top_r
 	cm.bottom_radius = bottom_r
 	cm.height = height
-	cm.radial_segments = 10
+	cm.radial_segments = 24
 	mi.mesh = cm
 	mi.material_override = mat
 	mi.position = pos
@@ -58,8 +58,8 @@ static func _ring(parent: Node, radius: float, tube: float, pos: Vector3,
 	var tm := TorusMesh.new()
 	tm.inner_radius = maxf(0.01, radius - tube)
 	tm.outer_radius = radius + tube
-	tm.rings = 40
-	tm.ring_segments = 6
+	tm.rings = 64
+	tm.ring_segments = 12
 	mi.mesh = tm
 	mi.material_override = mat
 	mi.position = pos
@@ -73,8 +73,8 @@ static func _orb(parent: Node, radius: float, pos: Vector3, mat: Material) -> Me
 	var sm := SphereMesh.new()
 	sm.radius = radius
 	sm.height = radius * 2.0
-	sm.radial_segments = 16
-	sm.rings = 8
+	sm.radial_segments = 32
+	sm.rings = 16
 	mi.mesh = sm
 	mi.material_override = mat
 	mi.position = pos
@@ -118,6 +118,18 @@ static func hero_back(parent: Node3D) -> Node3D:
 	_ring(root, 0.19, 0.028, Vector3(0, 1.34, 0.30), cyan,
 		Vector3(PI * 0.5, 0, 0))
 	_box(root, Vector3(0.055, 0.52, 0.035), Vector3(0, 1.34, 0.31), cyan)
+	# v22 density step toward the stylised mid-density band: layered
+	# mantle plates, hood ribs and cape slats (not low-poly, not
+	# realistic -- thick painted shapes with moonlit rims).
+	for i in 5:
+		var y := 1.58 - float(i) * 0.17
+		_box(root, Vector3(0.66 - float(i) * 0.05, 0.07, 0.06), Vector3(0, y, 0.34 + float(i) * 0.035), metal, Vector3(0.28, 0, 0))
+	for side in [-1.0, 1.0]:
+		for i in 4:
+			_box(root, Vector3(0.05, 0.62, 0.04), Vector3((0.14 + float(i) * 0.09) * side, 0.72, 0.43), dark, Vector3(0.30, 0, 0.10 * side))
+			_cone(root, 0.03, 0.09, 0.34, Vector3(0.52 * side, 1.66 - float(i) * 0.05, 0.10), metal, Vector3(0, 0, 0.9 * side))
+	for i in 3:
+		_ring(root, 0.34 - float(i) * 0.07, 0.022, Vector3(0, 1.78 + float(i) * 0.09, 0.10), cloth, Vector3(PI * 0.5, 0, 0))
 	_orb(root, 0.055, Vector3(0, 1.34, 0.33), cyan)
 	return root
 
@@ -145,6 +157,21 @@ static func boss_signature(parent: Node3D, base_id: String, accent: Color) -> No
 				Vector3(PI * 0.5, 0, 0))
 			_orb(root, 0.16, Vector3(-1.05, 1.95, -0.70), glow)
 			_box(root, Vector3(0.10, 1.15, 0.08), Vector3(-1.05, 1.95, -0.68), glow)
+		"sovereign":
+			# The usurper: robe cone + a crown ring of three stolen
+			# attribute cores (fire / lightning / gravity) orbiting the
+			# chest -- every colour he has taken, worn at once.
+			_cone(root, 0.55, 1.45, 2.1, Vector3(0, 1.05, 0.05), _cloth())
+			_cone(root, 0.02, 0.52, 1.5, Vector3(0.10, 3.62, 0.05), dark, Vector3(0.10, 0, -0.22))
+			_ring(root, 1.55, 0.04, Vector3(0, 2.05, 0), metal, Vector3(PI * 0.46, 0, 0.3))
+			_ring(root, 1.75, 0.03, Vector3(0, 1.55, 0), glow, Vector3(PI * 0.58, 0, -0.3))
+			var cols := [Color(1.0, 0.45, 0.1), Color(0.45, 0.9, 1.0), Color(0.8, 0.45, 1.0)]
+			for i in 3:
+				var a := TAU * float(i) / 3.0
+				_orb(root, 0.20, Vector3(cos(a) * 1.55, 2.05 + sin(a) * 0.45, sin(a) * 0.85), MeshKit.glow_mat(cols[i], 2.6, 0.35))
+			for i in 6:
+				var a2 := TAU * float(i) / 6.0
+				_cone(root, 0.02, 0.10, 0.55, Vector3(cos(a2) * 0.42, 3.30, sin(a2) * 0.42), metal, Vector3(sin(a2) * 0.35, 0, -cos(a2) * 0.35))
 		"gravia":
 			# Floating witch: a wide robe cone, a tall bent hat and two
 			# tilted orbit rings. No legs in the silhouette at all.
@@ -206,6 +233,14 @@ static func boss_signature(parent: Node3D, base_id: String, accent: Color) -> No
 				var x := -0.36 + 0.18 * float(i)
 				_box(root, Vector3(0.07, 0.62, 0.05), Vector3(x, 1.28, -0.86),
 					dark)
+			# v22 density step: layered furnace plates, chimney ribs
+			# and shoulder slats toward the mid-density band.
+			for i in 4:
+				_box(root, Vector3(1.55 - float(i) * 0.16, 0.16, 0.10), Vector3(0, 2.35 - float(i) * 0.34, -0.72), metal, Vector3(0.10, 0, 0))
+			for side in [-1.0, 1.0]:
+				for i in 4:
+					_ring(root, 0.30, 0.035, Vector3(0.76 * side, 2.95 + float(i) * 0.30, 0.44), metal, Vector3(PI * 0.5, 0, 0))
+					_box(root, Vector3(0.10, 0.55, 0.62), Vector3((1.05 + float(i) * 0.16) * side, 2.45, 0.05), dark, Vector3(0, 0, 0.14 * side))
 	return root
 
 ## Road mobs: frame first, core second. Knight = plume + shield

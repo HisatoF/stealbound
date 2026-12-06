@@ -42,17 +42,17 @@ const SKILL_COOLDOWN := 1.1
 ## lightning = much faster, shorter cooldown, hits everything passed.
 const SKILL_SPECS := {
 	"flame_dash": {"kind": "dash", "speed": 21.0, "time": 0.30, "damage": 26.0, "cooldown": 1.1,
-		"color": Color(1.0, 0.45, 0.1), "trail": "fire", "multi": false},
+		"color": Color(1.0, 0.45, 0.1), "trail": "fire", "multi": false, "element": "fire"},
 	"flame_dash_2": {"kind": "dash", "speed": 21.0, "time": 0.30, "damage": 26.0, "cooldown": 1.1,
-		"color": Color(1.0, 0.55, 0.15), "trail": "fire_zone", "multi": false},
+		"color": Color(1.0, 0.55, 0.15), "trail": "fire_zone", "multi": false, "element": "fire"},
 	"lightning_dash": {"kind": "dash", "speed": 36.0, "time": 0.17, "damage": 20.0, "cooldown": 0.65,
-		"color": Color(0.45, 0.9, 1.0), "trail": "spark", "multi": true},
+		"color": Color(0.45, 0.9, 1.0), "trail": "spark", "multi": true, "element": "lightning"},
 	# Gravity skills are NOT dashes: the player stays put and looses
 	# an orb that drags enemies in, then bursts and throws them back.
 	"gravity_orb": {"kind": "orb", "speed": 13.0, "time": 1.1, "damage": 30.0, "cooldown": 1.6,
-		"color": Color(0.74, 0.36, 1.0), "radius": 3.2, "pull": 5.5},
+		"color": Color(0.74, 0.36, 1.0), "radius": 3.2, "pull": 5.5, "element": "gravity"},
 	"gravity_orb_2": {"kind": "orb", "speed": 14.0, "time": 1.35, "damage": 42.0, "cooldown": 1.5,
-		"color": Color(0.86, 0.48, 1.0), "radius": 3.9, "pull": 7.5},
+		"color": Color(0.86, 0.48, 1.0), "radius": 3.9, "pull": 7.5, "element": "gravity"},
 	# STEP5 skills. "element" drives the brand synergy (proposal
 	# ch.08): 刻印フレア brands what it touches; lightning-element
 	# skills detonate brands for bonus damage.
@@ -80,6 +80,11 @@ const SKILL_SPECS := {
 		"color": Color(0.55, 0.92, 1.0), "element": "lightning"},
 	"thunder_chain": {"kind": "judgment", "damage": 28.0, "cooldown": 1.7,
 		"color": Color(0.50, 0.90, 1.0), "element": "lightning"},
+	# v22 sovereign steals: a ward and a stolen sky, not dashes.
+	"void_ward": {"kind": "ward", "damage": 18.0, "cooldown": 3.0,
+		"color": Color(0.80, 0.50, 1.0), "element": "gravity"},
+	"stolen_sky": {"kind": "sky", "damage": 46.0, "cooldown": 2.6,
+		"color": Color(0.88, 0.58, 1.0), "element": "gravity"},
 }
 const GRAVITY := 24.0
 const JUMP_VELOCITY := 9.0
@@ -243,7 +248,8 @@ var _hand_rest_inv := Transform3D.IDENTITY
 var _sword_base_s := Vector3.ZERO  ## blade base point, skeleton space, rigid to B_R_Hand
 var _sword_tip_s := Vector3.ZERO   ## blade tip point, skeleton space
 var _prev_tip := Vector3.ZERO      ## last sampled tip (trail speed gate)
-var _cast_t := 0.0       ## presentation timer: cast pose after an instant-cast skill
+var _cast_t := 0.0
+var _ward_t := 0.0  ## v22 void ward: invincible + contact repel       ## presentation timer: cast pose after an instant-cast skill
 var _jump_anim_t := 0.0  ## presentation timer: jump clip just after leaving the ground
 var _dodge_anim_t := 0.0 ## presentation timer: lets the roll clip outlive the i-frames
 
@@ -881,6 +887,7 @@ func _physics_process(delta: float) -> void:
 	_attack_end_cooldown = maxf(0.0, _attack_end_cooldown - delta)
 	_hurt_t = maxf(0.0, _hurt_t - delta)
 	_cast_t = maxf(0.0, _cast_t - delta)
+	_ward_t = maxf(0.0, _ward_t - delta)
 	_jump_anim_t = maxf(0.0, _jump_anim_t - delta)
 	_dodge_anim_t = maxf(0.0, _dodge_anim_t - delta)
 	if is_on_floor() or _on_ceiling:
@@ -1321,7 +1328,7 @@ func try_dodge() -> void:
 	last_dodge_start_msec = Time.get_ticks_msec()
 
 func is_invincible() -> bool:
-	return _dodge_timer > 0.0 or _skill_timer > 0.0 or _drop_phase != ""
+	return _dodge_timer > 0.0 or _skill_timer > 0.0 or _drop_phase != "" or _ward_t > 0.0
 
 ## Off the ground (and not standing on the flipped ceiling)?
 ## Air attacks and the bosses' air conditions read this.
@@ -1350,9 +1357,21 @@ func touch_jump() -> void:
 ## hit context (airborne?) the bosses' conditions read, applies
 ## the damage, then resolves the brand synergy -- a "brand" hit
 ## brands the target, a "lightning" hit detonates any brand.
+func has_element_pair(a: String, b: String) -> bool:
+	var seen := {}
+	for sid in equipped_ids:
+		seen[String(SKILL_SPECS.get(sid, {}).get("element", ""))] = true
+	return seen.has(a) and seen.has(b)
+
 func _damage_enemy(node: Node, dmg: float, element := "") -> void:
 	if node == null or not is_instance_valid(node):
 		return
+	# v22 synergies: fire x gravity makes gravity hits burn harder;
+	# fire x lightning makes both dash families hit harder.
+	if element == "gravity" and has_element_pair("fire", "gravity"):
+		dmg *= 1.4
+	elif element in ["fire", "lightning"] and has_element_pair("fire", "lightning"):
+		dmg *= 1.25
 	if node.has_method("set_hit_context"):
 		node.set_hit_context(is_airborne())
 	if node.has_method("take_damage"):
@@ -1365,7 +1384,7 @@ func _damage_enemy(node: Node, dmg: float, element := "") -> void:
 			node.take_damage(dmg)
 		if node is Node3D:
 			emit_signal("damage_dealt", dmg, (node as Node3D).global_position + Vector3(0, 1.5, 0), "normal", node)
-	if element == "lightning":
+	if element == "lightning" or (element == "gravity" and has_element_pair("lightning", "gravity")):
 		_detonate_brand(node)
 	elif element == "brand":
 		_apply_brand(node)
@@ -1544,6 +1563,21 @@ func _start_dash(skill_id: String) -> void:
 			_combo_stage = 0
 			_cast_t = 0.45
 			_cast_field(sp)
+			emit_signal("skill_used")
+			return
+		"ward":
+			_skill_cooldown = float(sp["cooldown"])
+			_combo_stage = 0
+			_cast_t = 0.35
+			_ward_t = 4.0
+			_strike_area(global_position, 3.0, float(sp["damage"]), "gravity")
+			emit_signal("skill_used")
+			return
+		"sky":
+			_skill_cooldown = float(sp["cooldown"])
+			_combo_stage = 0
+			_cast_t = 0.45
+			_strike_area(global_position, 6.5, float(sp["damage"]), "gravity")
 			emit_signal("skill_used")
 			return
 		"drop":

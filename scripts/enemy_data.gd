@@ -158,6 +158,9 @@ const SKILLS := {
 	"ember_brand": {"name": "灰燼の刻印", "rank": 2},
 	"spark_hop": {"name": "火花跳び", "rank": 1},
 	"thunder_chain": {"name": "連雷", "rank": 2},
+	# v22 final boss steals: a ward and a sky, deliberately not dashes.
+	"void_ward": {"name": "終核の結界", "rank": 1},
+	"stolen_sky": {"name": "奪った空", "rank": 2},
 }
 
 ## Display metadata for the build screen (proposal ch.08): the
@@ -181,6 +184,8 @@ const SKILL_INFO := {
 	"ember_brand": {"element": "刻印", "element_key": "brand", "desc": "盾の灰で印を刻む突進。雷で起爆できる"},
 	"spark_hop": {"element": "雷", "element_key": "lightning", "desc": "短距離を跳び、両端に小さな落雷を落とす"},
 	"thunder_chain": {"element": "雷", "element_key": "lightning", "desc": "周囲へ連鎖する小さな落雷を呼ぶ"},
+	"void_ward": {"element": "重力", "element_key": "gravity", "desc": "4秒の結界。被弾を無効化し、触れた敵を弾く"},
+	"stolen_sky": {"element": "重力", "element_key": "gravity", "desc": "空そのものを奪い、周囲を落下させる"},
 }
 
 static func skill_info(skill_id: String) -> Dictionary:
@@ -196,21 +201,43 @@ const SYNERGIES := [
 		"name": "刻印 × 雷",
 		"text": "刻印フレアの印を、雷スキルの命中で起爆できる（追加30ダメージ）",
 		"need": "刻印フレアと雷スキルを両方装備で成立"},
+	{"elements": ["fire", "gravity"], "name": "炎 × 重力",
+		"text": "重力スキルが炎をまとい、威力が40%上がる",
+		"need": "炎スキルと重力スキルを両方装備で成立"},
+	{"elements": ["lightning", "gravity"], "name": "雷 × 重力",
+		"text": "重力スキルの命中でも刻印を起爆できる",
+		"need": "雷スキルと重力スキルを両方装備で成立"},
+	{"elements": ["fire", "lightning"], "name": "炎 × 雷",
+		"text": "炎と雷の突進系スキルの威力が25%上がる",
+		"need": "炎スキルと雷スキルを両方装備で成立"},
 ]
 
 ## Every known synergy with its live state for the given equipment.
 static func synergy_states(equipped: Array) -> Array:
 	var out: Array = []
 	for s in SYNERGIES:
-		var active := equipped.has(s["brand_skill"])
-		if active:
-			var found := false
-			for sid in equipped:
-				if sid != s["brand_skill"] \
-						and String(skill_info(sid)["element_key"]) == String(s["with_element"]):
-					found = true
+		var active := false
+		if s.has("elements"):
+			active = true
+			for el in s["elements"]:
+				var has_el := false
+				for sid in equipped:
+					if String(skill_info(sid)["element_key"]) == String(el):
+						has_el = true
+						break
+				if not has_el:
+					active = false
 					break
-			active = found
+		else:
+			active = equipped.has(s["brand_skill"])
+			if active:
+				var found := false
+				for sid in equipped:
+					if sid != s["brand_skill"] \
+							and String(skill_info(sid)["element_key"]) == String(s["with_element"]):
+						found = true
+						break
+				active = found
 		var d: Dictionary = s.duplicate()
 		d["active"] = active
 		out.append(d)
@@ -278,6 +305,14 @@ const VARIATIONS := {
 			"desc": "炎柱を2回、騎士の振りを1回ジャスト回避"},
 		{"rank": 2, "skill_id": "ember_brand", "parts": 1,
 			"desc": "盾のコアを破壊してから倒す"},
+	],
+	"sovereign": [
+		{"rank": 1, "skill_id": "void_ward",
+			"layers": [{"source": "rubble", "needed": 2, "text": "瓦礫を弾き返して命中させろ"},
+				{"source": "melee", "needed": 2, "text": "簒奪者の振りをジャスト回避"}],
+			"desc": "瓦礫の弾き返し2回と、振りのジャスト回避2回"},
+		{"rank": 2, "skill_id": "stolen_sky", "all_lower": true, "max_hits": 2,
+			"desc": "被弾2回以内でIの条件を満たして倒す"},
 	],
 	"storm_imp": [
 		{"rank": 1, "skill_id": "spark_hop",
@@ -349,7 +384,7 @@ static func variation_states(spec: Dictionary) -> Array:
 ## stage is the elite of whichever base is still unfought.
 const BASE_BOSSES := ["ignis", "volt", "gravia"]
 const MID_BOSSES := ["cinder_knight", "storm_imp"]
-const CODEX_BOSSES := ["ignis", "volt", "gravia", "cinder_knight", "storm_imp"]
+const CODEX_BOSSES := ["ignis", "volt", "gravia", "cinder_knight", "storm_imp", "sovereign"]
 const ELITE_OF := {"ignis": "ignis_iii", "volt": "volt_ii", "gravia": "gravia_ii"}
 
 ## Branch options for the skill-hunting map, given the base ids
@@ -357,18 +392,34 @@ const ELITE_OF := {"ignis": "ignis_iii", "volt": "volt_ii", "gravia": "gravia_ii
 ## real hunt choice -- a symbolic boss, a mass-produced mid-boss
 ## with different steal verbs, or an elite -- and the road not
 ## taken stays closed for this run. Pure data: main.gd drives it.
-static func branch_options(fought: Array) -> Array:
+static func branch_options(fought: Array, fought_ids: Array = []) -> Array:
+	## v22: six battles. Five hunts, then the sovereign. The pool is
+	## the five huntable bases plus elites of bases already fought, so
+	## a route can skip a base entirely and instead re-hunt an elite
+	## for a different variation -- owned skills can exceed the four
+	## equip slots before the final, and the build choice is real.
+	if fought.size() >= 5:
+		return ["sovereign"]
 	if fought.is_empty():
 		return ["ignis", "volt", "cinder_knight"]
-	if fought.size() == 1:
-		var alt := "ignis_ii" if String(fought[0]) == "volt" else "volt_ii"
-		return ["gravia", "storm_imp", alt]
-	var elite := "gravia_ii"
-	for base in BASE_BOSSES:
-		if not fought.has(base):
-			elite = ELITE_OF[base]
+	var out: Array = []
+	for base in ["gravia", "storm_imp", "ignis", "volt", "cinder_knight"]:
+		if not fought.has(base) and out.size() < 2:
+			out.append(base)
+	for base in fought:
+		var elite := String(ELITE_OF.get(String(base), ""))
+		if elite != "" and not fought_ids.has(elite) and not out.has(elite):
+			out.append(elite)
+		if out.size() >= 3:
 			break
-	return [elite]
+	for base in ["ignis", "volt", "gravia", "cinder_knight", "storm_imp"]:
+		if out.size() >= 3:
+			break
+		if not fought.has(base) and not out.has(base):
+			out.append(base)
+	if out.is_empty():
+		out.append("sovereign")
+	return out
 
 # ------------------------------------------------------------------ compose
 
@@ -569,6 +620,17 @@ static func _enemy_spec_raw(enemy_id: String) -> Dictionary:
 			imp["max_hp"] = 155.0
 			imp["model_scale"] = 3.20
 			return imp
+		"sovereign":
+			var sov := compose("float", "gravity", "orbit", 4, "sovereign",
+				"終核の簒奪者 アブソルート", "void_ward",
+				[{"source": "rubble", "needed": 2, "text": "瓦礫を弾き返して命中させろ"},
+				 {"source": "melee", "needed": 2, "text": "簒奪者の振りをジャスト回避"}],
+				"アブソルートが奪った技を振るう！",
+				"全ての核の源。戦闘中、装備中の技を奪い返してくる。奪われた技はしばらく使えない。",
+				"gravia", "終核の玉座", "sovereign")
+			sov["max_hp"] = 560.0
+			sov["model_scale"] = 1.38
+			return sov
 	return compose("colossus", "flame", "siege", 1, enemy_id)
 
 ## Fresh, mutable copy of the spec's condition layers with counters.
@@ -694,7 +756,7 @@ static func road_waves(enemy_id: String) -> Array:
 				 {"frame": "knight", "core": "lightning", "pattern": "chase"}],
 				[{"frame": "knight", "core": "lightning", "pattern": "charge"}],
 			]
-		"gravia", "gravia_ii":
+		"gravia", "gravia_ii", "sovereign":
 			return [
 				[{"frame": "imp", "core": "gravity", "pattern": "cast"}],
 				[{"frame": "knight", "core": "gravity", "pattern": "chase"},

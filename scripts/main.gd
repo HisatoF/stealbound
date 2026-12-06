@@ -25,7 +25,7 @@ const JUST_WINDOW_MSEC := 320
 const AREA_MARGIN := 0.4
 const CAMERA_OFFSET := Vector3(0, 7.0, 7.6)  # v20: lower angle, boss reads tall
 const CODEX_PATH := "user://stealbound_codex.json"
-const RUN_STAGES := 3
+const RUN_STAGES := 6  ## v22: five hunts + the sovereign
 
 var phase: int = Phase.MAP
 var counter_count := 0  ## total progress across all layers
@@ -36,6 +36,13 @@ var battle_index := 0  ## alias of run_stage, kept for older callers
 var current_options: Array = []  ## enemy ids offered on the map now
 var current_enemy_id := ""
 var fought: Array = []  ## base ids already fought this run, in order
+var fought_ids: Array = []  ## exact enemy ids fought (elite repeats)
+var _settings := {"bgm": 0.8, "sfx": 0.8, "guide": 2}
+var _paused_game := false
+var _hunger_t := 0.0  ## seconds since the player last damaged the boss
+var _usurp_t := 0.0  ## sovereign steal-back timer
+var _usurped_skill := ""
+var _usurp_return_t := 0.0
 var run_results: Array = []  ## [{name, skill_name, outcome, reason}]
 var codex: Dictionary = {}  ## skill_id -> {name, stolen, seen}; "_enemies" -> per-enemy records (v20)
 var codex_open := false
@@ -139,6 +146,7 @@ var _lod_stats: Dictionary = {}  ## v19 static-scenery LOD counts
 var _detail_instances := 0  ## v19 MultiMesh detail instances (chips / ash)
 
 func _ready() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS  # pause/settings input
 	_build_environment()
 	_build_arena()
 	_build_road()
@@ -216,9 +224,15 @@ func _ready() -> void:
 	hud.retry_pressed.connect(retry_stage)
 	hud.restart_pressed.connect(func() -> void: get_tree().reload_current_scene())
 	hud.set_player_hp(player.hp, player.max_hp)
-
+	hud.title_start_pressed.connect(func() -> void:
+		hud.hide_title()
+		_show_map())
+	hud.pause_resume_pressed.connect(_toggle_pause)
+	hud.settings_changed.connect(_on_settings_changed)
+	_load_settings()
 	_load_codex()
 	_show_map()
+	hud.show_title()
 	_apply_debug_params()
 
 func _exit_tree() -> void:
@@ -256,6 +270,8 @@ func _apply_debug_params() -> void:
 		for g in gtoken.split(","):
 			if EnemyData.SKILLS.has(g):
 				player.unlock_skill(g)
+	if qs.contains("build=1") or qs.contains("codex=1") or qs.contains("summary=1"):
+		hud.hide_title()
 	if qs.contains("codex=1"):
 		open_codex()
 	if qs.contains("build=1"):
@@ -392,14 +408,18 @@ func _debug_show_summary() -> void:
 ## the road not taken is gone for this run (proposal ch.07).
 func _show_map() -> void:
 	phase = Phase.MAP
+	if sfx:
+		sfx.set_bgm_mood("map")
 	hud.set_combat_hud_visible(false)
-	current_options = EnemyData.branch_options(fought)
+	current_options = EnemyData.branch_options(fought, fought_ids)
 	var final := run_stage >= RUN_STAGES - 1
 	var title := "技の狩猟マップ — 最終戦" if final else "技の狩猟マップ — 第%d戦" % (run_stage + 1)
 	# v13: the map speaks in icons; the intro shrinks to one line.
-	var intro := "知ることではなく、やり切ることが難しい。"
+	var intro := "嵐の遺跡で、核を持つ者たちが目覚めた。技を奪い、終核へ辿り着け。"
 	if final:
-		intro = "残るはこの一体。"
+		intro = "終核の簒奪者が、奪った全ての技を返せと待っている。"
+	elif run_stage >= 4:
+		intro = "所有が装備枠を超えた。何を持って終核へ行くか選べ。"
 	elif run_stage > 0:
 		intro = "選ばなかった道は、この周回では行けない。"
 	var options: Array = []
@@ -454,6 +474,7 @@ func choose_branch(enemy_id: String) -> void:
 ## Test/verification helper: jump straight to a battle's disclosure,
 ## optionally granting skills as if stolen earlier in the run.
 func debug_start_battle(enemy_id: String, grants: Array = []) -> void:
+	hud.hide_title()
 	for g in grants:
 		player.unlock_skill(g)
 	_setup_battle(enemy_id)
@@ -571,8 +592,19 @@ func _build_screen_data() -> Dictionary:
 	# link between the two icons; no sentence carries it anymore.
 	var syns: Array = []
 	for s in EnemyData.synergy_states(player.equipped_ids):
-		syns.append({"a_skill": String(s["brand_skill"]),
-			"b_element": String(s["with_element"]), "active": bool(s["active"])})
+		if s.has("elements"):
+			var rep := ""
+			for sid in player.equipped_ids:
+				if String(EnemyData.skill_info(sid)["element_key"]) == String(s["elements"][0]):
+					rep = sid
+					break
+			if rep == "":
+				rep = "flame_dash"
+			syns.append({"a_skill": rep, "b_element": String(s["elements"][1]),
+				"active": bool(s["active"])})
+		else:
+			syns.append({"a_skill": String(s["brand_skill"]),
+				"b_element": String(s["with_element"]), "active": bool(s["active"])})
 	return {"slots": slots, "owned": owned, "synergies": syns}
 
 ## The combat-HUD equip strip + the map button's fresh badge.
@@ -725,11 +757,14 @@ func _input(event: InputEvent) -> void:
 		var k := event as InputEventKey
 		if not (k.pressed and not k.echo):
 			return
-		if build_open:
-			_handle_build_key(k.keycode)
-		elif codex_open:
-			if k.keycode == KEY_ESCAPE or k.keycode == KEY_C:
+		if build_open or codex_open:
+			if build_open:
+				_handle_build_key(k.keycode)
+			elif k.keycode == KEY_ESCAPE or k.keycode == KEY_C:
 				close_codex()
+		elif k.keycode == KEY_ESCAPE or k.keycode == KEY_P:
+			if not hud.title_visible():
+				_toggle_pause()
 		elif k.keycode == KEY_C:
 			open_codex()
 		elif k.keycode == KEY_G:
@@ -766,6 +801,8 @@ func _update_part_gauges() -> void:
 	hud.set_part_gauges(entries)
 
 func _process(delta: float) -> void:
+	if _paused_game:
+		return
 	if _ts_until > 0 and Time.get_ticks_msec() >= _ts_until:
 		_ts_until = 0
 		Engine.time_scale = 1.0
@@ -812,6 +849,8 @@ func _process(delta: float) -> void:
 	_update_orbs(delta)
 	_update_lock_marker(delta)
 	_update_curse(delta)
+	_update_hunger(delta)
+	_update_usurp(delta)
 	_update_rings(delta)
 	_update_scorches(delta)
 	_update_wet_zone(delta)
@@ -1168,6 +1207,10 @@ func _flash_skill_light(at: Vector3, energy: float) -> void:
 ## ring does the same for the hit effect itself, so a part hit and
 ## a body hit FEEL different, not just read different.
 func _on_damage_dealt(amount: float, at: Vector3, kind: String, target_node: Node) -> void:
+	if target_node == boss:
+		_hunger_t = 0.0
+		if boss and boss.hunger_stacks > 0:
+			boss.hunger_stacks = 0
 	var k := kind
 	if target_node == boss and boss != null and boss.hp <= 0.0 and kind != "detonate":
 		k = "finish"  # this blow ended the fight: gold and large
@@ -2463,6 +2506,15 @@ func start_battle() -> void:
 
 func _begin_boss_fight() -> void:
 	phase = Phase.BATTLE
+	_hunger_t = 0.0
+	_usurp_t = 10.0
+	sfx.set_bgm_mood("final" if String(spec.get("base_id", "")) == "sovereign" else "battle")
+	if String(spec.get("base_id", "")) == "sovereign" and _curse_id != "":
+		_curse_id = ""
+		_curse_pending.clear()
+		hud.banner("簒奪者が呪いを食った。代わりに飢えが増す", Color(0.85, 0.6, 1.0))
+		if boss:
+			boss.hunger_stacks = 2
 	player.travel_mode = false  # the arena disc takes over (v18)
 	player.gate_open = false
 	player.reset_hp()
@@ -2940,6 +2992,11 @@ func _on_boss_died() -> void:
 	var base := String(spec.get("base_id", current_enemy_id))
 	if not fought.has(base):
 		fought.append(base)
+	if not fought_ids.has(current_enemy_id):
+		fought_ids.append(current_enemy_id)
+	if _usurped_skill != "" and not player.is_equipped(_usurped_skill):
+		player.equip_skill(_usurped_skill)
+	_usurped_skill = ""
 	# The killing moment decides (proposal ch.03): the highest rank
 	# whose condition bundle is fulfilled RIGHT NOW is granted --
 	# and only that one. The context is captured before anything
@@ -3064,6 +3121,13 @@ func _show_run_summary() -> void:
 	player.input_enabled = false
 	var lines := PackedStringArray()
 	lines.append("周回結果 — %d戦を終えた" % run_results.size())
+	var stolen_n := run_results.filter(func(r: Dictionary) -> bool: return r["outcome"] == "stolen").size()
+	if stolen_n >= 5:
+		lines.append("結末：終核は砕け、奪った技は全て主人公のものになった。嵐は止んだ。")
+	elif stolen_n >= 3:
+		lines.append("結末：終核は砕けた。取り逃がした技の残響だけが、遺跡に残る。")
+	else:
+		lines.append("結末：終核は砕けたが、主人公の手は軽い。次の狩猟で取り返せ。")
 	lines.append("")
 	var stolen_lines := PackedStringArray()
 	var missed_lines := PackedStringArray()
@@ -3136,6 +3200,87 @@ func _spawn_dummy() -> void:
 		add_child(_dummy)
 	_dummy.visible = true
 	_dummy.add_to_group("hostile")
+
+
+# ---------------------------------------------------------------- v22 settings / pause / pressure / usurp
+func _load_settings() -> void:
+	if FileAccess.file_exists("user://stealbound_settings.json"):
+		var f := FileAccess.open("user://stealbound_settings.json", FileAccess.READ)
+		if f:
+			var parsed = JSON.parse_string(f.get_as_text())
+			if typeof(parsed) == TYPE_DICTIONARY:
+				for k in _settings:
+					if parsed.has(k):
+						_settings[k] = parsed[k]
+	guide_level = int(_settings["guide"])
+	_apply_settings()
+
+func _apply_settings() -> void:
+	var bgm_idx := AudioServer.get_bus_index("BGM")
+	var sfx_idx := AudioServer.get_bus_index("SFX")
+	if bgm_idx >= 0:
+		AudioServer.set_bus_volume_db(bgm_idx, linear_to_db(maxf(0.001, float(_settings["bgm"]))))
+	if sfx_idx >= 0:
+		AudioServer.set_bus_volume_db(sfx_idx, linear_to_db(maxf(0.001, float(_settings["sfx"]))))
+	_apply_guide_level()
+
+func _on_settings_changed(bgm: float, sfxv: float, guide: int) -> void:
+	_settings = {"bgm": bgm, "sfx": sfxv, "guide": guide}
+	guide_level = guide
+	_apply_settings()
+	var f := FileAccess.open("user://stealbound_settings.json", FileAccess.WRITE)
+	if f:
+		f.store_string(JSON.stringify(_settings))
+
+func _toggle_pause() -> void:
+	_paused_game = not _paused_game
+	get_tree().paused = _paused_game
+	if _paused_game:
+		hud.show_pause(float(_settings["bgm"]), float(_settings["sfx"]), guide_level)
+	else:
+		hud.hide_pause()
+
+## Anti-wait pressure: if the player stops damaging the boss, the
+## core hungers -- the boss moves faster and casts more often.
+## Waiting for condition supply is no longer free; attacking (the
+## pleasurable verb) is what keeps the fight fair.
+func _update_hunger(delta: float) -> void:
+	if phase != Phase.BATTLE or boss == null or boss.hp <= 0.0:
+		return
+	_hunger_t += delta
+	var stacks := clampi(int((_hunger_t - 10.0) / 6.0) + 1, 0, 3) if _hunger_t > 10.0 else 0
+	if stacks > boss.hunger_stacks:
+		boss.hunger_stacks = stacks
+		hud.banner("核が飢えている… 攻め続けろ", Color(1.0, 0.65, 0.35))
+		sfx.play("warn", -4.0)
+
+## The sovereign steals back: periodically an equipped skill is
+## ripped out of the build for 12 seconds (owned, not lost). The
+## build you assembled is the boss's weapon rack.
+func _update_usurp(delta: float) -> void:
+	if _usurped_skill != "":
+		_usurp_return_t -= delta
+		if _usurp_return_t <= 0.0:
+			if player.equip_skill(_usurped_skill):
+				hud.banner("技が戻った：%s" % EnemyData.SKILLS[_usurped_skill]["name"], Color(0.6, 1.0, 0.8))
+				_refresh_equip_display()
+			_usurped_skill = ""
+	if phase != Phase.BATTLE or String(spec.get("base_id", "")) != "sovereign":
+		return
+	if boss == null or boss.hp <= 0.0 or player.equipped_ids.is_empty():
+		return
+	_usurp_t -= delta
+	if _usurp_t > 0.0:
+		return
+	_usurp_t = 18.0
+	var sid := String(player.equipped_ids[randi() % player.equipped_ids.size()])
+	if player.unequip_skill(sid):
+		_usurped_skill = sid
+		_usurp_return_t = 12.0
+		hud.banner("簒奪！ %s を奪い返された" % EnemyData.SKILLS[sid]["name"], Color(0.9, 0.55, 1.0))
+		sfx.play("steal", -2.0, 0.6)
+		_start_steal_fx(player.global_position + Vector3(0, 1.3, 0), false)
+		_refresh_equip_display()
 
 # ---------------------------------------------------------------- steal FX
 

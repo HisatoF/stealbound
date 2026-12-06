@@ -11,12 +11,17 @@ var _players: Array[AudioStreamPlayer] = []
 var _idx := 0
 var _streams: Dictionary = {}
 var _rng := RandomNumberGenerator.new()
+var _bgm_player: AudioStreamPlayer
+var _amb_player: AudioStreamPlayer
+var bgm_mood := ""
 
 func _ready() -> void:
 	_rng.randomize()
+	_ensure_bus("BGM")
+	_ensure_bus("SFX")
 	for i in 10:
 		var p := AudioStreamPlayer.new()
-		p.bus = "Master"
+		p.bus = "SFX"
 		add_child(p)
 		_players.append(p)
 	_streams["swing"] = _make_swing(700.0, 260.0, 0.13, 0.5)
@@ -39,6 +44,16 @@ func _ready() -> void:
 	_streams["just_ring"] = _make_just_ring()
 	_streams["warn"] = _make_warn()
 	_streams["part_break"] = _make_part_break()
+	_bgm_player = AudioStreamPlayer.new()
+	_bgm_player.bus = "BGM"
+	add_child(_bgm_player)
+	_amb_player = AudioStreamPlayer.new()
+	_amb_player.bus = "BGM"
+	_amb_player.stream = _make_wind_loop()
+	_amb_player.volume_db = -24.0
+	add_child(_amb_player)
+	_amb_player.play()
+	set_bgm_mood("map")
 
 func play(sound_name: String, vol_db := 0.0, pitch := 1.0) -> void:
 	if not _streams.has(sound_name):
@@ -301,3 +316,79 @@ func _make_enrage() -> AudioStreamWAV:
 		var saw2 := 2.0 * fmod(110.0 * t, 1.0) - 1.0
 		out[i] = (saw * 0.35 + saw2 * 0.25 + sin(TAU * 55.0 * t) * 0.4) * trem * sin(PI * clampf(k * 1.1, 0.0, 1.0)) * 0.7
 	return _wav(out)
+
+
+# ---------------------------------------------------------------- v22 BGM / ambience
+## All synthesized, no audio assets: a slow minor pad whose root
+## shifts with the mood (map / battle / final) over a storm-wind
+## loop. Frequencies are snapped to whole cycles over the loop so
+## it repeats without a click.
+func _ensure_bus(bus_name: String) -> void:
+	if AudioServer.get_bus_index(bus_name) < 0:
+		AudioServer.add_bus()
+		var idx := AudioServer.bus_count - 1
+		AudioServer.set_bus_name(idx, bus_name)
+		AudioServer.set_bus_send(idx, "Master")
+
+func set_bgm_mood(mood: String) -> void:
+	if mood == bgm_mood or _bgm_player == null:
+		return
+	bgm_mood = mood
+	var root := 55.0
+	var gain := -20.0
+	match mood:
+		"battle":
+			root = 65.41
+			gain = -17.0
+		"final":
+			root = 49.0
+			gain = -15.0
+	_bgm_player.stream = _make_pad_loop(root)
+	_bgm_player.volume_db = gain
+	_bgm_player.play()
+
+func _loop_wav(samples: PackedFloat32Array) -> AudioStreamWAV:
+	var w := _wav(samples)
+	w.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	w.loop_begin = 0
+	w.loop_end = samples.size()
+	return w
+
+func _make_pad_loop(root: float) -> AudioStreamWAV:
+	var dur := 8.0
+	var n := int(RATE * dur)
+	var out := PackedFloat32Array()
+	out.resize(n)
+	var ratios := [1.0, 1.5, 2.0, 2.378, 3.0]
+	var gains := [0.42, 0.20, 0.16, 0.10, 0.07]
+	for i in n:
+		var t := float(i) / RATE
+		var v := 0.0
+		for j in ratios.size():
+			var cycles := roundf(root * ratios[j] * dur)
+			var swell := 0.72 + 0.28 * sin(TAU * (float(j) + 1.0) * t / dur)
+			v += sin(TAU * cycles * t / dur) * gains[j] * swell
+		out[i] = v * 0.8
+	return _loop_wav(out)
+
+func _make_wind_loop() -> AudioStreamWAV:
+	var dur := 6.0
+	var n := int(RATE * dur)
+	var out := PackedFloat32Array()
+	out.resize(n)
+	var lp := 0.0
+	var raw := PackedFloat32Array()
+	raw.resize(n)
+	for i in n:
+		lp += 0.045 * (_noise() - lp)
+		raw[i] = lp
+	# Crossfade the tail into the head so the loop has no seam.
+	var fade := RATE / 2
+	for i in n:
+		var gust := 0.65 + 0.35 * sin(TAU * 2.0 * float(i) / float(n))
+		var v := raw[i]
+		if i < fade:
+			var k := float(i) / float(fade)
+			v = lerpf(raw[n - fade + i], raw[i], k)
+		out[i] = v * gust * 1.5
+	return _loop_wav(out)

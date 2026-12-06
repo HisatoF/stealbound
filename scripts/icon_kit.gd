@@ -35,12 +35,13 @@ static func skill_image(skill_id: String) -> Image:
 ## screens (v14 check): the sun-spear read as a burst, not a
 ## lance, so the lance rides on the crossed zeus-sword instead.
 const SKILL_GLYPH_ALIAS := {"lightning_lance": "alt_lance1",
-	"ember_step": "flame_dash_2", "ember_brand": "brand_flare",
+	"ember_step": "flame_dash_2", "ember_brand": "brand_flare", "void_ward": "anti_gravity_field",
+	"stolen_sky": "heaven_drop",
 	"spark_hop": "lightning_step", "thunder_chain": "storm_judgment"}
 ## The knight-helm read as a tower and the witch-face as a
 ## Halloween mask; the chess-knight and the robe read instantly.
 const BOSS_GLYPH_ALIAS := {"volt": "alt_volt", "gravia": "alt_gravia",
-	"cinder_knight": "alt_volt", "storm_imp": "volt"}
+	"cinder_knight": "alt_volt", "storm_imp": "volt", "sovereign": "alt_gravia"}
 
 static func _skill_glyph_name(skill_id: String) -> String:
 	return String(SKILL_GLYPH_ALIAS.get(skill_id, skill_id))

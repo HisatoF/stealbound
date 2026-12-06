@@ -21,6 +21,9 @@ signal build_owned_pressed(skill_id: String)
 signal build_slot_pressed(idx: int)
 signal codex_pressed
 signal codex_closed
+signal title_start_pressed
+signal pause_resume_pressed
+signal settings_changed(bgm: float, sfx: float, guide: int)
 
 var player_ref: Player
 
@@ -198,6 +201,12 @@ var _build_note: Label
 var _synergy_active_any := false
 var _equip_box: HBoxContainer  ## combat-HUD strip: 4 equip icons
 var _equip_ids: Array = []
+var _title_panel: CenterContainer
+var _pause_panel: CenterContainer
+var _bgm_slider: HSlider
+var _sfx_slider: HSlider
+var _guide_btn: Button
+var _guide_level := 2
 
 # Touch controls
 var _touch_root: Control
@@ -226,6 +235,7 @@ func _ready() -> void:
 	_build_build()
 	_build_codex()
 	_build_touch()
+	_build_title_pause()
 
 ## v11 guide layer: JUST banner, edge flashes, the hurt-direction
 ## arc and the part-gauge pool. All built once, driven per frame.
@@ -1492,3 +1502,84 @@ func _process(delta: float) -> void:
 	if _hurt_arc.strength > 0.0:
 		_hurt_arc.strength = maxf(0.0, _hurt_arc.strength - delta * 1.3)
 		_hurt_arc.queue_redraw()
+
+
+# ---------------------------------------------------------------- v22 title / pause / settings
+func _build_title_pause() -> void:
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	var pair := _panel_shell(16)
+	_title_panel = pair[0]
+	var vb := pair[1] as VBoxContainer
+	var t := _label("STEALBOUND", 64, Color(0.85, 0.92, 1.0))
+	t.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(t)
+	var sub := _label("条件をやり切って、ボスの技を奪え。\n奪えなければ、その技はこの周回では二度と手に入らない。", 19, Color(0.75, 0.8, 0.92))
+	sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb.add_child(sub)
+	var start := _panel_button("狩猟を始める", Vector2(300, 60), 24)
+	start.pressed.connect(func() -> void: emit_signal("title_start_pressed"))
+	vb.add_child(start)
+	var pair2 := _panel_shell(14)
+	_pause_panel = pair2[0]
+	var vb2 := pair2[1] as VBoxContainer
+	var pt := _label("ポーズ／設定", 32, Color(0.85, 0.92, 1.0))
+	pt.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	vb2.add_child(pt)
+	_bgm_slider = _settings_slider(vb2, "BGM・環境音")
+	_sfx_slider = _settings_slider(vb2, "効果音")
+	_guide_btn = _panel_button("ガイド密度：全て", Vector2(320, 48), 19)
+	_guide_btn.pressed.connect(func() -> void:
+		_guide_level = (_guide_level + 1) % 3
+		_refresh_guide_btn()
+		_emit_settings())
+	vb2.add_child(_guide_btn)
+	var resume := _panel_button("戻る", Vector2(300, 56), 22)
+	resume.pressed.connect(func() -> void: emit_signal("pause_resume_pressed"))
+	vb2.add_child(resume)
+	for sl in [_bgm_slider, _sfx_slider]:
+		sl.value_changed.connect(func(_v: float) -> void: _emit_settings())
+
+func _settings_slider(parent: Container, caption: String) -> HSlider:
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 12)
+	var l := _label(caption, 18, Color(0.8, 0.85, 0.95))
+	l.custom_minimum_size = Vector2(150, 36)
+	row.add_child(l)
+	var sl := HSlider.new()
+	sl.min_value = 0.0
+	sl.max_value = 1.0
+	sl.step = 0.05
+	sl.value = 0.8
+	sl.custom_minimum_size = Vector2(240, 36)
+	row.add_child(sl)
+	parent.add_child(row)
+	return sl
+
+func _refresh_guide_btn() -> void:
+	_guide_btn.text = "ガイド密度：" + ["最小", "標準", "全て"][_guide_level]
+
+func _emit_settings() -> void:
+	emit_signal("settings_changed", _bgm_slider.value, _sfx_slider.value, _guide_level)
+
+func show_title() -> void:
+	_map_panel.visible = false
+	_title_panel.visible = true
+
+func hide_title() -> void:
+	_title_panel.visible = false
+
+func title_visible() -> bool:
+	return _title_panel.visible
+
+func show_pause(bgm: float, sfxv: float, guide: int) -> void:
+	_bgm_slider.value = bgm
+	_sfx_slider.value = sfxv
+	_guide_level = guide
+	_refresh_guide_btn()
+	_pause_panel.visible = true
+
+func hide_pause() -> void:
+	_pause_panel.visible = false
+
+func pause_visible() -> bool:
+	return _pause_panel.visible

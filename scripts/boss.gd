@@ -63,6 +63,7 @@ var hp := MAX_HP
 var active := false
 var target: Node3D
 var enraged := false
+var hunger_stacks := 0  ## v22 anti-wait pressure, set by main
 
 # Spec-derived tuning (filled by _apply_spec).
 var _speed := 2.3
@@ -1188,6 +1189,7 @@ func _physics_process(delta: float) -> void:
 	to_target.y = 0.0
 	var dist := to_target.length()
 	var speed := _speed_enraged if enraged else _speed
+	speed *= 1.0 + 0.12 * float(hunger_stacks)
 	if _slow_t > 0.0:
 		speed *= _slow_factor
 
@@ -1218,7 +1220,7 @@ func _physics_process(delta: float) -> void:
 						_melee_kinds = ["slam"]
 					_begin_melee_windup(_windup_for_kind(String(_melee_kinds[0]), true))
 			if _state == State.CHASE:
-				_skill_timer -= delta
+				_skill_timer -= delta * (1.0 + 0.25 * float(hunger_stacks))
 				if _skill_timer <= 0.0 and dist <= SKILL_RANGE:
 					if _seq_continue:
 						_seq_continue = false

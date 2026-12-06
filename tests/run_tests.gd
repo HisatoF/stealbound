@@ -268,7 +268,7 @@ func _run() -> void:
 	_check(main11.phase == StealMain.Phase.WON, "battle 1 won")
 	main11.advance_run()
 	_check(main11.phase == StealMain.Phase.MAP, "advance returns to the branch map")
-	_check(main11.current_options == ["gravia", "storm_imp", "volt_ii"], "stage 2 offers gravia, the storm imp mid-boss or the unchosen elite")
+	_check(main11.current_options == ["gravia", "storm_imp", "ignis_iii"], "stage 2 offers gravia, the storm imp or an ignis elite re-hunt")
 	_check("flame_dash" in main11.player.skill_ids, "stolen skill carries into stage 2")
 	main11.choose_branch("ignis")
 	_check(main11.phase == StealMain.Phase.MAP, "a fought boss cannot be chosen again")
@@ -284,8 +284,8 @@ func _run() -> void:
 	_check(main11.phase == StealMain.Phase.WON, "battle 2 won")
 	_check("gravity_orb" in main11.player.skill_ids, "gravity orb stolen")
 	main11.advance_run()
-	_check(main11.current_options == ["volt_ii"], "final stage is the unfought elite")
-	main11.choose_branch("volt_ii")
+	_check(main11.current_options == ["storm_imp", "volt", "ignis_iii"], "stage 3 still offers hunts, not a final")
+	main11.choose_branch("volt")
 	main11.start_battle()
 	main11.boss._skill_timer = 99999.0
 	main11.boss._melee_cooldown = 99999.0
@@ -295,12 +295,34 @@ func _run() -> void:
 	await _counter_charge_once(main11)
 	_check(main11.steal_ready, "the third counter completes volt rank I")
 	main11.boss.take_damage(99999.0)
-	_check(main11.phase == StealMain.Phase.WON, "final battle won")
-	_check(main11.player.skill_ids.size() == 3, "three skills held by run end")
+	_check(main11.phase == StealMain.Phase.WON, "battle 3 won")
 	_check("lightning_lance" in main11.player.skill_ids, "the run's third steal is the lightning lance")
 	main11.advance_run()
+	main11.choose_branch("storm_imp")
+	main11.start_battle()
+	main11.boss._skill_timer = 99999.0
+	main11.boss._melee_cooldown = 99999.0
+	for i in 2:
+		await _counter_charge_once(main11)
+	main11.boss.take_damage(99999.0)
+	_check("spark_hop" in main11.player.skill_ids, "battle 4 steal is the spark hop")
+	main11.advance_run()
+	main11.choose_branch("cinder_knight")
+	main11.start_battle()
+	main11.boss._skill_timer = 99999.0
+	main11.boss._melee_cooldown = 99999.0
+	main11.boss.take_damage(99999.0)
+	_check(main11.phase == StealMain.Phase.MISSED, "battle 5 missed steal still advances the run")
+	main11.advance_run()
+	_check(main11.current_options == ["sovereign"], "sixth battle is the sovereign")
+	main11.choose_branch("sovereign")
+	main11.start_battle()
+	main11.boss._skill_timer = 99999.0
+	main11.boss._melee_cooldown = 99999.0
+	main11.boss.take_damage(99999.0)
+	main11.advance_run()
 	_check(main11.phase == StealMain.Phase.RUN_END, "run ends on the summary")
-	_check(main11.run_results.size() == 3, "summary records all three battles")
+	_check(main11.run_results.size() == 6, "summary records all six battles")
 	_check(int(main11.codex["flame_dash"]["stolen"]) >= 1, "codex records the stolen flame dash")
 	_check(int(main11.codex["gravity_orb"]["stolen"]) >= 1, "codex records the stolen gravity orb")
 	main11.queue_free()
@@ -451,11 +473,9 @@ func _run() -> void:
 
 	# ---- 15. branching data: exclusivity of the hunting map
 	_check(EnemyData.branch_options([]) == ["ignis", "volt", "cinder_knight"], "stage 1 branches ignis / volt / cinder knight")
-	_check(EnemyData.branch_options(["ignis"]) == ["gravia", "storm_imp", "volt_ii"], "after ignis: gravia / storm imp / volt elite")
-	_check(EnemyData.branch_options(["volt"]) == ["gravia", "storm_imp", "ignis_ii"], "after volt: gravia / storm imp / ignis elite")
-	_check(EnemyData.branch_options(["ignis", "gravia"]) == ["volt_ii"], "final is the unfought volt elite")
-	_check(EnemyData.branch_options(["volt", "gravia"]) == ["ignis_iii"], "final is the unfought ignis elite")
-	_check(EnemyData.branch_options(["ignis", "volt"]) == ["gravia_ii"], "final is the unfought gravia elite")
+	_check(EnemyData.branch_options(["ignis"]) == ["gravia", "storm_imp", "ignis_iii"], "after ignis: gravia / storm imp / ignis elite re-hunt")
+	_check(EnemyData.branch_options(["volt"]) == ["gravia", "storm_imp", "volt_ii"], "after volt: gravia / storm imp / volt elite re-hunt")
+	_check(EnemyData.branch_options(["ignis", "gravia", "volt", "cinder_knight", "storm_imp"]) == ["sovereign"], "v22: sixth battle is the sovereign")
 
 	# ---- 16. gravia: factory composition + missed steal
 	var gspec := EnemyData.enemy_spec("gravia")
@@ -972,10 +992,10 @@ func _run() -> void:
 	_check(p34.skill_ids.size() == 5 and p34.equipped_ids.size() == 4, "the fifth skill is owned but waits unequipped")
 	_check(p34.fresh_ids.has("storm_judgment"), "the overflow skill is flagged fresh (新着)")
 	_check(not p34.equip_skill("storm_judgment"), "equipping into full slots is refused")
-	_check(EnemyData.active_synergies(p34.equipped_ids).size() == 1, "brand x lightning synergy is active while both are equipped")
+	_check(EnemyData.active_synergies(p34.equipped_ids).size() == 4, "v22: four synergies live in a fire/brand/lightning/gravity build")
 	_check(p34.swap_equip(3, "storm_judgment") and p34.is_equipped("storm_judgment") and not p34.is_equipped("gravity_orb"), "a slot swap equips the candidate and shelves the old skill")
 	_check(p34.skill_ids.has("gravity_orb"), "the swapped-out skill stays owned, never lost")
-	_check(p34.unequip_skill("brand_flare") and EnemyData.active_synergies(p34.equipped_ids).is_empty(), "the synergy goes dark when one half is unequipped")
+	_check(p34.unequip_skill("brand_flare") and EnemyData.active_synergies(p34.equipped_ids).size() == 1, "brand synergy goes dark when unequipped, fire x lightning remains")
 	# Main level: open / candidate / swap / keys / close / combat lock.
 	p34.reset_full()
 	for sid in ["flame_dash", "brand_flare", "lightning_lance", "gravity_orb", "storm_judgment"]:
@@ -1842,11 +1862,11 @@ func _run() -> void:
 			"v20: %s road rehearses in three encounters" % mid)
 		_check(not EnemyData.parts_for(mid).is_empty(),
 			"v20: %s has a breakable part core" % mid)
-	_check(EnemyData.codex_entries().size() == 5, "v20: codex catalogues five huntable enemies")
+	_check(EnemyData.codex_entries().size() == 6, "v22: codex catalogues six huntable enemies incl. sovereign")
 	var main43 := await _fresh_main()
 	main43.open_codex()
-	_check(main43.hud.is_codex_visible() and main43.hud.codex_entry_count() == 5,
-		"v20: codex screen opens from the map with five entries")
+	_check(main43.hud.is_codex_visible() and main43.hud.codex_entry_count() == 6,
+		"v22: codex screen opens from the map with six entries")
 	main43.close_codex()
 	_check(not main43.hud.is_codex_visible() and main43.phase == StealMain.Phase.MAP,
 		"v20: codex closes back to the hunting map")
@@ -2000,6 +2020,48 @@ func _run() -> void:
 	_check(curse_mob.hp < curse_mob_hp, "v21: curse burst damages enemies lured into it")
 	_check(main47.player.hp == main47.player.max_hp, "v21: curse does not hit a hero who left the ring")
 	main47.queue_free()
+	await _wait_frames(3)
+
+
+	# ---- v22: six-battle run, final boss, pressure, usurp, synergies
+	_check(StealMain.RUN_STAGES == 6, "v22: run is six battles")
+	var sov := EnemyData.enemy_spec("sovereign")
+	_check(sov["base_id"] == "sovereign" and sov["skill_id"] == "void_ward", "v22: sovereign offers the void ward")
+	var main48 := await _fresh_main()
+	_check(main48.hud.title_visible(), "v22: title screen opens the run")
+	main48.hud.hide_title()
+	for g in ["flame_dash", "lightning_lance", "gravity_orb", "ember_step", "spark_hop"]:
+		main48.player.unlock_skill(g)
+	_check(main48.player.skill_ids.size() == 5 and main48.player.equipped_ids.size() == 4,
+		"v22: owned skills exceed the four equip slots before the final")
+	_check(EnemyData.active_synergies(main48.player.equipped_ids).size() >= 3,
+		"v22: element synergies live in a mixed build")
+	main48.debug_start_battle("sovereign")
+	main48.start_battle()
+	main48.boss._skill_timer = 99999.0
+	main48.boss._melee_cooldown = 99999.0
+	# Hunger pressure: waiting without damaging the boss stacks hunger.
+	main48._hunger_t = 17.0
+	main48._update_hunger(0.01)
+	_check(main48.boss.hunger_stacks >= 2, "v22: waiting feeds core hunger (%d)" % main48.boss.hunger_stacks)
+	main48._on_damage_dealt(1.0, Vector3.ZERO, "normal", main48.boss)
+	_check(main48.boss.hunger_stacks == 0, "v22: attacking resets hunger")
+	# Usurp: the sovereign steals an equipped skill back for a while.
+	var eq_before := main48.player.equipped_ids.size()
+	main48._usurp_t = 0.0
+	main48._update_usurp(0.01)
+	_check(main48.player.equipped_ids.size() == eq_before - 1 and main48._usurped_skill != "",
+		"v22: sovereign steals an equipped skill back")
+	_check(main48.player.skill_ids.size() == 5, "v22: usurped skill stays owned")
+	main48._usurp_return_t = 0.0
+	main48._update_usurp(0.01)
+	_check(main48.player.equipped_ids.size() == eq_before, "v22: usurped skill returns")
+	# Pause/settings overlay.
+	main48._toggle_pause()
+	_check(main48.hud.pause_visible() and get_tree().paused, "v22: pause overlay opens and pauses")
+	main48._toggle_pause()
+	_check(not get_tree().paused, "v22: pause resumes")
+	main48.queue_free()
 	await _wait_frames(3)
 
 	print("RESULT: passes=%d failures=%d" % [_passes, _failures])
