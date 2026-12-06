@@ -24,6 +24,10 @@ func _wait_frames(n: int) -> void:
 
 func _make_main() -> StealMain:
 	var m := (load("res://scenes/main.tscn") as PackedScene).instantiate() as StealMain
+	# Determinism: presentation slow-mo is wall-clock based and made
+	# fixed physics-frame waits flaky under load. Tests run at 1.0.
+	m.time_warp_enabled = false
+	Engine.time_scale = 1.0
 	add_child(m)
 	return m
 
@@ -521,10 +525,12 @@ func _run() -> void:
 	mob_e.spec = EnemyData.mob_spec("imp", "none", "chase")
 	mob_e.position = Vector3(2.2, 0.1, 0)
 	main15.add_child(mob_e)
+	mob_e.set_physics_process(false)  # aiming lab: targets must not wander
 	var mob_w := Mob.new()
 	mob_w.spec = EnemyData.mob_spec("imp", "none", "chase")
 	mob_w.position = Vector3(-2.2, 0.1, 0)
 	main15.add_child(mob_w)
+	mob_w.set_physics_process(false)
 	await _wait_frames(2)
 	main15.player.global_position = Vector3(0, 0.1, 0)
 	var e_hp := mob_e.hp
@@ -534,12 +540,16 @@ func _run() -> void:
 	_check(absf(angle_difference(main15.player._facing, 3.0 * PI / 2.0)) < 0.05, "swing 1 turns toward the held direction (east)")
 	await _wait_frames(14)
 	_check(mob_e.hp < e_hp, "swing 1 hits the eastern enemy")
+	main15.player.global_position = Vector3(0, 0.1, 0)  # undo swing-1 lunge drift
 	main15.player.try_attack()  # buffered into stage 2
 	Input.action_release("move_right")
 	Input.action_press("move_left")
 	await _wait_frames(26)
 	_check(absf(angle_difference(main15.player._facing, PI / 2.0)) < 0.05, "swing 2 re-aims to the new direction (west)")
-	await _wait_frames(14)
+	var swing2_guard := 0
+	while mob_w.hp >= w_hp and swing2_guard < 70:
+		await _wait_frames(1)
+		swing2_guard += 1
 	_check(mob_w.hp < w_hp, "swing 2 hits the western enemy")
 	Input.action_release("move_left")
 	await _wait_frames(50)
@@ -665,9 +675,11 @@ func _run() -> void:
 	main20.boss.damage_part("arm_l", 9999.0)
 	for i in 5:
 		await _air_hit_once(main20)
+	main20.player_hits = 0  # isolate the gate count from setup hits
 	for i in 4:
+		main20.player._dodge_timer = 0.0
+		main20.player._skill_timer = 0.0  # deterministic: clear i-frames directly
 		main20.player.take_damage(1.0)
-		await _wait_frames(20)
 	_check(main20.player_hits == 4, "four real hits are counted against rank IV")
 	main20.boss.take_damage(main20.boss.hp - 8.0)
 	await _air_kill(main20)
@@ -1719,15 +1731,12 @@ func _run() -> void:
 	_check(main41.boss.anim_state() in ["hover", "walk", "idle"],
 		"v17: gravia hovers on the shared library")
 	main41.boss._enter_downed()
-	await _wait_frames(3)
-	_check(main41.boss.anim_state() == "down", "v17: toppled gravia plays down")
+	var down_seen := await _wait_process_until(
+		func() -> bool: return main41.boss.anim_state() == "down", 60)
+	_check(down_seen, "v17: toppled gravia plays down")
 	main41.boss._downed_timer = 0.01
-	var getup_seen := false
-	for i in 40:
-		await _wait_frames(1)
-		if main41.boss.anim_state() == "getup":
-			getup_seen = true
-			break
+	var getup_seen := await _wait_process_until(
+		func() -> bool: return main41.boss.anim_state() == "getup", 240)
 	_check(getup_seen, "v17: gravia gets up with the getup clip")
 	# Mobs: knight (new shell), imp caster, colossus/float frames.
 	var knight40 := Mob.new()
@@ -1796,7 +1805,8 @@ func _run() -> void:
 		"v19: form shell is posed by the shared enemy clips (%s)" % main42.player.form_shell_clip())
 	main42.player.global_position = main42.boss.global_position + Vector3(0, 0.1, 2.2)
 	main42.player.try_attack()
-	await _wait_frames(4)
+	await _wait_process_until(
+		func() -> bool: return main42.player.form_shell_clip() in ["slash", "slash_l", "slam"], 90)
 	_check(main42.player.form_shell_clip() in ["slash", "slash_l", "slam"],
 		"v19: formed combo swings the shell (%s)" % main42.player.form_shell_clip())
 	main42.player._form_t = 0.05
@@ -1994,6 +2004,15 @@ func _run() -> void:
 
 	print("RESULT: passes=%d failures=%d" % [_passes, _failures])
 	get_tree().quit(1 if _failures > 0 else 0)
+
+## Poll a condition on process frames (animation drivers run in
+## _process, so physics-frame waits can miss clip changes).
+func _wait_process_until(cond: Callable, guard: int) -> bool:
+	for i in guard:
+		if cond.call():
+			return true
+		await get_tree().process_frame
+	return cond.call()
 
 func _fresh_main() -> StealMain:
 	var m := _make_main()

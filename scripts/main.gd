@@ -930,7 +930,10 @@ func _add_shake(amount: float) -> void:
 	_trauma = minf(1.0, _trauma + amount)
 
 ## Brief time warp (hitstop / slow motion), restored on real time.
+var time_warp_enabled := true  ## tests disable presentation slow-mo for determinism
 func _time_warp(scale: float, dur_ms: int) -> void:
+	if not time_warp_enabled:
+		return
 	var until := Time.get_ticks_msec() + dur_ms
 	if until >= _ts_until:
 		_ts_until = until
