@@ -1760,6 +1760,53 @@ func _run() -> void:
 	main41.queue_free()
 	await _wait_frames(3)
 
+	# ---- 46. v19 scenery LOD + weathering detail + form shell
+	var main42 := await _fresh_main()
+	var lod42: Dictionary = main42.lod_stats()
+	_check(int(lod42.get("meshes", 0)) > 200,
+		"v19: scenery LOD classified the arena+road meshes (%d)" % int(lod42.get("meshes", 0)))
+	_check(int(lod42.get("detail", 0)) > 40,
+		"v19: small detail culls past 30m (%d meshes)" % int(lod42.get("detail", 0)))
+	_check(int(lod42.get("mid", 0)) > 20,
+		"v19: mid props cull past 54m (%d meshes)" % int(lod42.get("mid", 0)))
+	_check(int(lod42.get("kept", 0)) > 20,
+		"v19: architecture and guide glow always draw (%d meshes)" % int(lod42.get("kept", 0)))
+	_check(main42.detail_instance_count() >= 350,
+		"v19: chips/ash scatter is MultiMesh detail (%d instances)" % main42.detail_instance_count())
+	main42.debug_start_battle("ignis", ["ignis_form"])
+	main42.start_battle()
+	main42.boss._skill_timer = 99999.0
+	main42.boss._melee_cooldown = 99999.0
+	_check(not main42.player.form_shell_visible(), "v19: form shell hidden before transforming")
+	main42.player.try_skill_slot(0)
+	await _wait_frames(3)
+	_check(main42.player.is_formed(), "v19: form still activates for 12s")
+	_check(main42.player.form_shell_visible(),
+		"v19: ignis form wears the dedicated colossus shell, hero hidden")
+	_check(main42.player.form_shell_clip() in ["roar", "idle", "walk", "run"],
+		"v19: form shell is posed by the shared enemy clips (%s)" % main42.player.form_shell_clip())
+	main42.player.global_position = main42.boss.global_position + Vector3(0, 0.1, 2.2)
+	main42.player.try_attack()
+	await _wait_frames(4)
+	_check(main42.player.form_shell_clip() in ["slash", "slash_l", "slam"],
+		"v19: formed combo swings the shell (%s)" % main42.player.form_shell_clip())
+	main42.player._form_t = 0.05
+	await _wait_frames(15)
+	_check(not main42.player.form_shell_visible(), "v19: shell comes off when the form expires")
+	# Knight shield carries the readability rim.
+	var knight42 := Mob.new()
+	knight42.spec = EnemyData.mob_spec("knight", "flame", "chase")
+	knight42.position = Vector3(3, 0.1, 3)
+	main42.add_child(knight42)
+	await _wait_frames(3)
+	var shield_rim := false
+	for m42 in knight42._body_mats:
+		if (m42 as StandardMaterial3D).rim_enabled and (m42 as StandardMaterial3D).rim >= 0.4:
+			shield_rim = true
+	_check(shield_rim, "v19: knight shield carries the strong attribute rim")
+	main42.queue_free()
+	await _wait_frames(3)
+
 	print("RESULT: passes=%d failures=%d" % [_passes, _failures])
 	get_tree().quit(1 if _failures > 0 else 0)
 

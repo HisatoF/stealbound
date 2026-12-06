@@ -36,6 +36,55 @@ static func lit_mat(color: Color, rough: float, emission: Color, energy: float) 
 		m.emission_energy_multiplier = energy
 	return m
 
+## A restrained rim light baked into a PBR material (v19): the
+## moonlit edge that separates a dark silhouette from dark ruins
+## without washing the whole scene brighter. Readability first.
+static func add_rim(mat: StandardMaterial3D, tint: Color, amount := 0.32) -> StandardMaterial3D:
+	# Godot's rim_tint is a 0..1 albedo-tint amount, not a colour;
+	# the caller's tint luminance carries the intended strength.
+	mat.rim_enabled = true
+	mat.rim = amount
+	mat.rim_tint = clampf(tint.get_luminance() + 0.25, 0.35, 0.9)
+	return mat
+
+## Distance LOD for static scenery (v19). Small detail (chips,
+## cracks, grime) stops drawing past `detail_end`, mid-size props
+## past `mid_end`; large architecture and anything tagged with the
+## `lod_keep` meta (gate seals, guide stones, torch flames -- the
+## way forward must never vanish) always draw. Returns counts so
+## tests and reports can state the policy in numbers.
+static func apply_visibility_lod(root: Node, detail_end := 30.0, mid_end := 54.0) -> Dictionary:
+	var stats := {"detail": 0, "mid": 0, "kept": 0, "meshes": 0}
+	_apply_lod_walk(root, detail_end, mid_end, stats, false)
+	return stats
+
+static func _apply_lod_walk(node: Node, detail_end: float, mid_end: float,
+		stats: Dictionary, keep: bool) -> void:
+	var keep_here := keep or bool(node.get_meta("lod_keep", false))
+	if node is MeshInstance3D:
+		var mi := node as MeshInstance3D
+		stats["meshes"] = int(stats["meshes"]) + 1
+		if keep_here or mi.mesh == null:
+			stats["kept"] = int(stats["kept"]) + 1
+		else:
+			var size := mi.mesh.get_aabb().size
+			var extent := maxf(size.x, maxf(size.y, size.z)) \
+				* maxf(absf(mi.scale.x), maxf(absf(mi.scale.y), absf(mi.scale.z)))
+			if extent < 0.85:
+				mi.visibility_range_end = detail_end
+				mi.visibility_range_end_margin = 4.0
+				mi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+				stats["detail"] = int(stats["detail"]) + 1
+			elif extent < 2.4:
+				mi.visibility_range_end = mid_end
+				mi.visibility_range_end_margin = 6.0
+				mi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+				stats["mid"] = int(stats["mid"]) + 1
+			else:
+				stats["kept"] = int(stats["kept"]) + 1
+	for c in node.get_children():
+		_apply_lod_walk(c, detail_end, mid_end, stats, keep_here)
+
 ## One box mesh instance hung on `parent`.
 static func box(parent: Node, size: Vector3, pos: Vector3, mat: Material) -> MeshInstance3D:
 	var mi := MeshInstance3D.new()

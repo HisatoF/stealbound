@@ -643,7 +643,15 @@ func _attach_model(body_mat: StandardMaterial3D, trim_mat: StandardMaterial3D) -
 		"eye": MeshKit.glow_mat(spec["eye_color"], 3.0, 0.4),
 		"glow": MeshKit.glow_mat(spec["core_color"], 2.6, 0.4),
 	}
+	# v19 silhouette rim (see boss.gd); mobs get a touch more so
+	# small bodies still read at road distance.
+	MeshKit.add_rim(body_mat, Color(0.52, 0.64, 0.94), 0.22)
+	MeshKit.add_rim(trim_mat, Color(0.45, 0.58, 0.90), 0.18)
+	MeshKit.add_rim(metal_mat, Color(spec["core_color"]).lerp(Color(0.6, 0.7, 1.0), 0.5), 0.25)
+	MeshKit.add_rim(cloth_mat, Color(0.40, 0.52, 0.90), 0.16)
 	var core_found := MeshKit.map_materials(root, mats)
+	if String(spec.get("frame_id", "")) == "knight":
+		_tune_knight_shield(root)
 	_skel = skel
 	_anim = EnemyAnim.attach(root)
 	if _anim == null:
@@ -655,6 +663,30 @@ func _attach_model(body_mat: StandardMaterial3D, trim_mat: StandardMaterial3D) -
 	if core_found != null:
 		EnemyAnim.extract_to_bone(_skel, core_found, "Chest")
 	return true
+
+## Knight shield readability (v19): the kite shield used to hide
+## the whole posture from the play camera. It now carries a bright
+## attribute rim and a faint core wash, so its plane -- and the
+## wind-up behind it -- reads as a shape, not a slab.
+func _tune_knight_shield(root: Node) -> void:
+	var shield_mat := TexLib.pbr("metal1k", Color(0.50, 0.54, 0.64)).duplicate() as StandardMaterial3D
+	MeshKit.add_rim(shield_mat, Color(spec["core_color"]), 0.45)
+	shield_mat.emission_enabled = true
+	shield_mat.emission = spec["core_color"]
+	shield_mat.emission_energy_multiplier = 0.12
+	_body_mats.append(shield_mat)
+	_apply_shield_mat(root, shield_mat)
+
+func _apply_shield_mat(node: Node, mat: Material) -> void:
+	if node is MeshInstance3D and ("Shield" in node.name):
+		var mi := node as MeshInstance3D
+		if mi.mesh != null:
+			for i in mi.mesh.get_surface_count():
+				var sm := mi.mesh.surface_get_material(i)
+				if sm == null or not sm.resource_name.begins_with("Glow"):
+					mi.set_surface_override_material(i, mat)
+	for c in node.get_children():
+		_apply_shield_mat(c, mat)
 
 ## Test hooks (v17).
 func is_skeletal() -> bool:

@@ -133,6 +133,10 @@ var _brands: Dictionary = {}  ## instance_id -> {node, visual, t}
 var _form_t := 0.0
 var _form_cast_alt := false  ## v15: form recasts alternate pillar / breath
 var _form_aura: GPUParticles3D
+var _form_shell: Node3D  ## v19 dedicated Ignis shell (models/ignis.glb)
+var _form_skel: Skeleton3D
+var _form_anim: EnemyAnim
+var _form_last_combo := 0
 var _fields: Array = []  ## [{node, t, tick, spec}]
 var _drop_phase := ""  ## "" / "rise" / "slam"
 var _drop_t := 0.0
@@ -258,6 +262,70 @@ func _ready() -> void:
 	_form_aura.draw_pass_1 = bm
 	_form_aura.position.y = 0.7
 	add_child(_form_aura)
+	_build_form_shell()
+
+## Ignis Form shell (v19): the stolen colossus worn as a real
+## model, not a scaled hero. The Ignis shell (furnace mouth,
+## red-hot armour, chimneys, chest core) is bound to the standard
+## enemy skeleton and posed by the shared clip library, driven
+## from the same gameplay state as the hero clips. Gameplay --
+## damage, timing, duration, conditions -- is untouched; if the
+## model is missing the old scaled-hero presentation remains.
+func _build_form_shell() -> void:
+	var path := "res://models/ignis.glb"
+	if not ResourceLoader.exists(path):
+		return
+	var packed := load(path) as PackedScene
+	if packed == null:
+		return
+	var root := packed.instantiate() as Node3D
+	if root == null:
+		return
+	var skel := root.find_child("Skeleton3D", true, false) as Skeleton3D
+	if skel == null:
+		root.free()
+		return
+	root.name = "IgnisFormShell"
+	root.scale = Vector3.ONE * 0.58
+	root.visible = false
+	add_child(root)
+	var stone_mat := TexLib.pbr("stone", Color(0.30, 0.28, 0.34), 0.0, 1.0, 0.9).duplicate() as StandardMaterial3D
+	var dark_mat := TexLib.pbr("stone", Color(0.16, 0.15, 0.20), 0.0, 1.0, 0.8).duplicate() as StandardMaterial3D
+	var metal_mat := TexLib.pbr("metal", Color(0.45, 0.40, 0.42)).duplicate() as StandardMaterial3D
+	var hot_mat := TexLib.pbr("metal", Color(0.62, 0.20, 0.08)).duplicate() as StandardMaterial3D
+	hot_mat.emission_enabled = true
+	hot_mat.emission = Color(1.0, 0.24, 0.02)
+	hot_mat.emission_energy_multiplier = 1.9
+	MeshKit.add_rim(stone_mat, Color(0.55, 0.62, 0.92), 0.32)
+	MeshKit.add_rim(metal_mat, Color(1.0, 0.55, 0.25), 0.36)
+	var mats := {
+		"stone": stone_mat, "dark": dark_mat, "metal": metal_mat,
+		"hot": hot_mat, "cloth": dark_mat, "leather": dark_mat,
+		"core": MeshKit.glow_mat(Color(1.0, 0.42, 0.06), 3.2, 0.4),
+		"eye": MeshKit.glow_mat(Color(1.0, 0.30, 0.03), 3.2, 0.4),
+		"glow": MeshKit.glow_mat(Color(1.0, 0.45, 0.08), 2.8, 0.4),
+	}
+	MeshKit.map_materials(root, mats)
+	_form_shell = root
+	_form_skel = skel
+	_form_anim = EnemyAnim.attach(root)
+
+func _begin_form() -> void:
+	_form_t = FORM_TIME
+	_form_aura.emitting = true
+	_form_last_combo = 0
+	if _form_shell != null:
+		_form_shell.visible = true
+		_rig.visible = false
+		if _form_anim != null:
+			_form_anim.play("roar", 0.08, 1.15, 0.55, true)
+
+## Test hooks (v19).
+func form_shell_visible() -> bool:
+	return _form_shell != null and _form_shell.visible and not _rig.visible
+
+func form_shell_clip() -> String:
+	return _form_anim.current() if _form_anim != null else ""
 
 # ---------------------------------------------------------------- rig build
 
@@ -461,7 +529,7 @@ func _attach_skeletal() -> bool:
 	_torso_mat = armor_mat  # the hurt flash tints the armour
 	var dark_mat := TexLib.pbr("stone", Color(0.40, 0.43, 0.53), 0.0, 1.0, 0.7).duplicate() as StandardMaterial3D
 	var stone_mat := TexLib.pbr("stone", Color(0.55, 0.57, 0.66), 0.0, 1.0, 0.8).duplicate() as StandardMaterial3D
-	var cloth_mat := TexLib.pbr("cloth", Color(0.40, 0.48, 0.85)).duplicate() as StandardMaterial3D
+	var cloth_mat := TexLib.pbr("cloth", Color(0.15, 0.21, 0.44)).duplicate() as StandardMaterial3D
 	var leather_mat := TexLib.pbr("leather", Color(0.95, 0.78, 0.60)).duplicate() as StandardMaterial3D
 	var glow_mat := MeshKit.lit_mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 3.4)
 	var gem_mat := MeshKit.lit_mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 2.6)
@@ -469,6 +537,10 @@ func _attach_skeletal() -> bool:
 		{"mat": glow_mat, "emission": glow_mat.emission, "albedo": glow_mat.albedo_color, "energy": 3.4},
 		{"mat": gem_mat, "emission": gem_mat.emission, "albedo": gem_mat.albedo_color, "energy": 2.6},
 	]
+	# v19 silhouette: moonlit rim on armour/cloth, cyan only in the glow.
+	MeshKit.add_rim(armor_mat, Color(0.55, 0.72, 1.0), 0.38)
+	MeshKit.add_rim(cloth_mat, Color(0.35, 0.55, 0.95), 0.18)
+	MeshKit.add_rim(dark_mat, Color(0.45, 0.60, 0.90), 0.26)
 	var mats := {"metal": armor_mat, "dark": dark_mat, "stone": stone_mat,
 		"cloth": cloth_mat, "leather": leather_mat, "glow": glow_mat, "core": gem_mat}
 	MeshKit.map_materials(root, mats)
@@ -653,7 +725,7 @@ func _attach_model() -> bool:
 	_torso_mat = armor_mat  # the hurt flash tints the armour
 	var dark_mat := TexLib.pbr("stone", Color(0.40, 0.43, 0.53), 0.0, 1.0, 0.7).duplicate() as StandardMaterial3D
 	var stone_mat := TexLib.pbr("stone", Color(0.55, 0.57, 0.66), 0.0, 1.0, 0.8).duplicate() as StandardMaterial3D
-	var cloth_mat := TexLib.pbr("cloth", Color(0.40, 0.48, 0.85)).duplicate() as StandardMaterial3D
+	var cloth_mat := TexLib.pbr("cloth", Color(0.15, 0.21, 0.44)).duplicate() as StandardMaterial3D
 	var leather_mat := TexLib.pbr("leather", Color(0.95, 0.78, 0.60)).duplicate() as StandardMaterial3D
 	var glow_mat := MeshKit.lit_mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 3.4)
 	var gem_mat := MeshKit.lit_mat(Color(0.1, 0.9, 1.0), 0.3, Color(0.05, 0.8, 0.95), 2.6)
@@ -661,6 +733,10 @@ func _attach_model() -> bool:
 		{"mat": glow_mat, "emission": glow_mat.emission, "albedo": glow_mat.albedo_color, "energy": 3.4},
 		{"mat": gem_mat, "emission": gem_mat.emission, "albedo": gem_mat.albedo_color, "energy": 2.6},
 	]
+	# v19 silhouette: moonlit rim on armour/cloth, cyan only in the glow.
+	MeshKit.add_rim(armor_mat, Color(0.55, 0.72, 1.0), 0.38)
+	MeshKit.add_rim(cloth_mat, Color(0.35, 0.55, 0.95), 0.18)
+	MeshKit.add_rim(dark_mat, Color(0.45, 0.60, 0.90), 0.26)
 	var mats := {"metal": armor_mat, "dark": dark_mat, "stone": stone_mat,
 		"cloth": cloth_mat, "leather": leather_mat, "glow": glow_mat, "core": gem_mat}
 	_leg_l.add_child(parts["LegL"])
@@ -725,7 +801,7 @@ func _update_sword_trail(delta: float) -> void:
 		b = _hand.global_position
 		t = _hand.global_transform * Vector3(0, 0, -1.1)
 		have = true
-	var sample := swinging
+	var sample := swinging and _form_t <= 0.0
 	if have and _skeletal and _combo_stage > 0 and t.distance_to(_prev_tip) > 0.05:
 		sample = true
 	if have:
@@ -1207,6 +1283,10 @@ func _end_form() -> void:
 	_form_t = 0.0
 	if _form_aura != null:
 		_form_aura.emitting = false
+	if _form_shell != null:
+		_form_shell.visible = false
+	if _rig != null:
+		_rig.visible = true
 
 ## Milliseconds since the current/last dodge started (large if never dodged).
 func msec_since_dodge_start() -> int:
@@ -1258,8 +1338,7 @@ func _start_dash(skill_id: String) -> void:
 					_cast_form_pillar(sp)
 				_form_cast_alt = not _form_cast_alt
 			else:
-				_form_t = FORM_TIME
-				_form_aura.emitting = true
+				_begin_form()
 				ignite(Color(1.0, 0.5, 0.1))
 			emit_signal("skill_used")
 			return
@@ -2038,6 +2117,8 @@ func _process(delta: float) -> void:
 	var form_scale := 1.32 if _form_t > 0.0 else 1.0
 	_rig.scale = _rig.scale.lerp(Vector3(form_scale, form_scale, form_scale),
 		clampf(delta * 6.0, 0.0, 1.0))
+	if _form_t > 0.0 and _form_anim != null:
+		_drive_form_shell(delta)
 	var w := clampf(delta * blend, 0.0, 1.0)
 	_p_torso = Vector3(lerp_angle(_p_torso.x, t_torso.x, w), lerp_angle(_p_torso.y, t_torso.y, w), lerp_angle(_p_torso.z, t_torso.z, w))
 	_p_head = Vector3(lerp_angle(_p_head.x, t_head.x, w), lerp_angle(_p_head.y, t_head.y, w), lerp_angle(_p_head.z, t_head.z, w))
@@ -2066,6 +2147,38 @@ func _process(delta: float) -> void:
 	_update_ignite(delta)
 	if _skeletal:
 		_drive_animation()
+
+## Pose the Ignis shell from gameplay state (v19). Combo stages
+## map to colossus blows with the impact on the gameplay hit
+## instant; locomotion, cast, hurt and death reuse the shared
+## enemy clips at colossus tempo.
+func _drive_form_shell(delta: float) -> void:
+	if _combo_stage > 0 and _combo_stage != _form_last_combo:
+		var clips := ["slash", "slash_l", "slam"]
+		var st := clampi(_combo_stage - 1, 0, 2)
+		_form_anim.play_impact(clips[st], maxf(0.05, COMBO_HIT_AT[st] - _combo_t))
+	_form_last_combo = _combo_stage
+	var desired := "idle"
+	var speed := 0.72
+	if hp <= 0.0:
+		desired = "death"
+	elif _hurt_t > 0.0:
+		desired = "hit"
+	elif _cast_t > 0.0:
+		desired = "cast"
+	elif _skill_timer > 0.0 or _dodge_timer > 0.0:
+		desired = "charge"
+		speed = 1.0
+	elif is_airborne():
+		desired = "leap"
+	elif _planar_speed > 3.4:
+		desired = "run"
+		speed = 0.85
+	elif _planar_speed > 0.6:
+		desired = "walk"
+		speed = 0.9
+	_form_anim.update(delta, desired, speed)
+	EnemyAnim.apply_amplitude(_form_skel, 0.85, 0.45)
 
 ## Keyframed poses per combo stage: windup -> strike, eased by phase.
 func _combo_pose() -> Dictionary:

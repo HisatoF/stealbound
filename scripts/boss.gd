@@ -592,6 +592,12 @@ func _attach_model(model_id: String, trim_col: Color, core_col: Color, eye_col: 
 	hot_mat.emission = Color(1.0, 0.24, 0.02)
 	hot_mat.emission_energy_multiplier = 1.6
 	hot_mat.emission_texture = _heat_tex
+	# v19 silhouette: a cold moon rim plus a whisper of the core
+	# colour, so the boss separates from the ruins behind it.
+	MeshKit.add_rim(_body_mat, Color(0.50, 0.62, 0.92), 0.30)
+	MeshKit.add_rim(dark_mat, Color(0.42, 0.55, 0.88), 0.26)
+	MeshKit.add_rim(metal_mat, core_col.lerp(Color(0.6, 0.7, 1.0), 0.55), 0.34)
+	MeshKit.add_rim(cloth_mat, Color(0.40, 0.52, 0.90), 0.24)
 	_flash_extra = [
 		{"mat": dark_mat, "base": dark_mat.albedo_color},
 		{"mat": metal_mat, "base": metal_mat.albedo_color},

@@ -127,11 +127,14 @@ var _scorch_tex: Texture2D
 var _steal_beam: MeshInstance3D
 var _steal_from := Vector3.ZERO
 var _steal_ignited := false
+var _lod_stats: Dictionary = {}  ## v19 static-scenery LOD counts
+var _detail_instances := 0  ## v19 MultiMesh detail instances (chips / ash)
 
 func _ready() -> void:
 	_build_environment()
 	_build_arena()
 	_build_road()
+	_apply_scenery_lod()
 	_build_fx()
 	_dmg_numbers = DamageNumbers.new()
 	add_child(_dmg_numbers)
@@ -1173,6 +1176,113 @@ func _paved_mat(color: Color, rough: float, repeat: float) -> StandardMaterial3D
 	m.uv1_scale = Vector3(repeat, repeat, repeat)
 	return m
 
+## v19 scenery LOD: applied once to everything built so far
+## (arena + road). Gameplay nodes are built afterwards and never
+## pass through here, so telegraphs / cores / actors cannot be
+## culled by mistake. Counts are kept for tests and the report.
+func _apply_scenery_lod() -> void:
+	_lod_stats = {"detail": 0, "mid": 0, "kept": 0, "meshes": 0}
+	for child in get_children():
+		var s := MeshKit.apply_visibility_lod(child)
+		for k in _lod_stats:
+			_lod_stats[k] = int(_lod_stats[k]) + int(s.get(k, 0))
+
+func lod_stats() -> Dictionary:
+	return _lod_stats.duplicate()
+
+func detail_instance_count() -> int:
+	return _detail_instances
+
+## Weathering materials (v19): wet stone, ash drift, damp moss and
+## old scorch. All darker / cooler than the paving so the eye reads
+## age and water, never a new gameplay colour.
+func _weather_mats() -> Dictionary:
+	var wet := StandardMaterial3D.new()
+	wet.albedo_color = Color(0.04, 0.055, 0.09, 0.62)
+	wet.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	wet.metallic = 0.72
+	wet.roughness = 0.16
+	var ash := StandardMaterial3D.new()
+	ash.albedo_color = Color(0.10, 0.105, 0.13, 0.55)
+	ash.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	ash.roughness = 0.98
+	var moss := StandardMaterial3D.new()
+	moss.albedo_color = Color(0.035, 0.075, 0.07, 0.52)
+	moss.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	moss.roughness = 0.96
+	var scorch := StandardMaterial3D.new()
+	scorch.albedo_color = Color(0.02, 0.02, 0.03, 0.55)
+	scorch.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	scorch.roughness = 0.9
+	var crack := StandardMaterial3D.new()
+	crack.albedo_color = Color(0.015, 0.018, 0.028, 0.62)
+	crack.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	crack.roughness = 1.0
+	return {"wet": wet, "ash": ash, "moss": moss, "scorch": scorch, "crack": crack}
+
+## One irregular ground patch: a low-segment disc sunk into the
+## paving, stretched and turned so no two read alike. This replaces
+## the flat rectangular centre slabs that looked like placeholders.
+func _ground_patch(parent: Node, pos: Vector3, radius: float, stretch: float,
+		yaw_deg: float, mat: Material) -> MeshInstance3D:
+	var mi := MeshInstance3D.new()
+	var cm := CylinderMesh.new()
+	cm.top_radius = radius
+	cm.bottom_radius = radius * 1.04
+	cm.height = 0.035
+	cm.radial_segments = 9
+	mi.mesh = cm
+	mi.material_override = mat
+	mi.position = pos
+	mi.scale = Vector3(1.0, 1.0, stretch)
+	mi.rotation_degrees.y = yaw_deg
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	parent.add_child(mi)
+	return mi
+
+## A branching crack: three thin dark seams meeting at a point.
+func _crack(parent: Node, pos: Vector3, length: float, yaw_deg: float, mat: Material) -> void:
+	for spec_c in [[0.0, 1.0], [38.0, 0.62], [-44.0, 0.5]]:
+		var seam := MeshInstance3D.new()
+		var bm := BoxMesh.new()
+		var l := length * float(spec_c[1])
+		bm.size = Vector3(0.026, 0.012, l)
+		seam.mesh = bm
+		seam.material_override = mat
+		var a := deg_to_rad(yaw_deg + float(spec_c[0]))
+		seam.position = pos + Vector3(sin(a), 0.0, cos(a)) * l * 0.5
+		seam.rotation_degrees.y = yaw_deg + float(spec_c[0])
+		seam.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		parent.add_child(seam)
+
+## Hundreds of small stones / ash lumps as ONE draw call (v19).
+## `spots` are world positions; sizes and turns come from the rng.
+func _scatter_multimesh(parent: Node, spots: Array, mat: Material,
+		rng: RandomNumberGenerator, flat := false) -> void:
+	if spots.is_empty():
+		return
+	var mesh := BoxMesh.new()
+	mesh.size = Vector3(0.17, 0.07, 0.14) if flat else Vector3(0.15, 0.11, 0.13)
+	mesh.material = mat
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = mesh
+	mm.instance_count = spots.size()
+	for i in spots.size():
+		var s := rng.randf_range(0.55, 1.9)
+		var basis := Basis(Vector3.UP, rng.randf_range(0.0, TAU)) \
+			* Basis(Vector3.RIGHT, rng.randf_range(-0.28, 0.28))
+		basis = basis.scaled(Vector3(s, s * rng.randf_range(0.5, 1.0), s))
+		mm.set_instance_transform(i, Transform3D(basis, spots[i]))
+	var mmi := MultiMeshInstance3D.new()
+	mmi.multimesh = mm
+	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mmi.visibility_range_end = 30.0
+	mmi.visibility_range_end_margin = 4.0
+	mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
+	parent.add_child(mmi)
+	_detail_instances += spots.size()
+
 ## One ruined classical column: plinth, round shaft, and (when it
 ## survived) a capital. The whole group leans as one piece.
 func _column(at: Vector3, h: float, mat: Material, capital: bool, tilt: float, yaw: float) -> void:
@@ -1345,6 +1455,48 @@ func _build_arena() -> void:
 			r.rotation.z = rng.randf_range(-0.25, 0.25)
 		add_child(r)
 
+	# Weathering (v19): wet sheen, ash, old scorch and cracks break
+	# the paving repeat; broken coping stones ring the disc where
+	# the boundary ring has not already claimed the eye.
+	var wm := _weather_mats()
+	var patch_mats: Array = [wm["wet"], wm["ash"], wm["scorch"], wm["moss"]]
+	for i in 22:
+		var ang := rng.randf_range(0.0, TAU)
+		var rad := rng.randf_range(3.2, 15.0)
+		_ground_patch(self, Vector3(cos(ang) * rad, 0.075, sin(ang) * rad),
+			rng.randf_range(0.6, 1.5), rng.randf_range(0.45, 0.85),
+			rng.randf_range(0.0, 180.0), patch_mats[i % patch_mats.size()])
+	for i in 12:
+		var ang := rng.randf_range(0.0, TAU)
+		var rad := rng.randf_range(2.5, 14.5)
+		_crack(self, Vector3(cos(ang) * rad, 0.085, sin(ang) * rad),
+			rng.randf_range(0.8, 1.8), rng.randf_range(0.0, 360.0), wm["crack"])
+	for i in 40:
+		if i % 5 == 3:
+			continue  # missing stones: the ring is ruined, not tiled
+		var ang := TAU * float(i) / 40.0
+		var cope := MeshInstance3D.new()
+		var cbm := BoxMesh.new()
+		cbm.size = Vector3(rng.randf_range(1.5, 2.2), rng.randf_range(0.16, 0.34), 0.55)
+		cope.mesh = cbm
+		cope.material_override = pillar_mat if i % 2 == 0 else pillar_mat2
+		cope.position = Vector3(cos(ang) * 16.45, cbm.size.y * 0.5, sin(ang) * 16.45)
+		cope.rotation_degrees = Vector3(rng.randf_range(-3.0, 3.0),
+			-rad_to_deg(ang) + 90.0, rng.randf_range(-4.0, 4.0))
+		add_child(cope)
+	var arena_chips: Array = []
+	for i in 95:
+		var ang := rng.randf_range(0.0, TAU)
+		var rad := rng.randf_range(4.0, 19.5)
+		arena_chips.append(Vector3(cos(ang) * rad, 0.10, sin(ang) * rad))
+	_scatter_multimesh(self, arena_chips, pillar_mat2, rng)
+	var arena_ash: Array = []
+	for i in 70:
+		var ang := rng.randf_range(0.0, TAU)
+		var rad := rng.randf_range(2.0, 15.5)
+		arena_ash.append(Vector3(cos(ang) * rad, 0.085, sin(ang) * rad))
+	_scatter_multimesh(self, arena_ash, wm["ash"], rng, true)
+
 	# Drifting embers over the whole arena (tinted per boss core).
 	var embers := GPUParticles3D.new()
 	embers.amount = 170
@@ -1464,13 +1616,31 @@ func _build_road() -> void:
 	causeway.material_override = causeway_mat
 	causeway.position = Vector3(0, 0.0, 35.0)
 	_road_root.add_child(causeway)
-	# Worn centre slabs: the walking line, broken up so the paving
-	# does not read as one repeated tile.
-	var slab_mat := _paved_mat(Color(0.07, 0.085, 0.135), 0.85, 2.0)
-	for i in 12:
-		var slab := _road_box(Vector3(rng.randf_range(1.8, 2.8), 0.07, rng.randf_range(1.3, 2.1)),
-			Vector3(rng.randf_range(-2.4, 2.4), 0.075, 19.5 + float(i) * 3.0), slab_mat, rng.randf_range(-7.0, 7.0))
-		slab.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# Worn walking line (v19): irregular sunken patches in three
+	# paving tints, cracked and chipped, instead of the flat
+	# rectangular slabs that read as placeholders on capture.
+	var wm := _weather_mats()
+	var slab_mats: Array = [
+		_paved_mat(Color(0.068, 0.085, 0.135), 0.8, 2.0),
+		_paved_mat(Color(0.078, 0.092, 0.14), 0.9, 1.6),
+		_paved_mat(Color(0.06, 0.075, 0.12), 0.65, 2.4),
+	]
+	for i in 16:
+		var px := rng.randf_range(-2.6, 2.6)
+		var pz := 19.0 + float(i) * 2.25
+		_ground_patch(_road_root, Vector3(px, 0.075, pz),
+			rng.randf_range(0.75, 1.25), rng.randf_range(0.5, 0.9),
+			rng.randf_range(0.0, 180.0), slab_mats[i % slab_mats.size()])
+		if i % 2 == 0:
+			_crack(_road_root, Vector3(px, 0.095, pz),
+				rng.randf_range(0.9, 1.8), rng.randf_range(0.0, 360.0), wm["crack"])
+	# Wet / ash / moss weathering down the whole corridor.
+	var road_patch_mats: Array = [wm["wet"], wm["ash"], wm["moss"], wm["scorch"]]
+	for i in 26:
+		_ground_patch(_road_root,
+			Vector3(rng.randf_range(-5.6, 5.6), 0.07, rng.randf_range(18.5, 53.5)),
+			rng.randf_range(0.55, 1.35), rng.randf_range(0.4, 0.85),
+			rng.randf_range(0.0, 180.0), road_patch_mats[i % road_patch_mats.size()])
 	# Attribute guide stones along both edges: the way to the boss.
 	var guide_mat := MeshKit.glow_mat(_accent, 0.9, 0.4)
 	_road_accent_mats.append(guide_mat)
@@ -1478,6 +1648,7 @@ func _build_road() -> void:
 		for sx in [-1.0, 1.0]:
 			var guide := _road_box(Vector3(0.16, 0.09, 0.42),
 				Vector3(sx * 6.05, 0.12, 20.0 + float(i) * 4.0), guide_mat)
+			guide.set_meta("lod_keep", true)  # the way forward never culls
 			guide.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 	# Side walls from the SimpleDungeon variants, ruined unevenly:
@@ -1522,8 +1693,10 @@ func _build_road() -> void:
 	# two real lights so the corridor pools with attribute light.
 	for i in 8:
 		var side := -1.0 if i % 2 == 0 else 1.0
-		_road_prop("road_torch", Vector3(side * 6.55, 1.1, 22.0 + float(i) * 4.2),
+		var torch := _road_prop("road_torch", Vector3(side * 6.55, 1.1, 22.0 + float(i) * 4.2),
 			-90.0 * side, Vector3(1.9, 1.9, 1.9), mats)
+		if torch:
+			torch.set_meta("lod_keep", true)
 	for z in [27.0, 40.0]:
 		var light := OmniLight3D.new()
 		light.light_color = _accent
@@ -1553,25 +1726,47 @@ func _build_road() -> void:
 		drum.position = Vector3(spec_d[0], 0.72, spec_d[1])
 		drum.rotation_degrees = Vector3(0, rng.randf_range(0.0, 180.0), 88.0)
 		_road_root.add_child(drum)
+	# Wall weathering (v19): grime streaks and damp moss on the
+	# inner faces, broken coping along the wall tops, buttress
+	# rubble at the feet -- the same three wall models stop reading
+	# as one repeated segment.
+	for side in [-1.0, 1.0]:
+		for i in 14:
+			var z := 19.5 + float(i) * 2.55 + rng.randf_range(-0.5, 0.5)
+			var streak := _road_box(Vector3(0.06, rng.randf_range(0.9, 2.2), rng.randf_range(0.35, 0.8)),
+				Vector3(side * 6.78, rng.randf_range(0.9, 1.9), z),
+				wm["moss"] if i % 3 == 0 else wm["scorch"])
+			streak.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			if i % 4 != 2:
+				var cope := _road_box(Vector3(0.7, rng.randf_range(0.18, 0.42), rng.randf_range(1.2, 2.0)),
+					Vector3(side * 7.35, rng.randf_range(3.05, 3.3), z + 0.8),
+					stone if i % 2 == 0 else dark, rng.randf_range(-6.0, 6.0))
+				cope.rotation_degrees.z = side * rng.randf_range(-5.0, 5.0)
+	# Stone chips and ash lumps down the corridor: two draw calls.
+	var road_chips: Array = []
+	for i in 115:
+		road_chips.append(Vector3(rng.randf_range(-6.1, 6.1), 0.10, rng.randf_range(18.5, 53.5)))
+	_scatter_multimesh(_road_root, road_chips, dark, rng)
+	var road_ash: Array = []
+	for i in 90:
+		road_ash.append(Vector3(rng.randf_range(-5.8, 5.8), 0.085, rng.randf_range(18.5, 53.5)))
+	_scatter_multimesh(_road_root, road_ash, wm["ash"], rng, true)
 	var puddle_mat := StandardMaterial3D.new()
 	puddle_mat.albedo_color = Color(0.13, 0.19, 0.32, 0.82)
 	puddle_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	puddle_mat.metallic = 0.85
 	puddle_mat.roughness = 0.12
-	for spec_p in [[-2.6, 31.5, 1.7], [3.1, 42.5, 1.3], [0.8, 23.5, 1.1]]:
-		var puddle := MeshInstance3D.new()
-		var pm := CylinderMesh.new()
-		pm.top_radius = spec_p[2]
-		pm.bottom_radius = spec_p[2]
-		pm.height = 0.03
-		pm.radial_segments = 24
-		puddle.mesh = pm
-		puddle.material_override = puddle_mat
-		puddle.position = Vector3(spec_p[0], 0.075, spec_p[1])
-		puddle.scale = Vector3(1.0, 1.0, 0.62)
-		puddle.rotation_degrees.y = spec_p[0] * 18.0
-		puddle.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		_road_root.add_child(puddle)
+	for spec_p in [[-2.6, 31.5, 1.7], [3.1, 42.5, 1.3], [0.8, 23.5, 1.1], [-3.4, 48.0, 1.2], [2.2, 36.5, 0.9]]:
+		# Irregular main pool + a satellite lobe + a thin streak of
+		# the boss's colour reflected toward the gate (v19).
+		_ground_patch(_road_root, Vector3(spec_p[0], 0.08, spec_p[1]),
+			spec_p[2], 0.58, spec_p[0] * 18.0, puddle_mat)
+		_ground_patch(_road_root, Vector3(spec_p[0] + spec_p[2] * 0.75, 0.078, spec_p[1] + 0.5),
+			spec_p[2] * 0.45, 0.7, spec_p[0] * -24.0, puddle_mat)
+		var streak := _road_box(Vector3(0.08, 0.02, spec_p[2] * 0.8),
+			Vector3(spec_p[0] * 0.82, 0.10, spec_p[1] - 0.3), guide_mat)
+		streak.set_meta("lod_keep", true)
+		streak.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	# Distant ruin silhouettes beyond the walls.
 	for spec_s in [[-14.0, 30.0, 7.5], [15.0, 42.0, 9.0], [-16.0, 50.0, 6.0], [13.5, 22.0, 5.5]]:
 		_column(Vector3(spec_s[0], 0, spec_s[1]), spec_s[2], dark, true, 0.05, rng.randf_range(-0.2, 0.2))
@@ -1643,6 +1838,7 @@ func _build_boss_gate(mats: Dictionary) -> void:
 		seal.material_override = seal_mat
 		seal.position = Vector3((float(i) - 1.0) * 1.7, 5.05, MeshKit.ROAD_GATE_Z + 0.55)
 		seal.rotation_degrees.x = 90.0
+		seal.set_meta("lod_keep", true)  # seals read from the entrance
 		_road_root.add_child(seal)
 	# A lit threshold strip on the approach (guide-level glow;
 	# a full-glow slab blows out to a white rectangle on capture).
@@ -1650,6 +1846,7 @@ func _build_boss_gate(mats: Dictionary) -> void:
 	_road_accent_mats.append(threshold_mat)
 	var threshold := _road_box(Vector3(1.8, 0.05, 0.5),
 		Vector3(0, 0.08, MeshKit.ROAD_GATE_Z + 1.5), threshold_mat)
+	threshold.set_meta("lod_keep", true)
 	threshold.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 
 ## Reset the gate to sealed (stage setup / retry) and re-tint every
